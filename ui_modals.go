@@ -42,43 +42,31 @@ func (a *application) modals(c *ui.Context) {
 	// 我的二维码
 	ui.Modal(c, &a.showQR, func() {
 		ui.Text(c, "我的二维码").FontSize(17).FontWeight(600)
-		ui.Column(c).Center().Gap(10).Padding(10).Children(func() {
-			if a.qrBitmap != nil {
-				ui.Image(c, a.qrBitmap).Size(220, 220).Radius(8)
-			} else {
-				ui.Text(c, "（未选择任何地址）").FontSize(12).TextColor(p.muted)
-			}
-			if len(a.qrAddrs) > 1 {
-				ui.Text(c, "勾选要放进二维码的地址（扫码时自动尝试可达的那个）：").FontSize(12).TextColor(p.muted)
-				ui.Row(c).Gap(8).Children(func() {
-					if ui.Button(c.Key("sel-all"), "全选").Clicked() {
-						a.setAllQRSelected(true)
-					}
-					if ui.Button(c.Key("sel-none"), "全不选").Clicked() {
-						a.setAllQRSelected(false)
-					}
+		if a.isMobile {
+			ui.Column(c).Gap(10).Padding(8, 0).Children(func() {
+				a.qrCard(c, 200)
+				a.qrAddressList(c, p)
+			})
+		} else {
+			// 桌面端：二维码卡片居左、地址勾选居右的两栏布局。
+			ui.Row(c).Width(470).Gap(16).Padding(8, 0).AlignItems(ui.Start).Children(func() {
+				ui.Column(c).Width(196).Center().Gap(8).Children(func() {
+					a.qrCard(c, 172)
+					ui.Text(c, "对准扫码即可添加").FontSize(11).TextColor(p.faint)
 				})
-			}
-			for i, ip := range a.qrAddrs {
-				i, ip := i, ip
-				addr := ip + a.qrPortSuffix
-				ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-					ui.Checkbox(c, &a.qrSel[i], addr)
-					if iconButton(c.Key("copy"), iconCopy, 13, p.muted, "复制 "+addr).Clicked() {
-						c.WriteClipboard(addr)
-						a.toast = "已复制 " + addr
-					}
+				ui.Column(c).Grow(1).Gap(6).Children(func() {
+					a.qrAddressList(c, p)
 				})
-			}
-			// 勾选集合变化后重新生成二维码。
-			if key := a.qrSelKey(); key != a.qrShownKey {
-				a.regenQR(key)
-			}
-			// 本机防火墙放行命令：别人连不上你时用。
-			if port := a.hub.Listening(); port > 0 {
-				a.firewallHint(c, strconv.Itoa(port), p, "对方连不上你？多半是你这边的 Windows 防火墙拦截了入站。复制以下命令在本机运行（会弹出 UAC 确认，点「是」放行端口）：")
-			}
-		})
+			})
+		}
+		// 勾选集合变化后重新生成二维码。
+		if key := a.qrSelKey(); key != a.qrShownKey {
+			a.regenQR(key)
+		}
+		// 本机防火墙放行命令：别人连不上你时用。
+		if port := a.hub.Listening(); port > 0 {
+			a.firewallHint(c, strconv.Itoa(port), p, "对方连不上你？多半是你这边的 Windows 防火墙拦截了入站。复制以下命令在本机运行（会弹出 UAC 确认，点「是」放行端口）：")
+		}
 	})
 
 	// 设置
@@ -243,4 +231,46 @@ func t_or(c *ui.Context, on bool, p palette) ui.Color {
 		return p.accent
 	}
 	return p.text
+}
+
+// qrCard 渲染白底二维码卡片（扫码识别需要白色安静区）。
+func (a *application) qrCard(c *ui.Context, side float32) {
+	card := ui.Box(c).Size(side+24, side+24).Radius(12).Background(ui.Hex("#ffffff")).Center()
+	if a.qrBitmap != nil {
+		card.Children(func() {
+			ui.Image(c, a.qrBitmap).Size(side, side)
+		})
+	} else {
+		card.Children(func() {
+			ui.Text(c, "未选择任何地址").FontSize(11).TextColor(ui.Hex("#9ca3af"))
+		})
+	}
+}
+
+// qrAddressList 渲染可勾选的本机地址列表（放进二维码的地址）。
+func (a *application) qrAddressList(c *ui.Context, p palette) {
+	if len(a.qrAddrs) > 1 {
+		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+			ui.Textf(c, "勾选要放进二维码的地址（%d 个，扫码自动尝试可达的）", len(a.qrAddrs)).
+				FontSize(11.5).TextColor(p.muted).Grow(1).Shrink(1).MinWidth(0).SingleLine()
+			if ui.Button(c.Key("sel-all"), "全选").Clicked() {
+				a.setAllQRSelected(true)
+			}
+			if ui.Button(c.Key("sel-none"), "全不选").Clicked() {
+				a.setAllQRSelected(false)
+			}
+		})
+	}
+	for i, ip := range a.qrAddrs {
+		i, ip := i, ip
+		addr := ip + a.qrPortSuffix
+		ui.Row(c).MinWidth(230).Gap(8).AlignItems(ui.Center).Children(func() {
+			ui.Checkbox(c, &a.qrSel[i], addr)
+			ui.Spacer(c)
+			if iconButton(c.Key("copy"), iconCopy, 13, p.muted, "复制 "+addr).Clicked() {
+				c.WriteClipboard(addr)
+				a.toast = "已复制 " + addr
+			}
+		})
+	}
 }
