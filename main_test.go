@@ -27,7 +27,7 @@ func TestViewSidebar(t *testing.T) {
 	t.Cleanup(hub.StopListen)
 	a := &application{hub: hub, isMobile: false}
 	tt := ui.NewTester(a.view, 800, 600)
-	for _, want := range []string{"＋ 添加好友", "选择一个联系人开始聊天", "测试设备"} {
+	for _, want := range []string{"添加好友", "选择一个联系人开始聊天", "测试设备"} {
 		if !tt.HasText(want) {
 			t.Errorf("缺少文本 %q，实际 %q", want, tt.Texts())
 		}

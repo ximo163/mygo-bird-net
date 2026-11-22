@@ -1,0 +1,306 @@
+package main
+
+import (
+	"fmt"
+	"log"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strings"
+
+	"birdnet/internal/chat"
+
+	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/ui"
+)
+
+// DefaultPort 是默认监听端口（被占用时自动换随机端口）。
+const DefaultPort = 27950
+
+// msgView 是聊天列表里的一条消息，带本地序号作为列表键。
+type msgView struct {
+	chat.Msg
+	id int
+}
+
+// application 持有全部应用状态；view 每帧由它构建界面。
+// 一切读写都在主线程上：视图直接读，goroutine 通过 update 进来。
+type application struct {
+	hub *chat.Hub
+	win *mygo.Window
+
+	isMobile bool // Android 上为 true：侧栏与聊天互斥显示
+
+	contacts     []chat.ContactInfo
+	contactList  ui.ListState
+	msgs         []msgView
+	msgSeq       int
+	chatList     ui.ListState
+	current      string // 当前打开聊天的联系人指纹
+	inChat       bool   // 移动端：正在显示聊天窗格
+	draft        string
+	inputSession int // 换聊天时让输入框成为新编辑器
+
+	showAdd    bool
+	addScan    bool
+	scanMsg    string
+	manualAddr string
+	manualFP   string
+	connecting bool
+
+	qrBitmap     *ui.Bitmap
+	qrAddrs      []string // 本机全部局域网 IP（不带端口）
+	qrSel        []bool   // 每个地址是否放进二维码
+	qrShownKey   string   // 当前二维码对应的勾选集合，变化时重新生成
+	qrPortSuffix string   // ":端口"
+	showQR       bool
+
+	showSettings bool
+	nick         string
+	port         string
+
+	showPeer  bool
+	peerAlias string
+
+	showReq bool
+	req     *chat.PairRequest
+
+	progress *chat.Progress // 当前聊天最近的文件传输进度
+
+	failPort   string // 最近一次连接失败的目标端口（用于给出防火墙放行命令）
+	connectErr string // 最近一次连接失败的错误（显示在添加好友弹窗内）
+
+	toast string
+}
+
+// update 在主线程上运行 fn 并重绘（win 尚未创建时忽略）。
+func (a *application) update(fn func()) {
+	if a.win != nil {
+		a.win.Update(fn)
+	}
+}
+
+// refreshContacts 从存储与枢纽重建联系人列表（在线的排前面）。
+func (a *application) refreshContacts() {
+	list := a.hub.Store().ListContacts()
+	out := make([]chat.ContactInfo, 0, len(list))
+	for _, ct := range list {
+		out = append(out, chat.ContactInfo{Contact: ct, Online: a.hub.IsOnline(ct.FP)})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Online != out[j].Online {
+			return out[i].Online
+		}
+		return out[i].Name < out[j].Name
+	})
+	a.contacts = out
+}
+
+// contactName 返回联系人的显示名（备注优先）。
+func (a *application) contactName(fp string) string {
+	for _, c := range a.contacts {
+		if c.FP == fp {
+			return displayName(c)
+		}
+	}
+	return "好友 " + shortFP(fp)
+}
+
+// contactAlias 返回联系人备注（可为空）。
+func (a *application) contactAlias(fp string) string {
+	for _, c := range a.contacts {
+		if c.FP == fp {
+			return c.Alias
+		}
+	}
+	return ""
+}
+
+// contactDeviceName 返回联系人设备名。
+func (a *application) contactDeviceName(fp string) string {
+	for _, c := range a.contacts {
+		if c.FP == fp {
+			return c.Name
+		}
+	}
+	return ""
+}
+
+// displayName 返回显示名：备注优先，其次设备名，最后是短指纹。
+func displayName(c chat.ContactInfo) string {
+	if c.Alias != "" {
+		return c.Alias
+	}
+	if c.Name != "" {
+		return c.Name
+	}
+	return "好友 " + shortFP(c.FP)
+}
+
+func shortFP(fp string) string {
+	if len(fp) > 8 {
+		return fp[:8]
+	}
+	return fp
+}
+
+// openChat 打开某个联系人的聊天。
+func (a *application) openChat(fp string) {
+	a.current = fp
+	a.inChat = true
+	a.msgs = nil
+	a.msgSeq = 0
+	for _, m := range a.hub.Store().History(fp, 200) {
+		a.msgSeq++
+		a.msgs = append(a.msgs, msgView{Msg: m, id: a.msgSeq})
+	}
+	a.chatList = ui.ListState{} // 重置滚动位置
+	a.chatList.FollowEnd = true // 跟随最新消息
+	a.inputSession++            // 输入框开始新的编辑会话
+	a.progress = nil
+	a.peerAlias = a.contactAlias(fp)
+}
+
+// appendMsg 把一条消息加入当前聊天（或刷新联系人列表）。
+func (a *application) appendMsg(fp string, m chat.Msg) {
+	if fp == a.current {
+		a.msgSeq++
+		a.msgs = append(a.msgs, msgView{Msg: m, id: a.msgSeq})
+	}
+	a.refreshContacts()
+}
+
+func fmtSize(n int64) string {
+	switch {
+	case n < 1024:
+		return fmt.Sprintf("%d B", n)
+	case n < 1<<20:
+		return fmt.Sprintf("%.1f KB", float64(n)/1024)
+	case n < 1<<30:
+		return fmt.Sprintf("%.1f MB", float64(n)/(1<<20))
+	default:
+		return fmt.Sprintf("%.2f GB", float64(n)/(1<<30))
+	}
+}
+
+// dataDir 返回数据目录：PC 是可执行文件所在目录，Android 是应用专属目录。
+func dataDir() string {
+	if runtime.GOOS == "android" {
+		// PathDocuments 在 Android 上由宿主映射为 getExternalFilesDir（应用专属目录）。
+		if d, err := mygo.App.Path(mygo.PathDocuments); err == nil {
+			return d
+		}
+		return os.TempDir()
+	}
+	exe, err := os.Executable()
+	if err == nil {
+		if real, err := filepath.EvalSymlinks(exe); err == nil {
+			exe = real
+		}
+		dir := filepath.Dir(exe)
+		// go run / mygo dev 的可执行文件在临时目录里，此时退回工作目录。
+		if !strings.Contains(dir, string(os.PathSeparator)+".mygo") &&
+			!strings.Contains(filepath.Base(filepath.Dir(dir)), "go-build") &&
+			!strings.Contains(dir, os.TempDir()) {
+			return dir
+		}
+	}
+	if wd, err := os.Getwd(); err == nil {
+		return wd
+	}
+	return "."
+}
+
+// run 启动应用：初始化枢纽、开窗口、默认开始监听。
+func run() {
+	app := mygo.App
+	app.SetName("BirdNet")
+
+	a := &application{}
+	app.WhenReady(func() {
+		hub, err := chat.NewHub(dataDir(), "我的设备")
+		if err != nil {
+			log.Fatal(err)
+		}
+		a.hub = hub
+		a.isMobile = runtime.GOOS == "android"
+		wireHub(a)
+
+		opts := mygo.WindowOptions{
+			Title:           "BirdNet",
+			Width:           1020,
+			Height:          700,
+			MinWidth:        760,
+			MinHeight:       540,
+			StateKey:        "main",
+			BackgroundColor: "light-dark(#ffffff, #141416)",
+			Content:         ui.View(a.view),
+		}
+		// 桌面端隐藏标题栏，由界面自己留出顶部条（官方实践）。
+		if !a.isMobile {
+			opts.TitleBarStyle = mygo.TitleBarHidden
+			opts.TitleBarHeight = topBarHeight
+		}
+		a.win = mygo.NewWindow(opts)
+
+		// 默认开始监听：固定端口被占用时退回随机端口。
+		if _, err := hub.Listen(DefaultPort); err != nil {
+			_, _ = hub.Listen(0)
+		}
+	})
+	if err := app.Run(); err != nil {
+		log.Fatal(err)
+	}
+}
+
+// wireHub 把聊天事件接到窗口更新上。
+func wireHub(a *application) {
+	hub := a.hub
+	hub.OnPairRequest = func(r chat.PairRequest) {
+		a.update(func() {
+			req := r
+			a.req = &req
+			a.showReq = true
+		})
+	}
+	hub.OnConnState = func(st chat.ConnState) {
+		a.update(func() {
+			a.refreshContacts()
+			// 已是好友的对方重连上线时：如果当前没在聊天，直接打开与其的聊天窗，
+			// 让对方上线即可看到消息，不再重复弹同意框。
+			if st.Online && a.current == "" {
+				for _, ct := range a.contacts {
+					if ct.FP == st.FP {
+						a.openChat(ct.FP)
+						break
+					}
+				}
+			}
+		})
+	}
+	hub.OnMsg = func(ev chat.MsgEvent) {
+		a.update(func() { a.appendMsg(ev.FP, ev.Msg) })
+	}
+	hub.OnProgress = func(p chat.Progress) {
+		a.update(func() {
+			if p.FP == a.current {
+				pp := p
+				a.progress = &pp
+				if p.Done {
+					a.progress = nil
+				}
+			}
+		})
+	}
+}
+
+// palOf 取出当前帧的调色板并设好主题（每个视图入口都从这里开始）。
+func palOf(c *ui.Context) palette {
+	t := *c.Theme()
+	p := paletteFor(&t)
+	useAccent(&t, p)
+	t.Selection = p.accent.Alpha(0.3)
+	c.SetTheme(&t)
+	return p
+}

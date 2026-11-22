@@ -1,0 +1,246 @@
+package main
+
+import (
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/egoist/mygo/ui"
+)
+
+// modals 构建全部弹窗。
+func (a *application) modals(c *ui.Context) {
+	p := palOf(c)
+
+	// 添加好友
+	ui.Modal(c, &a.showAdd, func() {
+		ui.Text(c, "添加好友").FontSize(17).FontWeight(600)
+		ui.Row(c).Gap(8).Padding(10, 0).Children(func() {
+			for _, name := range []string{"扫码添加", "IP 直连"} {
+				scan := name == "扫码添加"
+				on := a.addScan == scan
+				b := ui.Button(c.Key("tab-"+name), name).Grow(1).Radius(8)
+				bg := ui.Transparent
+				if on {
+					bg = p.press
+				} else if b.Hovered() {
+					bg = p.hover
+				}
+				b.Background(b.AnimateColor("bg", bg, tabAnim)).TextColor(t_or(c, on, p))
+				if b.Clicked() {
+					a.addScan = scan
+				}
+			}
+		})
+		if a.addScan {
+			a.scanTab(c, p)
+		} else {
+			a.manualTab(c, p)
+		}
+	})
+
+	// 我的二维码
+	ui.Modal(c, &a.showQR, func() {
+		ui.Text(c, "我的二维码").FontSize(17).FontWeight(600)
+		ui.Column(c).Center().Gap(10).Padding(10).Children(func() {
+			if a.qrBitmap != nil {
+				ui.Image(c, a.qrBitmap).Size(220, 220).Radius(8)
+			} else {
+				ui.Text(c, "（未选择任何地址）").FontSize(12).TextColor(p.muted)
+			}
+			if len(a.qrAddrs) > 1 {
+				ui.Text(c, "勾选要放进二维码的地址（扫码时自动尝试可达的那个）：").FontSize(12).TextColor(p.muted)
+				ui.Row(c).Gap(8).Children(func() {
+					if ui.Button(c.Key("sel-all"), "全选").Clicked() {
+						a.setAllQRSelected(true)
+					}
+					if ui.Button(c.Key("sel-none"), "全不选").Clicked() {
+						a.setAllQRSelected(false)
+					}
+				})
+			}
+			for i, ip := range a.qrAddrs {
+				i, ip := i, ip
+				addr := ip + a.qrPortSuffix
+				ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+					ui.Checkbox(c, &a.qrSel[i], addr)
+					if iconButton(c.Key("copy"), iconCopy, 13, p.muted, "复制 "+addr).Clicked() {
+						c.WriteClipboard(addr)
+						a.toast = "已复制 " + addr
+					}
+				})
+			}
+			// 勾选集合变化后重新生成二维码。
+			if key := a.qrSelKey(); key != a.qrShownKey {
+				a.regenQR(key)
+			}
+			// 本机防火墙放行命令：别人连不上你时用。
+			if port := a.hub.Listening(); port > 0 {
+				a.firewallHint(c, strconv.Itoa(port), p, "对方连不上你？多半是你这边的 Windows 防火墙拦截了入站。复制以下命令在本机运行（会弹出 UAC 确认，点「是」放行端口）：")
+			}
+		})
+	})
+
+	// 设置
+	ui.Modal(c, &a.showSettings, func() {
+		ui.Text(c, "设置").FontSize(17).FontWeight(600)
+		ui.Column(c).Gap(8).Padding(10, 0).Children(func() {
+			ui.Text(c, "我的昵称（对方看到的就是它）").TextColor(p.muted)
+			ui.TextInput(c, &a.nick)
+			ui.Text(c, "监听端口").TextColor(p.muted)
+			ui.TextInput(c, &a.port)
+			if ui.PrimaryButton(c.Key("save"), "保存").Clicked() {
+				a.saveSettings()
+				a.showSettings = false
+			}
+			ui.Textf(c, "我的指纹 %s", a.hub.Fingerprint()).FontSize(11).TextColor(p.faint)
+			ui.Textf(c, "数据目录 %s", a.hub.Store().BaseDir()).FontSize(11).TextColor(p.faint)
+		})
+	})
+
+	// 联系人选项
+	ui.Modal(c, &a.showPeer, func() {
+		ui.Text(c, a.contactName(a.current)).FontSize(17).FontWeight(600)
+		ui.Column(c).Gap(8).Padding(10, 0).Children(func() {
+			if dn := a.contactDeviceName(a.current); dn != "" {
+				ui.Textf(c, "设备名称 %s（对方可见）", dn).FontSize(12).TextColor(p.muted)
+			}
+			ui.Text(c, "备注名（仅本机显示，对方看不到）").TextColor(p.muted)
+			ui.TextInput(c, &a.peerAlias).Placeholder("不填则显示设备名")
+			if ui.PrimaryButton(c.Key("save-alias"), "保存备注").Clicked() {
+				a.renameCurrent(a.peerAlias)
+				a.showPeer = false
+			}
+			ui.Row(c).Gap(8).Justify(ui.End).Padding(6, 0).Children(func() {
+				if iconButton(c.Key("clear"), iconTrash, 15, p.danger, "清空聊天记录").Clicked() {
+					a.hub.Store().ClearHistory(a.current)
+					a.openChat(a.current)
+					a.showPeer = false
+				}
+				if iconButton(c.Key("del"), iconX, 15, p.danger, "删除好友").Clicked() {
+					a.hub.Store().RemoveContact(a.current)
+					a.inChat = false
+					a.current = ""
+					a.refreshContacts()
+					a.showPeer = false
+				}
+			})
+			ui.Textf(c, "指纹 %s", a.current).FontSize(11).TextColor(p.faint)
+		})
+	})
+
+	// 连接请求（需同意）
+	ui.Modal(c, &a.showReq, func() {
+		ui.Text(c, "连接请求").FontSize(17).FontWeight(600)
+		ui.Column(c).Gap(8).Padding(10).Children(func() {
+			if a.req != nil {
+				ui.Textf(c, "%s（%s）请求与你建立加密会话", a.req.Name, a.req.Addr)
+				ui.Textf(c, "指纹 %s", a.req.FP).FontSize(11).TextColor(p.faint)
+			}
+			ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
+				if ui.Button(c.Key("deny"), "拒绝").Clicked() {
+					a.respond(false)
+				}
+				if ui.PrimaryButton(c.Key("allow"), "同意").Clicked() {
+					a.respond(true)
+				}
+			})
+		})
+	})
+}
+
+// scanTab 是添加好友弹窗的扫码页。
+func (a *application) scanTab(c *ui.Context, p palette) {
+	ui.Column(c).Gap(8).Children(func() {
+		ui.Text(c, "对准对方「我的二维码」拍照即可自动连接").TextColor(p.muted)
+		if a.scanMsg != "" {
+			ui.Text(c, a.scanMsg).TextColor(p.muted)
+		}
+		if a.connecting {
+			ui.Text(c, "连接中…等待对方同意").TextColor(p.muted)
+			ui.Progress(c, -1)
+			if ui.Button(c.Key("cancel-scan"), "取消").Clicked() {
+				a.cancelConnect()
+			}
+		}
+		if a.connectErr != "" {
+			ui.Text(c, a.connectErr).FontSize(12).TextColor(p.danger)
+		}
+		if pillButton(c.Key("shoot"), iconScan, "拍照识别二维码").Clicked() && !a.connecting {
+			a.scanQR()
+		}
+		// 扫码连接失败后的防火墙提示。
+		if a.failPort != "" && !a.connecting {
+			a.firewallHint(c, a.failPort, p, "刚才连接失败了。如果一直超时，多半是对方的 Windows 防火墙拦截了入站。把下面的命令发给对方运行（弹 UAC 确认即可放行端口）：")
+		}
+	})
+}
+
+// manualTab 是添加好友弹窗的 IP 直连页。
+func (a *application) manualTab(c *ui.Context, p palette) {
+	ui.Column(c).Gap(8).Children(func() {
+		ui.Text(c, "对方地址（ip:端口）").TextColor(p.muted)
+		ui.TextInput(c, &a.manualAddr).Placeholder("192.168.1.8:27950").AutoFocus()
+		ui.Text(c, "对方指纹（可选，用于校验身份）").TextColor(p.muted)
+		ui.TextInput(c, &a.manualFP).Placeholder("64 位十六进制，扫码时自动带上")
+		if a.connecting {
+			ui.Text(c, "连接中…等待对方同意").TextColor(p.muted)
+			ui.Progress(c, -1)
+			if ui.Button(c.Key("cancel-manual"), "取消").Clicked() {
+				a.cancelConnect()
+			}
+		}
+		if a.connectErr != "" {
+			ui.Text(c, a.connectErr).FontSize(12).TextColor(p.danger)
+		}
+		if pillButton(c.Key("connect"), iconLink, "连接").Clicked() && !a.connecting {
+			addr := strings.TrimSpace(a.manualAddr)
+			fp := strings.ToLower(strings.TrimSpace(a.manualFP))
+			if addr == "" {
+				a.toast = "请输入对方的 ip:端口"
+			} else if fp != "" && !fpPattern.MatchString(fp) {
+				a.toast = "指纹格式不对（应为 64 位十六进制）"
+			} else {
+				// 弹窗保持打开，显示「等待对方同意中」，成功或失败后再更新状态。
+				a.connect(addr, fp)
+			}
+		}
+		// 主动显示防火墙放行命令：输入 ip:端口 后立即可复制发给对方，
+		// 不用等连接失败再排查。
+		if !a.connecting {
+			port := portOf(strings.TrimSpace(a.manualAddr))
+			if port == "" {
+				port = a.failPort
+			}
+			if port != "" {
+				a.firewallHint(c, port, p, "如果对方一直连不上（超时），多半是对方的 Windows 防火墙拦截了入站。可提前把下面的命令发给对方运行（弹 UAC 确认即可放行端口）：")
+			}
+		}
+	})
+}
+
+// firewallHint 渲染防火墙放行命令提示（主动显示，不必等连接失败）。
+func (a *application) firewallHint(c *ui.Context, port string, p palette, note string) {
+	ui.Column(c).Gap(6).Padding(10, 0).Children(func() {
+		ui.Text(c, note).FontSize(12).TextColor(p.muted)
+		cmd := firewallCommand(port)
+		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, cmd).FontSize(11).Grow(1)
+			if iconButton(c.Key("copy-cmd"), iconCopy, 13, p.muted, "复制命令").Clicked() {
+				c.WriteClipboard(cmd)
+				a.toast = "已复制防火墙放行命令"
+			}
+		})
+	})
+}
+
+// tabAnim 是弹窗里 tab 按钮底色的渐变。
+var tabAnim = ui.Animation{Duration: 120 * time.Millisecond}
+
+// t_or 返回 tab 的文字颜色：选中的用强调色，其余用普通文字色。
+func t_or(c *ui.Context, on bool, p palette) ui.Color {
+	if on {
+		return p.accent
+	}
+	return p.text
+}

@@ -1,0 +1,318 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"image"
+	_ "image/jpeg"
+	_ "image/png"
+	"os"
+	"regexp"
+	"strconv"
+	"strings"
+
+	"birdnet/internal/chat"
+
+	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/plugins/imagepicker"
+	"github.com/egoist/mygo/ui"
+	"github.com/makiuchi-d/gozxing"
+	qrdecode "github.com/makiuchi-d/gozxing/qrcode"
+	"github.com/skip2/go-qrcode"
+)
+
+// ---- 动作（goroutine + update）----
+
+func (a *application) connect(addr, fp string) {
+	a.connectAddrs([]string{addr}, fp)
+}
+
+// connectAddrs 依次尝试多个地址（扫码得到的二维码可能含对方全部网卡 IP），
+// 第一个连上的生效。等待对方同意期间弹窗保持打开，可随时取消。
+func (a *application) connectAddrs(addrs []string, fp string) {
+	a.update(func() {
+		a.connecting = true
+		a.connectErr = ""
+	})
+	go func() {
+		var (
+			ct  chat.Contact
+			err error
+		)
+		for _, addr := range addrs {
+			ct, err = a.hub.Connect(addr, fp)
+			if err == nil {
+				break
+			}
+		}
+		if err != nil {
+			a.update(func() {
+				a.connecting = false
+				a.connectErr = err.Error()
+				a.toast = err.Error()
+				if p := portOf(addrs[len(addrs)-1]); p != "" {
+					a.failPort = p
+				}
+			})
+			return
+		}
+		a.update(func() {
+			a.connecting = false
+			a.connectErr = ""
+			a.failPort = ""
+			a.showAdd = false
+			a.refreshContacts()
+			a.openChat(ct.FP)
+			a.toast = "已连接 " + displayName(chat.ContactInfo{Contact: ct})
+		})
+	}()
+}
+
+// cancelConnect 用户主动取消等待同意的连接。
+func (a *application) cancelConnect() {
+	if a.hub != nil {
+		a.hub.CancelConnect()
+	}
+	a.connecting = false
+	a.connectErr = ""
+}
+
+func (a *application) respond(allow bool) {
+	if a.req == nil {
+		return
+	}
+	req := *a.req
+	a.req = nil
+	a.showReq = false
+	go func() {
+		if err := a.hub.Respond(req.ID, allow); err != nil {
+			a.update(func() { a.toast = err.Error() })
+		}
+	}()
+}
+
+func (a *application) showMyQR() {
+	go func() {
+		port := a.hub.Listening()
+		ips := chat.LocalIPs()
+		if port == 0 {
+			a.update(func() { a.toast = "服务尚未监听，请先在设置里开启" })
+			return
+		}
+		if len(ips) == 0 {
+			a.update(func() { a.toast = "没有可用的局域网 IP" })
+			return
+		}
+		// 二维码里带上全部局域网地址（逗号分隔），扫码端会逐个尝试可达的那个。
+		content := fmt.Sprintf("birdnet://%s:%d/%s/%s", strings.Join(ips, ","), port, a.hub.Fingerprint(), a.hub.Name())
+		png, err := qrcode.Encode(content, qrcode.Medium, 512)
+		if err != nil {
+			a.update(func() { a.toast = "生成二维码失败：" + err.Error() })
+			return
+		}
+		bmp, err := ui.DecodeBitmap(png)
+		if err != nil {
+			a.update(func() { a.toast = "生成二维码失败：" + err.Error() })
+			return
+		}
+		a.update(func() {
+			a.qrBitmap = bmp
+			a.qrAddrs = ips
+			a.qrSel = make([]bool, len(ips))
+			for i := range a.qrSel {
+				a.qrSel[i] = true
+			}
+			a.qrShownKey = strings.Join(ips, ",")
+			a.qrPortSuffix = fmt.Sprintf(":%d", port)
+			a.showQR = true
+		})
+	}()
+}
+
+// qrSelKey 返回当前勾选的地址集合（逗号连接）。
+func (a *application) qrSelKey() string {
+	return strings.Join(a.selectedQRIPs(), ",")
+}
+
+// selectedQRIPs 返回勾选进二维码的 IP 列表。
+func (a *application) selectedQRIPs() []string {
+	var out []string
+	for i, ip := range a.qrAddrs {
+		if i < len(a.qrSel) && a.qrSel[i] {
+			out = append(out, ip)
+		}
+	}
+	return out
+}
+
+func (a *application) setAllQRSelected(v bool) {
+	for i := range a.qrSel {
+		a.qrSel[i] = v
+	}
+}
+
+// regenQR 按当前勾选集合重新生成二维码（key 为调用时勾选集合，防重复生成）。
+func (a *application) regenQR(key string) {
+	a.qrShownKey = key
+	port := a.hub.Listening()
+	ips := a.selectedQRIPs()
+	if len(ips) == 0 || port == 0 {
+		a.qrBitmap = nil
+		return
+	}
+	content := fmt.Sprintf("birdnet://%s:%d/%s/%s", strings.Join(ips, ","), port, a.hub.Fingerprint(), a.hub.Name())
+	png, err := qrcode.Encode(content, qrcode.Medium, 512)
+	if err != nil {
+		a.toast = "生成二维码失败：" + err.Error()
+		return
+	}
+	bmp, err := ui.DecodeBitmap(png)
+	if err != nil {
+		a.toast = "生成二维码失败：" + err.Error()
+		return
+	}
+	a.qrBitmap = bmp
+}
+
+func (a *application) scanQR() {
+	a.update(func() { a.scanMsg = "正在打开相机…" })
+	go func() {
+		path, err := imagepicker.Capture(context.Background())
+		if err != nil {
+			a.update(func() { a.scanMsg = "相机不可用：" + err.Error() })
+			return
+		}
+		if path == "" { // 用户取消
+			a.update(func() { a.scanMsg = "" })
+			return
+		}
+		text, err := decodeQRImage(path)
+		if err != nil {
+			a.update(func() { a.scanMsg = "未能识别二维码，请对准后重试" })
+			return
+		}
+		p := parseQR(text)
+		if p == nil {
+			a.update(func() { a.scanMsg = "识别到了二维码，但不是 BirdNet 的连接码" })
+			return
+		}
+		// 弹窗保持打开，显示「等待对方同意中」，成功后由 connectAddrs 关闭。
+		a.connectAddrs(p.addrs, p.fp)
+	}()
+}
+
+func (a *application) sendFile() {
+	if a.current == "" || a.hub == nil {
+		return
+	}
+	fp := a.current
+	go func() {
+		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+			Parent: a.win,
+			Title:  "选择要发送的文件",
+			Filters: []mygo.FileFilter{
+				{Name: "所有文件", Extensions: []string{"*"}},
+			},
+		})
+		if err != nil || len(paths) == 0 {
+			return
+		}
+		if err := a.hub.SendFile(fp, paths[0]); err != nil {
+			a.update(func() { a.toast = err.Error() })
+		}
+	}()
+}
+
+func (a *application) saveSettings() {
+	if name := strings.TrimSpace(a.nick); name != "" {
+		a.hub.SetName(name)
+	}
+	if port, err := strconv.Atoi(strings.TrimSpace(a.port)); err == nil && port > 0 && port != a.hub.Listening() {
+		a.hub.StopListen()
+		if _, err := a.hub.Listen(port); err != nil {
+			if _, err2 := a.hub.Listen(0); err2 != nil {
+				a.toast = "开启服务失败：" + err2.Error()
+			} else {
+				a.toast = "端口被占用，已改用随机端口"
+			}
+		}
+	}
+	a.refreshContacts()
+}
+
+// renameCurrent 保存当前联系人的备注。
+func (a *application) renameCurrent(name string) {
+	name = strings.TrimSpace(name)
+	if a.current == "" {
+		return
+	}
+	for _, ct := range a.hub.Store().ListContacts() {
+		if ct.FP == a.current {
+			ct.Alias = name // 备注存独立字段，不覆盖设备名
+			_ = a.hub.Store().SaveContact(ct)
+			break
+		}
+	}
+	a.refreshContacts()
+	a.peerAlias = name
+}
+
+// ---- 二维码解析 ----
+
+var qrPattern = regexp.MustCompile(`^birdnet://([\d.]+(?:,[\d.]+)*):(\d+)/([0-9a-fA-F]{64})(?:/(.*))?$`)
+var fpPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+type qrInfo struct {
+	addrs []string // "ip:端口" 列表，可能对应多个网卡，按顺序逐个尝试
+	fp    string
+	name  string
+}
+
+func parseQR(text string) *qrInfo {
+	m := qrPattern.FindStringSubmatch(strings.TrimSpace(text))
+	if m == nil {
+		return nil
+	}
+	ips := strings.Split(m[1], ",")
+	addrs := make([]string, len(ips))
+	for i, ip := range ips {
+		addrs[i] = ip + ":" + m[2]
+	}
+	return &qrInfo{addrs: addrs, fp: strings.ToLower(m[3]), name: m[4]}
+}
+
+// decodeQRImage 从图片文件里解出二维码文本。
+func decodeQRImage(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	img, _, err := image.Decode(f)
+	if err != nil {
+		return "", err
+	}
+	bmp, err := gozxing.NewBinaryBitmapFromImage(img)
+	if err != nil {
+		return "", err
+	}
+	res, err := qrdecode.NewQRCodeReader().Decode(bmp, nil)
+	if err != nil {
+		return "", err
+	}
+	return res.GetText(), nil
+}
+
+// firewallCommand 返回在对方/本机放行 TCP 入站端口的一行命令。
+// 通过 Start-Process -Verb RunAs 自动弹出 UAC 提权确认，无需先开管理员终端。
+func firewallCommand(port string) string {
+	return fmt.Sprintf(`powershell -Command "Start-Process netsh -ArgumentList 'advfirewall firewall add rule name=BirdNet dir=in action=allow protocol=TCP localport=%s' -Verb RunAs"`, port)
+}
+
+// portOf 从 "ip:端口" 里取出端口部分。
+func portOf(addr string) string {
+	if i := strings.LastIndex(addr, ":"); i >= 0 {
+		return addr[i+1:]
+	}
+	return ""
+}
