@@ -265,3 +265,64 @@ func TestCancelConnectWhileWaitingConsent(t *testing.T) {
 		t.Fatal("取消后 Connect 未返回")
 	}
 }
+
+func TestRenamePropagation(t *testing.T) {
+	alice, _ := newTestHub(t, "Alice")
+	bob, _ := newTestHub(t, "Bob")
+	port, err := bob.Listen(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := alice.Connect(fmt.Sprintf("127.0.0.1:%d", port), ""); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	waitFor(t, 5*time.Second, func() bool { return bob.IsOnline(alice.Fingerprint()) }, "上线")
+
+	// Bob 先给 Alice 设个备注，之后改名不应覆盖备注。
+	bob.Store().SaveContact(Contact{FP: alice.Fingerprint(), Alias: "老A"})
+
+	alice.SetName("Alicia")
+	waitFor(t, 5*time.Second, func() bool {
+		for _, c := range bob.Store().ListContacts() {
+			if c.FP == alice.Fingerprint() && c.Name == "Alicia" {
+				return true
+			}
+		}
+		return false
+	}, "Bob 未收到 Alice 的新设备名")
+	for _, c := range bob.Store().ListContacts() {
+		if c.FP == alice.Fingerprint() && c.Alias != "老A" {
+			t.Fatalf("备注被改名覆盖: %+v", c)
+		}
+	}
+}
+
+func TestKnownContactAutoAccept(t *testing.T) {
+	alice, _ := newTestHub(t, "Alice")
+	bob, _ := newTestHub(t, "Bob")
+	port, err := bob.Listen(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 第一次：走同意流程（ConsentHook）建立好友关系。
+	if _, err := alice.Connect(fmt.Sprintf("127.0.0.1:%d", port), ""); err != nil {
+		t.Fatalf("第一次连接失败: %v", err)
+	}
+	waitFor(t, 5*time.Second, func() bool { return bob.IsOnline(alice.Fingerprint()) }, "第一次上线")
+
+	// 断开后取消同意钩子：已是好友的再次连接应自动同意，不再弹请求。
+	alice.Disconnect(bob.Fingerprint())
+	waitFor(t, 5*time.Second, func() bool { return !bob.IsOnline(alice.Fingerprint()) }, "离线")
+	bob.ConsentHook = nil
+	prompts := 0
+	bob.OnPairRequest = func(req PairRequest) { prompts++ }
+
+	if _, err := alice.Connect(fmt.Sprintf("127.0.0.1:%d", port), ""); err != nil {
+		t.Fatalf("重连失败: %v", err)
+	}
+	waitFor(t, 5*time.Second, func() bool { return bob.IsOnline(alice.Fingerprint()) }, "重连上线")
+	time.Sleep(200 * time.Millisecond) // 给可能误发的请求留时间
+	if prompts != 0 {
+		t.Fatalf("已是好友不应再弹同意请求，弹了 %d 次", prompts)
+	}
+}

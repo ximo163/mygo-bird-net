@@ -153,11 +153,19 @@ func (h *Hub) Name() string {
 	return h.name
 }
 
-// SetName 修改本机昵称。
+// SetName 修改本机昵称，并推送给所有在线好友。
 func (h *Hub) SetName(name string) {
 	h.mu.Lock()
 	h.name = name
+	sessions := make([]*session, 0, len(h.sessions))
+	for _, s := range h.sessions {
+		sessions = append(sessions, s)
+	}
 	h.mu.Unlock()
+	f := &proto.Frame{Type: proto.TypeRename, Name: name}
+	for _, s := range sessions {
+		go s.write(f)
+	}
 }
 
 // Store 返回存储（联系人与聊天记录）。
@@ -253,6 +261,14 @@ func (h *Hub) acceptInbound(raw net.Conn) {
 		return
 	}
 
+	// 已是好友：直接同意，不再重复询问（对方重连时状态也会即时更新）。
+	for _, ct := range h.store.ListContacts() {
+		if ct.FP == hello.FP {
+			go h.Respond(req.id, true)
+			return
+		}
+	}
+
 	// 5 分钟内没有答复就关闭（给用户足够时间注意弹窗）。
 	timer := time.AfterFunc(300*time.Second, func() { h.Respond(req.id, false) })
 	_ = timer
@@ -299,6 +315,7 @@ func (h *Hub) Respond(id string, allow bool) error {
 	for _, old := range h.store.ListContacts() {
 		if old.FP == c.FP {
 			c.Name = old.Name
+			c.Alias = old.Alias
 			break
 		}
 	}
@@ -363,6 +380,7 @@ func (h *Hub) Connect(addr string, expectFP string) (Contact, error) {
 	for _, old := range h.store.ListContacts() {
 		if old.FP == hello.FP {
 			c.Name = old.Name
+			c.Alias = old.Alias
 			found = true
 		}
 	}
@@ -599,6 +617,22 @@ func (s *session) readLoop() {
 			s.recvChunk(frame)
 		case proto.TypeFileEnd:
 			s.endRecv(frame)
+		case proto.TypeRename:
+			// 对端改了设备名：更新本机记录（保留备注），刷新界面。
+			if frame.Name != "" && frame.Name != s.name {
+				s.name = frame.Name
+				c := Contact{FP: s.fp, Name: frame.Name}
+				for _, old := range s.hub.store.ListContacts() {
+					if old.FP == s.fp {
+						c.Alias = old.Alias
+						break
+					}
+				}
+				_ = s.hub.store.SaveContact(c)
+				if s.hub.OnConnState != nil {
+					s.hub.OnConnState(ConnState{FP: s.fp, Name: frame.Name, Online: true})
+				}
+			}
 		case proto.TypePing, proto.TypeHello:
 			// 忽略
 		case proto.TypeBye:

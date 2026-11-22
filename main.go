@@ -136,11 +136,39 @@ func (a *application) contactName(fp string) string {
 	return "好友 " + shortFP(fp)
 }
 
+// contactAlias 返回联系人备注（可为空）。
+func (a *application) contactAlias(fp string) string {
+	for _, c := range a.contacts {
+		if c.FP == fp {
+			return c.Alias
+		}
+	}
+	return ""
+}
+
+// contactDeviceName 返回联系人设备名。
+func (a *application) contactDeviceName(fp string) string {
+	for _, c := range a.contacts {
+		if c.FP == fp {
+			return c.Name
+		}
+	}
+	return ""
+}
+
 func displayName(c chat.ContactInfo) string {
+	if c.Alias != "" { // 备注（本机自定）优先
+		return c.Alias
+	}
 	if c.Name != "" {
 		return c.Name
 	}
 	return "好友 " + shortFP(c.FP)
+}
+
+// deviceName 返回对方的设备名（区别于备注）。
+func deviceName(c chat.ContactInfo) string {
+	return c.Name
 }
 
 func shortFP(fp string) string {
@@ -164,7 +192,7 @@ func (a *application) openChat(fp string) {
 	a.chatList.FollowEnd = true // 跟随最新消息
 	a.inputSession++            // 输入框开始新的编辑会话
 	a.progress = nil
-	a.peerAlias = a.contactName(fp)
+	a.peerAlias = a.contactAlias(fp)
 }
 
 // appendMsg 把一条消息加入当前聊天（或刷新联系人列表）。
@@ -299,7 +327,18 @@ func (a *application) contactRow(c *ui.Context, i int) {
 	}
 	row.Children(func() {
 		ui.Avatar(c, displayName(ct), nil)
-		ui.Text(c, displayName(ct)).Grow(1)
+		col := ui.Column(c).Gap(1).Grow(1)
+		if ct.Alias != "" && ct.Name != "" && ct.Alias != ct.Name {
+			// 有备注时旁边显示设备名。
+			col.Children(func() {
+				ui.Text(c, displayName(ct))
+				ui.Text(c, "设备名 " + ct.Name).FontSize(11).TextColor(t.TextMuted)
+			})
+		} else {
+			col.Children(func() {
+				ui.Text(c, displayName(ct))
+			})
+		}
 		dot := ui.Box(c).Size(9, 9).Radius(4.5).Label("在线状态")
 		if ct.Online {
 			dot.Background(ui.Hex("#22c55e"))
@@ -348,7 +387,7 @@ func (a *application) chatPane(c *ui.Context) {
 				}
 			})
 			if ui.Button(c.Key("peer-menu"), "⋯").Label("联系人选项").Clicked() {
-				a.peerAlias = a.contactName(a.current)
+				a.peerAlias = a.contactAlias(a.current)
 				a.showPeer = true
 			}
 		})
@@ -471,6 +510,22 @@ func timeLabel(at string) string {
 	return ts.Format("15:04")
 }
 
+// firewallHint 渲染防火墙放行命令提示（主动显示，不必等连接失败）。
+func (a *application) firewallHint(c *ui.Context, port, note string) {
+	t := c.Theme()
+	ui.Column(c).Gap(6).Padding(10, 0).Children(func() {
+		ui.Text(c, note).FontSize(12).TextColor(t.TextMuted)
+		cmd := firewallCommand(port)
+		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, cmd).FontSize(11).Grow(1)
+			if ui.Button(c, "复制命令").Clicked() {
+				c.WriteClipboard(cmd)
+				a.toast = "已复制防火墙放行命令"
+			}
+		})
+	})
+}
+
 // ---- 弹窗 ----
 
 func (a *application) modals(c *ui.Context) {
@@ -511,6 +566,10 @@ func (a *application) modals(c *ui.Context) {
 				if ui.PrimaryButton(c, "📷 拍照识别二维码").Disabled(a.connecting).Clicked() {
 					a.scanQR()
 				}
+				// 扫码连接失败后的防火墙提示。
+				if a.failPort != "" && !a.connecting {
+					a.firewallHint(c, a.failPort, "刚才连接失败了。如果一直超时，多半是对方的 Windows 防火墙拦截了入站。把下面的命令发给对方运行（弹 UAC 确认即可放行端口）：")
+				}
 			})
 		} else {
 			ui.Column(c).Gap(8).Children(func() {
@@ -540,20 +599,17 @@ func (a *application) modals(c *ui.Context) {
 						a.connect(addr, fp)
 					}
 				}
-			})
-		}
-		// 连接失败后的防火墙提示：把放行命令发给对方运行。
-		if a.failPort != "" {
-			ui.Column(c).Gap(6).Padding(10, 0).Children(func() {
-				ui.Text(c, "刚才连接失败了。如果一直超时，多半是对方的 Windows 防火墙拦截了入站。把下面的命令发给对方运行（会弹出 UAC 确认，点「是」即可放行端口）：").FontSize(12).TextColor(t.TextMuted)
-				cmd := firewallCommand(a.failPort)
-				ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-					ui.Text(c, cmd).FontSize(11).Grow(1)
-					if ui.Button(c, "复制命令").Clicked() {
-						c.WriteClipboard(cmd)
-						a.toast = "已复制防火墙放行命令"
+				// 主动显示防火墙放行命令：输入 ip:端口 后立即可复制发给对方，
+				// 不用等连接失败再排查。
+				if !a.connecting {
+					port := portOf(strings.TrimSpace(a.manualAddr))
+					if port == "" {
+						port = a.failPort
 					}
-				})
+					if port != "" {
+						a.firewallHint(c, port, "如果对方一直连不上（超时），多半是对方的 Windows 防火墙拦截了入站。可提前把下面的命令发给对方运行（弹 UAC 确认即可放行端口）：")
+					}
+				}
 			})
 		}
 	})
@@ -631,8 +687,11 @@ func (a *application) modals(c *ui.Context) {
 	ui.Modal(c, &a.showPeer, func() {
 		ui.Text(c, a.contactName(a.current)).FontSize(17).Bold()
 		ui.Column(c).Gap(8).Padding(10, 0).Children(func() {
-			ui.Text(c, "备注名").TextColor(t.TextMuted)
-			ui.TextInput(c, &a.peerAlias)
+			if dn := a.contactDeviceName(a.current); dn != "" {
+				ui.Textf(c, "设备名称 %s（对方可见）", dn).FontSize(12).TextColor(t.TextMuted)
+			}
+			ui.Text(c, "备注名（仅本机显示，对方看不到）").TextColor(t.TextMuted)
+			ui.TextInput(c, &a.peerAlias).Placeholder("不填则显示设备名")
 			if ui.PrimaryButton(c, "保存备注").Clicked() {
 				a.renameCurrent(a.peerAlias)
 				a.showPeer = false
@@ -896,12 +955,12 @@ func (a *application) saveSettings() {
 
 func (a *application) renameCurrent(name string) {
 	name = strings.TrimSpace(name)
-	if name == "" || a.current == "" {
+	if a.current == "" {
 		return
 	}
 	for _, ct := range a.hub.Store().ListContacts() {
 		if ct.FP == a.current {
-			ct.Name = name
+			ct.Alias = name // 备注存独立字段，不覆盖设备名
 			_ = a.hub.Store().SaveContact(ct)
 			break
 		}
@@ -1032,8 +1091,20 @@ func wireHub(a *application) {
 			a.showReq = true
 		})
 	}
-	hub.OnConnState = func(chat.ConnState) {
-		a.update(func() { a.refreshContacts() })
+	hub.OnConnState = func(st chat.ConnState) {
+		a.update(func() {
+			a.refreshContacts()
+			// 已是好友的对方重连上线时：如果当前没在聊天，直接打开与其的聊天窗，
+			// 让对方上线即可看到消息，不再重复弹同意框。
+			if st.Online && a.current == "" {
+				for _, ct := range a.contacts {
+					if ct.FP == st.FP {
+						a.openChat(ct.FP)
+						break
+					}
+				}
+			}
+		})
 	}
 	hub.OnMsg = func(ev chat.MsgEvent) {
 		a.update(func() { a.appendMsg(ev.FP, ev.Msg) })

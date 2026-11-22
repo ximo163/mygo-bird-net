@@ -14,10 +14,11 @@ import (
 
 // Contact 是通讯录里的一个联系人。
 type Contact struct {
-	FP      string `json:"fp"`      // 指纹，唯一
-	Name    string `json:"name"`    // 昵称
-	Addr    string `json:"addr"`    // 最近一次的 ip:port
-	AddedAt string `json:"addedAt"` // RFC3339
+	FP      string `json:"fp"`           // 指纹，唯一
+	Name    string `json:"name"`         // 设备名（对方改了会自动更新）
+	Alias   string `json:"alias,omitempty"` // 备注（本机自定，不发给对方）
+	Addr    string `json:"addr"`         // 最近一次的 ip:port
+	AddedAt string `json:"addedAt"`      // RFC3339
 }
 
 // ContactInfo 是带在线状态的联系人。
