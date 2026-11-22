@@ -64,17 +64,17 @@ func (a *application) sidebar(c *ui.Context, p palette) {
 	}
 	box.Children(func() {
 		// 顶部：我的身份。桌面端顶部条可拖动窗口、给系统按钮让位。
-		ui.Row(c).Height(topBarHeight+20).Padding(a.topInset(), 14, 6, 14).Gap(10).
+		// 不固定高度：顶部留出系统按钮条的内边距，行高由内容自适应。
+		ui.Row(c).Padding(a.topInset()+4, 14, 8, 14).Gap(10).
 			AlignItems(ui.Center).DragWindow().Children(func() {
-			ui.Spacer(c)
 			ui.Avatar(c, a.hub.Name(), nil)
-			ui.Column(c).Grow(1).Gap(1).Children(func() {
-				ui.Text(c, a.hub.Name()).FontSize(14).FontWeight(600).SingleLine()
+			ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(1).Children(func() {
+				ui.Text(c, a.hub.Name()).FontSize(14).FontWeight(600).SingleLine().Shrink(1).MinWidth(0)
 				port := a.hub.Listening()
 				if port > 0 {
-					ui.Textf(c, "服务中 · 端口 %d", port).FontSize(11.5).TextColor(p.muted)
+					ui.Textf(c, "服务中 · 端口 %d", port).FontSize(11.5).TextColor(p.muted).SingleLine().Shrink(1).MinWidth(0)
 				} else {
-					ui.Text(c, "服务已停止").FontSize(11.5).TextColor(p.muted)
+					ui.Text(c, "服务已停止").FontSize(11.5).TextColor(p.muted).SingleLine().Shrink(1).MinWidth(0)
 				}
 			})
 			if iconButton(c.Key("qr"), iconQR, 16, p.muted, "我的二维码").Clicked() {
@@ -118,7 +118,7 @@ func (a *application) sidebar(c *ui.Context, p palette) {
 			if len(ips) > 1 {
 				label = fmt.Sprintf("%s 等 %d 个地址", ips[0], len(ips))
 			}
-			ui.Textf(c, "%s", label).FontSize(11.5).TextColor(p.muted).Grow(1).SingleLine()
+			ui.Textf(c, "%s", label).FontSize(11.5).TextColor(p.muted).Grow(1).Shrink(1).MinWidth(0).SingleLine()
 			if iconButton(c.Key("copy-addr"), iconCopy, 13, p.muted, "复制地址").Clicked() {
 				addr := fmt.Sprintf("%s:%d", ips[0], port)
 				c.WriteClipboard(addr)
@@ -144,10 +144,10 @@ func (a *application) contactRow(c *ui.Context, i int, p palette) {
 	row.Background(row.AnimateColor("bg", bg, ui.Animation{Duration: 120 * time.Millisecond}))
 	row.Children(func() {
 		ui.Avatar(c, displayName(ct), nil)
-		ui.Column(c).Gap(1).Grow(1).Children(func() {
-			ui.Text(c, displayName(ct)).FontSize(13.5).FontWeight(500).SingleLine()
+		ui.Column(c).Gap(1).Grow(1).Shrink(1).MinWidth(0).Children(func() {
+			ui.Text(c, displayName(ct)).FontSize(13.5).FontWeight(500).SingleLine().Shrink(1).MinWidth(0)
 			if ct.Alias != "" && ct.Name != "" && ct.Alias != ct.Name {
-				ui.Text(c, "设备名 "+ct.Name).FontSize(11).TextColor(p.faint).SingleLine()
+				ui.Text(c, "设备名 "+ct.Name).FontSize(11).TextColor(p.faint).SingleLine().Shrink(1).MinWidth(0)
 			} else {
 				// 无备注时底部一行显示在线状态文字。
 				if ct.Online {

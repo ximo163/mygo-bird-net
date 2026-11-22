@@ -25,8 +25,8 @@ func (a *application) chatPane(c *ui.Context, p palette) {
 		}
 	}
 	ui.Column(c).Fill().Children(func() {
-		// 头部：桌面端顶部条给系统按钮让位并可拖动窗口。
-		head := ui.Row(c).Height(topBarHeight+16).Padding(a.topInset(), 16, 0, 16).Gap(10).
+		// 头部：桌面端顶部条给系统按钮让位并可拖动窗口。不固定高度，内边距自适应。
+		head := ui.Row(c).Padding(a.topInset()+4, 16, 8, 16).Gap(10).
 			AlignItems(ui.Center)
 		if !a.isMobile {
 			head.DragWindow()
@@ -38,12 +38,12 @@ func (a *application) chatPane(c *ui.Context, p palette) {
 					a.current = ""
 				}
 			}
-			ui.Column(c).Grow(1).Gap(1).Children(func() {
-				ui.Text(c, a.contactName(a.current)).FontSize(15).FontWeight(600).SingleLine()
+			ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(1).Children(func() {
+				ui.Text(c, a.contactName(a.current)).FontSize(15).FontWeight(600).SingleLine().Shrink(1).MinWidth(0)
 				if online {
-					ui.Text(c, "在线 · TLS 加密").FontSize(11.5).TextColor(p.accent)
+					ui.Text(c, "在线 · TLS 加密").FontSize(11.5).TextColor(p.accent).SingleLine().Shrink(1).MinWidth(0)
 				} else {
-					ui.Text(c, "离线").FontSize(11.5).TextColor(p.faint)
+					ui.Text(c, "离线").FontSize(11.5).TextColor(p.faint).SingleLine().Shrink(1).MinWidth(0)
 				}
 			})
 			if iconButton(c.Key("peer-menu"), iconMore, 17, p.muted, "联系人选项").Clicked() {
