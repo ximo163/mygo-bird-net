@@ -1,6 +1,7 @@
 package chat
 
 import (
+	"archive/zip"
 	"bufio"
 	"crypto/rand"
 	"crypto/tls"
@@ -8,8 +9,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -467,26 +470,103 @@ func (h *Hub) SendText(fp, text string) (Msg, error) {
 	return m, nil
 }
 
-// SendFile 发送本地文件 path 给 fp。
+// SendFile 发送本地文件 path 给 fp。path 是文件夹时改为打包后发送。
 func (h *Hub) SendFile(fp, path string) error {
+	st, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if st.IsDir() {
+		return h.SendFolder(fp, path)
+	}
+	return h.sendPath(fp, path, filepathBase(path), st)
+}
+
+// SendFolder 把整个文件夹打包成一个 zip（保留内部目录结构）后发送。
+// 接收方收到的就是一个普通的 zip 文件。
+func (h *Hub) SendFolder(fp, dir string) error {
+	s := h.sessionOf(fp)
+	if s == nil {
+		return errors.New("对方不在线，请先连接")
+	}
+	tmp, err := os.CreateTemp("", "birdnet-*.zip")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer func() { _ = os.Remove(tmpName) }()
+	if err := zipDir(dir, tmp); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("打包文件夹失败: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("打包文件夹失败: %w", err)
+	}
+	st, err := os.Stat(tmpName)
+	if err != nil {
+		return err
+	}
+	return h.sendPath(fp, tmpName, filepathBase(strings.TrimRight(dir, `/\`))+".zip", st)
+}
+
+// zipDir 把 dir 递归打包进 zip 写出流。只打包普通文件与目录，
+// 符号链接等特殊条目跳过，避免把系统里别处的内容卷进来。
+func zipDir(dir string, out *os.File) error {
+	root := filepathBase(strings.TrimRight(dir, `/\`))
+	if root == "" || root == "." || root == ".." {
+		root = "folder"
+	}
+	w := zip.NewWriter(out)
+	err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if p == dir {
+			return nil
+		}
+		rel, err := filepath.Rel(dir, p)
+		if err != nil {
+			return err
+		}
+		name := root + "/" + filepath.ToSlash(rel)
+		if d.IsDir() {
+			_, err = w.Create(name + "/")
+			return err
+		}
+		if !d.Type().IsRegular() {
+			return nil
+		}
+		zf, err := w.Create(name)
+		if err != nil {
+			return err
+		}
+		src, err := os.Open(p)
+		if err != nil {
+			return err
+		}
+		_, err = io.Copy(zf, src)
+		_ = src.Close()
+		return err
+	})
+	if err != nil {
+		_ = w.Close()
+		return err
+	}
+	return w.Close()
+}
+
+// sendPath 实际发送一个本地文件给 fp（SendFile/SendFolder 的公共实现）。
+func (h *Hub) sendPath(fp, path, name string, st os.FileInfo) error {
 	f, err := os.Open(path)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	st, err := f.Stat()
-	if err != nil {
-		return err
-	}
-	if st.IsDir() {
-		return errors.New("暂不支持发送文件夹")
-	}
 	s := h.sessionOf(fp)
 	if s == nil {
 		return errors.New("对方不在线，请先连接")
 	}
 	id := newID()
-	name := filepathBase(path)
 	if err := s.write(&proto.Frame{Type: proto.TypeFileOffer, ID: id, FileName: name, FileSize: st.Size()}); err != nil {
 		return err
 	}

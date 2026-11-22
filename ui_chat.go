@@ -51,39 +51,65 @@ func (a *application) chatPane(c *ui.Context, p palette) {
 				a.showPeer = true
 			}
 		})
-		// 消息列表
-		a.chatList.Key = func(i int) any { return a.msgs[i].id }
-		a.chatList.FollowEnd = true
-		ui.List(c, &a.chatList, len(a.msgs), func(i int) { a.msgRow(c, i, p) }).Grow(1).Justify(ui.End).
-			Padding(14, 16).Children(func() {
-			if len(a.msgs) == 0 {
-				ui.Text(c, "还没有消息，打个招呼吧").TextColor(p.faint).FontSize(12.5).Padding(12)
+		// 消息区（也是文件拖放的投放目标：悬停高亮，松开发送）。
+		body := ui.Column(c).Grow(1)
+		over := body.FileDragOver()
+		if over {
+			body.BorderWidth(1, 0, 1, 0).BorderColor(p.accent)
+		}
+		if files := body.DroppedFiles(); len(files) > 0 {
+			a.sendDropped(files)
+		}
+		body.Children(func() {
+			// 消息列表
+			a.chatList.Key = func(i int) any { return a.msgs[i].id }
+			a.chatList.FollowEnd = true
+			ui.List(c, &a.chatList, len(a.msgs), func(i int) { a.msgRow(c, i, p) }).Grow(1).Justify(ui.End).
+				Padding(14, 16).Children(func() {
+				if len(a.msgs) == 0 {
+					ui.Text(c, "还没有消息，打个招呼吧；也可以把文件拖进来发送").TextColor(p.faint).FontSize(12.5).Padding(12)
+				}
+			})
+			// 文件传输进度
+			if a.progress != nil {
+				pr := *a.progress
+				var ratio float64
+				if pr.Total > 0 {
+					ratio = float64(pr.Sent) / float64(pr.Total)
+				}
+				ui.Row(c.Key("progress")).Transition(reveal).Padding(4, 16).Gap(8).AlignItems(ui.Center).Children(func() {
+					dir := "发送"
+					if pr.Dir == "in" {
+						dir = "接收"
+					}
+					ui.Textf(c, "%s %s %s/%s", dir, pr.Name, fmtSize(pr.Sent), fmtSize(pr.Total)).
+						FontSize(11.5).TextColor(p.muted).SingleLine()
+					ui.Progress(c, ratio).Grow(1)
+				})
+			}
+			// 拖放悬停提示：文件悬停在窗口上时出现，松开即发送。
+			if over {
+				hint := ui.Row(c.Key("drop-hint")).Transition(reveal).Margin(8, 16, 12, 16).Padding(10, 14).Gap(8).
+					Radius(12).Background(p.hover).Center().Children(func() {
+					ui.Icon(c, iconFolderOpen).Size(16, 16).TextColor(p.accent)
+					ui.Textf(c, "松开发送到「%s」（文件夹会打包为 zip）", a.contactName(a.current)).
+						FontSize(12.5).TextColor(p.accent)
+				})
+				_ = hint
 			}
 		})
-		// 文件传输进度
-		if a.progress != nil {
-			pr := *a.progress
-			var ratio float64
-			if pr.Total > 0 {
-				ratio = float64(pr.Sent) / float64(pr.Total)
-			}
-			ui.Row(c.Key("progress")).Transition(reveal).Padding(4, 16).Gap(8).AlignItems(ui.Center).Children(func() {
-				dir := "发送"
-				if pr.Dir == "in" {
-					dir = "接收"
-				}
-				ui.Textf(c, "%s %s %s/%s", dir, pr.Name, fmtSize(pr.Sent), fmtSize(pr.Total)).
-					FontSize(11.5).TextColor(p.muted).SingleLine()
-				ui.Progress(c, ratio).Grow(1)
-			})
-		}
 		// 输入区
 		ui.Row(c).Padding(10, 12).Gap(8).AlignItems(ui.End).
 			BorderWidth(1, 0, 0, 0).BorderColor(p.hairline).Children(func() {
+			if iconButton(c.Key("folder"), iconFolder, 17, p.muted, "发送文件夹").Clicked() {
+				a.sendFolder()
+			}
 			if iconButton(c.Key("file"), iconClip, 17, p.muted, "发送文件").Clicked() {
 				a.sendFile()
 			}
-			ui.TextArea(c.Key(fmt.Sprintf("draft-%d", a.inputSession)), &a.draft).Grow(1).Lines(1, 6).
+			// 稳定的 key：编辑器元素不随发送重建，清空靠 *draft 指针同步，
+			// 因此发送后焦点留在输入框里。
+			ui.TextArea(c.Key("draft"), &a.draft).Grow(1).Lines(1, 6).
 				Placeholder("输入消息，Enter 发送").OnTextKey(a.draftKey)
 			if pillButton(c.Key("send"), iconSend, "发送").Clicked() {
 				a.sendDraft()
@@ -102,7 +128,8 @@ func (a *application) draftKey(k ui.TextKey) bool {
 	return false
 }
 
-// sendDraft 发送输入框里的文本。
+// sendDraft 发送输入框里的文本。清空靠 *draft 指针同步，编辑器元素保持
+// 稳定，所以发送后输入框不失去焦点。
 func (a *application) sendDraft() {
 	text := strings.TrimSpace(a.draft)
 	if text == "" || a.current == "" || a.hub == nil {
@@ -110,14 +137,12 @@ func (a *application) sendDraft() {
 	}
 	fp := a.current
 	a.draft = ""
-	a.inputSession++ // 清空并开新会话
 	go func() {
 		if _, err := a.hub.SendText(fp, text); err != nil {
 			a.update(func() {
 				a.toast = err.Error()
 				if a.draft == "" {
 					a.draft = text
-					a.inputSession++
 				}
 			})
 		}
@@ -154,6 +179,13 @@ func (a *application) msgRow(c *ui.Context, i int, p palette) {
 				ui.Text(c, timeLabel(m.At)).FontSize(10).TextColor(muted)
 			}
 		})
+		// 文件消息旁的「打开所在文件夹」：收到和发出的都给（发出的定位到
+		// 本机的原文件）。
+		if m.Kind == "file" && m.Path != "" && !a.isMobile {
+			if iconButton(c.Key(fmt.Sprintf("reveal-%d", a.msgs[i].id)), iconFolderOpen, 15, muted, "打开所在文件夹").Clicked() {
+				a.revealPath(m.Path)
+			}
+		}
 		if m.Dir == "in" {
 			ui.Spacer(c)
 		}

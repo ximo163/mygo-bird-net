@@ -1,10 +1,12 @@
 package chat
 
 import (
+	"archive/zip"
 	"bufio"
 	"bytes"
 	"crypto/rand"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -324,5 +326,89 @@ func TestKnownContactAutoAccept(t *testing.T) {
 	time.Sleep(200 * time.Millisecond) // 给可能误发的请求留时间
 	if prompts != 0 {
 		t.Fatalf("已是好友不应再弹同意请求，弹了 %d 次", prompts)
+	}
+}
+
+func TestSendFolder(t *testing.T) {
+	alice, _ := newTestHub(t, "Alice")
+	bob, _ := newTestHub(t, "Bob")
+	port, err := bob.Listen(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := alice.Connect(fmt.Sprintf("127.0.0.1:%d", port), ""); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	waitFor(t, 5*time.Second, func() bool { return bob.IsOnline(alice.Fingerprint()) }, "上线")
+
+	// 构造一个多层文件夹。
+	root := filepath.Join(t.TempDir(), "项目资料")
+	if err := os.MkdirAll(filepath.Join(root, "子目录"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	note := "hello folder"
+	if err := os.WriteFile(filepath.Join(root, "说明.txt"), []byte(note), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	big := bytes.Repeat([]byte{7}, 4096)
+	if err := os.WriteFile(filepath.Join(root, "子目录", "数据.bin"), big, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// 符号链接应被跳过（Windows 上可能无权限创建，忽略失败）。
+	_ = os.Symlink(filepath.Join(root, "说明.txt"), filepath.Join(root, "链接.txt"))
+
+	if err := alice.SendFolder(bob.Fingerprint(), root); err != nil {
+		t.Fatalf("SendFolder: %v", err)
+	}
+	var zipPath string
+	waitFor(t, 10*time.Second, func() bool {
+		for _, m := range bob.Store().History(alice.Fingerprint(), 20) {
+			if m.Dir == "in" && m.Kind == "file" && strings.HasSuffix(m.Name, "资料.zip") && m.Path != "" {
+				zipPath = m.Path
+				return true
+			}
+		}
+		return false
+	}, "Bob 未收到文件夹压缩包")
+
+	zr, err := zip.OpenReader(zipPath)
+	if err != nil {
+		t.Fatalf("收到的不是有效 zip: %v", err)
+	}
+	defer zr.Close()
+	var (
+		noteOK, dataOK bool
+		linked         bool
+	)
+	for _, f := range zr.File {
+		switch f.Name {
+		case "项目资料/说明.txt":
+			rc, err := f.Open()
+			if err != nil {
+				t.Fatal(err)
+			}
+			b, _ := io.ReadAll(rc)
+			_ = rc.Close()
+			noteOK = string(b) == note
+		case "项目资料/子目录/数据.bin":
+			rc, err := f.Open()
+			if err != nil {
+				t.Fatal(err)
+			}
+			b, _ := io.ReadAll(rc)
+			_ = rc.Close()
+			dataOK = bytes.Equal(b, big)
+		case "项目资料/链接.txt":
+			linked = true
+		}
+	}
+	if !noteOK {
+		t.Error("zip 内缺少内容正确的 项目资料/说明.txt")
+	}
+	if !dataOK {
+		t.Error("zip 内缺少内容正确的 项目资料/子目录/数据.bin")
+	}
+	if linked {
+		t.Error("符号链接不应被卷进压缩包")
 	}
 }

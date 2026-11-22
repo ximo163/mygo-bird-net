@@ -7,9 +7,13 @@ import (
 	_ "image/jpeg"
 	_ "image/png"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
+	"time"
 
 	"birdnet/internal/chat"
 
@@ -201,6 +205,7 @@ func (a *application) scanQR() {
 	}()
 }
 
+// sendFile 弹出文件选择框（可多选），把选中的文件依次发给当前联系人。
 func (a *application) sendFile() {
 	if a.current == "" || a.hub == nil {
 		return
@@ -208,8 +213,9 @@ func (a *application) sendFile() {
 	fp := a.current
 	go func() {
 		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
-			Parent: a.win,
-			Title:  "选择要发送的文件",
+			Parent:   a.win,
+			Title:    "选择要发送的文件",
+			Multiple: true,
 			Filters: []mygo.FileFilter{
 				{Name: "所有文件", Extensions: []string{"*"}},
 			},
@@ -217,8 +223,86 @@ func (a *application) sendFile() {
 		if err != nil || len(paths) == 0 {
 			return
 		}
-		if err := a.hub.SendFile(fp, paths[0]); err != nil {
+		a.sendPaths(fp, paths)
+	}()
+}
+
+// sendFolder 弹出文件夹选择框，把整个文件夹打包成 zip 发送。
+func (a *application) sendFolder() {
+	if a.current == "" || a.hub == nil {
+		return
+	}
+	fp := a.current
+	go func() {
+		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+			Parent:    a.win,
+			Title:     "选择要发送的文件夹",
+			Directory: true,
+		})
+		if err != nil || len(paths) == 0 {
+			return
+		}
+		a.sendPaths(fp, paths)
+	}()
+}
+
+// sendDropped 处理拖进窗口的文件/文件夹（也做同帧防重：
+// 拖放事件在一帧内可能被多次读到）。
+func (a *application) sendDropped(paths []string) {
+	key := strings.Join(paths, "\n")
+	now := time.Now()
+	if key == a.lastDropKey && now.Sub(a.lastDropAt) < time.Second {
+		return
+	}
+	a.lastDropKey, a.lastDropAt = key, now
+	if a.current == "" || a.hub == nil {
+		a.update(func() { a.toast = "先选择一个联系人，再拖文件进来" })
+		return
+	}
+	fp := a.current
+	go func() { a.sendPaths(fp, paths) }()
+}
+
+// sendPaths 依次发送多个路径：文件直接发，文件夹打包成 zip 发。
+func (a *application) sendPaths(fp string, paths []string) {
+	for _, p := range paths {
+		if st, err := os.Stat(p); err == nil && st.IsDir() {
+			a.update(func() { a.toast = "正在打包文件夹…" })
+			if err := a.hub.SendFolder(fp, p); err != nil {
+				a.update(func() { a.toast = err.Error() })
+				return
+			}
+			continue
+		}
+		if err := a.hub.SendFile(fp, p); err != nil {
 			a.update(func() { a.toast = err.Error() })
+			return
+		}
+	}
+}
+
+// revealPath 在系统的资源管理器中定位文件（收到的文件或发出文件的原路径）。
+// 文件已不存在时退回打开它原来所在的目录，再不行就提示。
+func (a *application) revealPath(path string) {
+	if path == "" {
+		return
+	}
+	go func() {
+		switch runtime.GOOS {
+		case "windows":
+			if _, err := os.Stat(path); err == nil {
+				_ = exec.Command("explorer", "/select,", path).Start()
+				return
+			}
+			dir := filepath.Dir(path)
+			if st, err := os.Stat(dir); err == nil && st.IsDir() {
+				_ = exec.Command("explorer", dir).Start()
+				return
+			}
+			a.update(func() { a.toast = "文件已不存在：" + path })
+		default:
+			// Android 没有资源管理器可定位，目录按钮本身不显示，兜底提示。
+			a.update(func() { a.toast = "此设备不支持打开文件夹" })
 		}
 	}()
 }

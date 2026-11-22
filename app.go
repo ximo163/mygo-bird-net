@@ -34,15 +34,14 @@ type application struct {
 
 	isMobile bool // Android 上为 true：侧栏与聊天互斥显示
 
-	contacts     []chat.ContactInfo
-	contactList  ui.ListState
-	msgs         []msgView
-	msgSeq       int
-	chatList     ui.ListState
-	current      string // 当前打开聊天的联系人指纹
-	inChat       bool   // 移动端：正在显示聊天窗格
-	draft        string
-	inputSession int // 换聊天时让输入框成为新编辑器
+	contacts    []chat.ContactInfo
+	contactList ui.ListState
+	msgs        []msgView
+	msgSeq      int
+	chatList    ui.ListState
+	current     string // 当前打开聊天的联系人指纹
+	inChat      bool   // 移动端：正在显示聊天窗格
+	draft       string
 
 	showAdd    bool
 	addScan    bool
@@ -74,6 +73,9 @@ type application struct {
 	connectErr string // 最近一次连接失败的错误（显示在添加好友弹窗内）
 
 	ips []string // 本机局域网 IP 缓存（后台定时刷新，视图每帧只读缓存）
+
+	lastDropKey string    // 最近一次拖放的路径集合（同帧防重）
+	lastDropAt  time.Time // 最近一次拖放的处理时间
 
 	toast string
 }
@@ -183,7 +185,7 @@ func (a *application) openChat(fp string) {
 	}
 	a.chatList = ui.ListState{} // 重置滚动位置
 	a.chatList.FollowEnd = true // 跟随最新消息
-	a.inputSession++            // 输入框开始新的编辑会话
+	a.draft = ""                // 换聊天清空输入框（编辑器元素保持不变，不丢焦点）
 	a.progress = nil
 	a.peerAlias = a.contactAlias(fp)
 }

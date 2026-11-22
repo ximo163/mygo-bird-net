@@ -18,6 +18,10 @@ var (
 	iconClip = strokeIcon(`<path d="m21.4 11.1-8.5 8.5a5.5 5.5 0 0 1-7.8-7.8l8.5-8.5a3.7 3.7 0 0 1 5.2 5.2l-8.5 8.5a1.8 1.8 0 0 1-2.6-2.6l7.9-7.8"/>`)
 	iconPlus = strokeIcon(`<path d="M12 5v14"/><path d="M5 12h14"/>`)
 
+	// 文件夹：发送文件夹入口与「打开所在文件夹」定位按钮。
+	iconFolder     = strokeIcon(`<path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.7-.9L9.6 3.9A2 2 0 0 0 7.9 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>`)
+	iconFolderOpen = strokeIcon(`<path d="M4 20h13.4a2 2 0 0 0 1.9-1.4l2-6.5A1.3 1.3 0 0 0 20 10.5H6.6a2 2 0 0 0-1.9 1.4l-2 6.5"/><path d="M4 20V5a2 2 0 0 1 2-2h4.9a2 2 0 0 1 1.7.9l.8 1.2a2 2 0 0 0 1.7.9H18a2 2 0 0 1 2 2v3"/>`)
+
 	iconQR   = strokeIcon(`<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 14h3v3h-3z"/><path d="M21 14v.01"/><path d="M14 21v.01"/><path d="M17.5 17.5h.01"/><path d="M21 21v.01"/>`)
 	iconScan = strokeIcon(`<path d="M3 7V5a2 2 0 0 1 2-2h2"/><path d="M17 3h2a2 2 0 0 1 2 2v2"/><path d="M21 17v2a2 2 0 0 1-2 2h-2"/><path d="M7 21H5a2 2 0 0 1-2-2v-2"/><circle cx="12" cy="12" r="3.5"/>`)
 	iconLink = strokeIcon(`<path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7"/><path d="M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7"/>`)

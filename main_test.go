@@ -1,7 +1,9 @@
 package main
 
 import (
+	"strings"
 	"testing"
+	"time"
 
 	"birdnet/internal/chat"
 
@@ -31,5 +33,48 @@ func TestViewSidebar(t *testing.T) {
 		if !tt.HasText(want) {
 			t.Errorf("缺少文本 %q，实际 %q", want, tt.Texts())
 		}
+	}
+}
+
+// TestFileRowReveal 文件消息旁应有「打开所在文件夹」按钮（收发双方都有），
+// 且输入区有发送文件夹入口。
+func TestFileRowReveal(t *testing.T) {
+	dir := t.TempDir()
+	hub, err := chat.NewHub(dir, "测试设备")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(hub.StopListen)
+	a := &application{hub: hub, isMobile: false}
+	a.current = "ab" + strings.Repeat("0", 62)
+	a.msgs = []msgView{
+		{Msg: chat.Msg{Dir: "in", Kind: "file", Name: "报表.xlsx", Path: `C:\temp\报表.xlsx`, Size: 123, At: time.Now().Format(time.RFC3339)}, id: 1},
+		{Msg: chat.Msg{Dir: "out", Kind: "file", Name: "原稿.pdf", Path: `C:\docs\原稿.pdf`, Size: 456, At: time.Now().Format(time.RFC3339)}, id: 2},
+	}
+	tt := ui.NewTester(a.view, 800, 600)
+	for _, want := range []string{"报表.xlsx", "原稿.pdf", "打开所在文件夹", "发送文件夹"} {
+		if !tt.HasText(want) {
+			t.Errorf("缺少文本/标签 %q，实际 %q", want, tt.Texts())
+		}
+	}
+	// 聊天打开时，消息区是投放目标：拖文件进来应被接收。
+	if !tt.DropFiles(400, 300, `C:\temp\报表.xlsx`) {
+		t.Error("聊天打开时消息区应接收拖放的文件")
+	}
+}
+
+// TestDropWithoutContact 没选联系人时拖文件进来应提示而不是崩溃。
+func TestDropWithoutContact(t *testing.T) {
+	dir := t.TempDir()
+	hub, err := chat.NewHub(dir, "测试设备")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(hub.StopListen)
+	a := &application{hub: hub, isMobile: false}
+	tt := ui.NewTester(a.view, 800, 600)
+	// 占位聊天区没有投放目标，DropFiles 应返回 false（没有元素接收）。
+	if tt.DropFiles(400, 300, `C:\temp\a.txt`) {
+		t.Error("未打开聊天时不应有投放目标")
 	}
 }
