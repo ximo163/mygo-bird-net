@@ -17,11 +17,9 @@ import (
 
 	"birdnet/internal/identity"
 	"birdnet/internal/proto"
-
-	"github.com/egoist/mygo"
 )
 
-// ---- 发给前端的事件 ----
+// ---- 通知回调（都在 goroutine 上触发，界面层需自行切到主线程）----
 
 // PairRequest 表示有人请求与本机建立会话，等待用户同意。
 type PairRequest struct {
@@ -40,31 +38,20 @@ type ConnState struct {
 
 // MsgEvent 表示一条新消息（收到或发出）。
 type MsgEvent struct {
-	FP  string `json:"fp"`
-	Msg Msg    `json:"msg"`
+	FP  string
+	Msg Msg
 }
 
 // Progress 表示文件传输进度。
 type Progress struct {
-	FP    string `json:"fp"`
-	ID    string `json:"id"`
-	Name  string `json:"name"`
-	Sent  int64  `json:"sent"`
-	Total int64  `json:"total"`
-	Dir   string `json:"dir"` // in / out
-	Done  bool   `json:"done"`
+	FP    string
+	ID    string
+	Name  string
+	Sent  int64
+	Total int64
+	Dir   string // in / out
+	Done  bool
 }
-
-var (
-	// EvPairRequest 在有新的连接请求时广播。
-	EvPairRequest = mygo.NewEvent[PairRequest]("pair-request")
-	// EvConnState 在联系人的在线状态变化时广播。
-	EvConnState = mygo.NewEvent[ConnState]("conn-state")
-	// EvMsg 在有新消息时广播。
-	EvMsg = mygo.NewEvent[MsgEvent]("chat-msg")
-	// EvProgress 在文件传输进度变化时广播。
-	EvProgress = mygo.NewEvent[Progress]("file-progress")
-)
 
 // Hub 是整个聊天应用的核心：监听、拨号、会话与收发。
 type Hub struct {
@@ -75,9 +62,15 @@ type Hub struct {
 	platform string
 	sessions map[string]*session // key: 对端指纹
 
-	// ConsentHook 非空时，来路连接不再弹窗询问用户，
-	// 而是由该函数决定是否同意（测试与自动化用）。
+	// ConsentHook 非空时，来路连接不再询问用户，由该函数决定是否同意
+	// （测试与自动化用）。nil 时调用 OnPairRequest 走界面同意流程。
 	ConsentHook func(req PairRequest) bool
+
+	// 以下回调在 goroutine 上触发，界面层负责切换到主线程（win.Update）。
+	OnPairRequest func(req PairRequest)
+	OnConnState   func(st ConnState)
+	OnMsg         func(ev MsgEvent)
+	OnProgress    func(p Progress)
 
 	listenMu   sync.Mutex
 	listener   net.Listener
@@ -224,12 +217,9 @@ func (h *Hub) acceptInbound(raw net.Conn) {
 	timer := time.AfterFunc(60*time.Second, func() { h.Respond(req.id, false) })
 	_ = timer
 
-	EvPairRequest.Broadcast(PairRequest{
-		ID:   req.id,
-		Name: hello.Name,
-		FP:   hello.FP,
-		Addr: tlsConn.RemoteAddr().String(),
-	})
+	if h.OnPairRequest != nil {
+		h.OnPairRequest(PairRequest{ID: req.id, Name: hello.Name, FP: hello.FP, Addr: tlsConn.RemoteAddr().String()})
+	}
 }
 
 // Respond 对来路连接请求作出答复：allow=true 同意建立会话。
@@ -335,7 +325,9 @@ func (h *Hub) removeSession(s *session) {
 		delete(h.sessions, s.fp)
 	}
 	h.mu.Unlock()
-	EvConnState.Broadcast(ConnState{FP: s.fp, Name: s.name, Online: false})
+	if h.OnConnState != nil {
+		h.OnConnState(ConnState{FP: s.fp, Name: s.name, Online: false})
+	}
 }
 
 // IsOnline 返回某联系人是否在线（有活动会话）。
@@ -384,7 +376,9 @@ func (h *Hub) SendText(fp, text string) (Msg, error) {
 	}
 	m := Msg{Dir: "out", Kind: "text", Text: text, At: time.Now().Format(time.RFC3339)}
 	h.store.AppendMsg(fp, m)
-	EvMsg.Broadcast(MsgEvent{FP: fp, Msg: m})
+	if h.OnMsg != nil {
+		h.OnMsg(MsgEvent{FP: fp, Msg: m})
+	}
 	return m, nil
 }
 
@@ -427,7 +421,9 @@ func (h *Hub) SendFile(fp, path string) error {
 			sent += int64(n)
 			if time.Since(lastEvent) > 300*time.Millisecond {
 				lastEvent = time.Now()
-				EvProgress.Broadcast(Progress{FP: fp, ID: id, Name: name, Sent: sent, Total: st.Size(), Dir: "out"})
+				if h.OnProgress != nil {
+					h.OnProgress(Progress{FP: fp, ID: id, Name: name, Sent: sent, Total: st.Size(), Dir: "out"})
+				}
 			}
 		}
 		if err != nil {
@@ -442,8 +438,12 @@ func (h *Hub) SendFile(fp, path string) error {
 	}
 	m := Msg{Dir: "out", Kind: "file", Name: name, Path: path, Size: st.Size(), At: time.Now().Format(time.RFC3339)}
 	h.store.AppendMsg(fp, m)
-	EvMsg.Broadcast(MsgEvent{FP: fp, Msg: m})
-	EvProgress.Broadcast(Progress{FP: fp, ID: id, Name: name, Sent: st.Size(), Total: st.Size(), Dir: "out", Done: true})
+	if h.OnMsg != nil {
+		h.OnMsg(MsgEvent{FP: fp, Msg: m})
+	}
+	if h.OnProgress != nil {
+		h.OnProgress(Progress{FP: fp, ID: id, Name: name, Sent: st.Size(), Total: st.Size(), Dir: "out", Done: true})
+	}
 	return nil
 }
 
@@ -486,7 +486,9 @@ func newSession(h *Hub, conn *tls.Conn, fp, name string) *session {
 func (s *session) start() {
 	go s.readLoop()
 	go s.pingLoop()
-	EvConnState.Broadcast(ConnState{FP: s.fp, Name: s.name, Online: true})
+	if s.hub.OnConnState != nil {
+		s.hub.OnConnState(ConnState{FP: s.fp, Name: s.name, Online: true})
+	}
 }
 
 func (s *session) write(f *proto.Frame) error {
@@ -521,7 +523,9 @@ func (s *session) readLoop() {
 		case proto.TypeText:
 			m := Msg{Dir: "in", Kind: "text", Text: frame.Text, At: time.Now().Format(time.RFC3339)}
 			s.hub.store.AppendMsg(s.fp, m)
-			EvMsg.Broadcast(MsgEvent{FP: s.fp, Msg: m})
+			if s.hub.OnMsg != nil {
+				s.hub.OnMsg(MsgEvent{FP: s.fp, Msg: m})
+			}
 		case proto.TypeFileOffer:
 			s.beginRecv(frame)
 		case proto.TypeFileChunk:
@@ -595,7 +599,9 @@ func (s *session) recvChunk(f *proto.Frame) {
 	if time.Since(rf.last) > 300*time.Millisecond {
 		rf.last = time.Now()
 		rf.event.Sent = rf.got
-		EvProgress.Broadcast(rf.event)
+		if s.hub.OnProgress != nil {
+			s.hub.OnProgress(rf.event)
+		}
 	}
 	s.recvMu.Unlock()
 }
@@ -614,11 +620,15 @@ func (s *session) endRecv(f *proto.Frame) {
 
 	m := Msg{Dir: "in", Kind: "file", Name: rf.name, Path: rf.path, Size: rf.got, At: time.Now().Format(time.RFC3339)}
 	s.hub.store.AppendMsg(s.fp, m)
-	EvMsg.Broadcast(MsgEvent{FP: s.fp, Msg: m})
+	if s.hub.OnMsg != nil {
+		s.hub.OnMsg(MsgEvent{FP: s.fp, Msg: m})
+	}
 	p := rf.event
 	p.Sent = rf.got
 	p.Done = true
-	EvProgress.Broadcast(p)
+	if s.hub.OnProgress != nil {
+		s.hub.OnProgress(p)
+	}
 }
 
 func (s *session) cleanupRecv() {

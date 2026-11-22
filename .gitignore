@@ -1,15 +1,17 @@
 # Go 构建产物
-*.exe
 *.test
 *.out
+*.prof
+vendor/
 
-# mygo 构建产物（前端 dist / 打包 build / 开发版 .mygo）
+# 旧 webview 版遗留（已删除，防御性保留）
 dist/
+node_modules/
+
+# mygo 构建产物（打包 build / 开发版 .mygo / Windows 资源对象）
 build/
 .mygo/
-
-# 前端依赖
-node_modules/
+mygo_windows_*.syso
 
 # 运行时本地数据（PC 端在 exe 目录生成；开发调试时可能落在项目根目录）
 history/
@@ -29,6 +31,12 @@ tmp/
 *.p8
 *.pem
 *.mobileprovision
+key.properties
+local.properties
+
+# 编辑器
+.idea/
+.vscode/
 
 # 系统文件
 .DS_Store

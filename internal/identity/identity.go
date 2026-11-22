@@ -23,8 +23,8 @@ import (
 
 // Identity 是本机的长期身份。
 type Identity struct {
-	priv    ed25519.PrivateKey
-	cert    tls.Certificate
+	priv        ed25519.PrivateKey
+	cert        tls.Certificate
 	Fingerprint string // 公钥 SHA-256 的十六进制，64 个字符
 }
 

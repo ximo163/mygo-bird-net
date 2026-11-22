@@ -1,0 +1,10 @@
+{
+  "name": "BirdNet",
+  "identifier": "dev.birdnet.chat",
+  "version": "0.1.0",
+  "out": "build",
+  "android": {
+    "minSdk": 26,
+    "permissions": ["CAMERA", "INTERNET", "ACCESS_NETWORK_STATE", "ACCESS_WIFI_STATE"]
+  }
+}

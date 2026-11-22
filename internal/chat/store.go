@@ -14,28 +14,34 @@ import (
 
 // Contact 是通讯录里的一个联系人。
 type Contact struct {
-	FP      string `json:"fp"`                // 指纹，唯一
-	Name    string `json:"name"`              // 昵称
-	Addr    string `json:"addr"`              // 最近一次的 ip:port
-	AddedAt string `json:"addedAt"`           // RFC3339
+	FP      string `json:"fp"`      // 指纹，唯一
+	Name    string `json:"name"`    // 昵称
+	Addr    string `json:"addr"`    // 最近一次的 ip:port
+	AddedAt string `json:"addedAt"` // RFC3339
+}
+
+// ContactInfo 是带在线状态的联系人。
+type ContactInfo struct {
+	Contact
+	Online bool
 }
 
 // Msg 是聊天记录里的一条消息。
 type Msg struct {
-	Dir   string `json:"dir"`                    // "in" 收到 / "out" 发出
-	Kind  string `json:"kind"`                   // "text" / "file"
-	Text  string `json:"text,omitempty"`         // kind=text 时的内容
-	Name  string `json:"name,omitempty"`         // kind=file 时的文件名
-	Path  string `json:"path,omitempty"`         // kind=file 收到后保存的位置
-	Size  int64  `json:"size,omitempty"`         // 文件大小
-	At    string `json:"at"`                     // RFC3339
+	Dir  string `json:"dir"`            // "in" 收到 / "out" 发出
+	Kind string `json:"kind"`           // "text" / "file"
+	Text string `json:"text,omitempty"` // kind=text 时的内容
+	Name string `json:"name,omitempty"` // kind=file 时的文件名
+	Path string `json:"path,omitempty"` // kind=file 收到后保存的位置
+	Size int64  `json:"size,omitempty"` // 文件大小
+	At   string `json:"at"`             // RFC3339
 }
 
 // Store 管理本地留存：联系人、聊天记录（每个联系人一个 JSONL 文件）、
 // 收到的文件目录。
 type Store struct {
-	mu     sync.Mutex
-	base   string // 数据目录
+	mu       sync.Mutex
+	base     string // 数据目录
 	contacts []Contact
 }
 

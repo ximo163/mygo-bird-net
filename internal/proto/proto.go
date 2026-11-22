@@ -13,8 +13,8 @@ import (
 
 // 帧类型。
 const (
-	TypeHello     = "hello"     // 握手：自报身份
-	TypeText      = "text"      // 文本消息
+	TypeHello     = "hello"      // 握手：自报身份
+	TypeText      = "text"       // 文本消息
 	TypeFileOffer = "file-offer" // 发送文件前的预告
 	TypeFileChunk = "file-chunk" // 文件分块
 	TypeFileEnd   = "file-end"   // 文件发送完毕
