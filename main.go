@@ -83,7 +83,23 @@ type application struct {
 
 	progress *chat.Progress // 当前聊天最近的文件传输进度
 
+	failPort string // 最近一次连接失败的目标端口（用于给出防火墙放行命令）
+
 	toast string
+}
+
+// firewallCommand 返回在对方/本机放行 TCP 入站端口的一行命令。
+// 通过 Start-Process -Verb RunAs 自动弹出 UAC 提权确认，无需先开管理员终端。
+func firewallCommand(port string) string {
+	return fmt.Sprintf(`powershell -Command "Start-Process netsh -ArgumentList 'advfirewall firewall add rule name=BirdNet dir=in action=allow protocol=TCP localport=%s' -Verb RunAs"`, port)
+}
+
+// portOf 从 "ip:端口" 里取出端口部分。
+func portOf(addr string) string {
+	if i := strings.LastIndex(addr, ":"); i >= 0 {
+		return addr[i+1:]
+	}
+	return ""
 }
 
 // update 在主线程上运行 fn 并重绘（win 尚未创建时忽略）。
@@ -511,6 +527,20 @@ func (a *application) modals(c *ui.Context) {
 				}
 			})
 		}
+		// 连接失败后的防火墙提示：把放行命令发给对方运行。
+		if a.failPort != "" {
+			ui.Column(c).Gap(6).Padding(10, 0).Children(func() {
+				ui.Text(c, "刚才连接失败了。如果一直超时，多半是对方的 Windows 防火墙拦截了入站。把下面的命令发给对方运行（会弹出 UAC 确认，点「是」即可放行端口）：").FontSize(12).TextColor(t.TextMuted)
+				cmd := firewallCommand(a.failPort)
+				ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+					ui.Text(c, cmd).FontSize(11).Grow(1)
+					if ui.Button(c, "复制命令").Clicked() {
+						c.WriteClipboard(cmd)
+						a.toast = "已复制防火墙放行命令"
+					}
+				})
+			})
+		}
 	})
 
 	// 我的二维码
@@ -547,6 +577,20 @@ func (a *application) modals(c *ui.Context) {
 			// 勾选集合变化后重新生成二维码。
 			if key := a.qrSelKey(); key != a.qrShownKey {
 				a.regenQR(key)
+			}
+			// 本机防火墙放行命令：别人连不上你时用。
+			if port := a.hub.Listening(); port > 0 {
+				ui.Column(c).Gap(6).Padding(6, 0, 0, 0).Children(func() {
+					ui.Text(c, "对方连不上你？多半是你这边的 Windows 防火墙拦截了入站。复制以下命令在本机运行（会弹出 UAC 确认，点「是」放行端口）：").FontSize(12).TextColor(t.TextMuted)
+					cmd := firewallCommand(strconv.Itoa(port))
+					ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+						ui.Text(c, cmd).FontSize(11).Grow(1)
+						if ui.Button(c, "复制命令").Clicked() {
+							c.WriteClipboard(cmd)
+							a.toast = "已复制防火墙放行命令"
+						}
+					})
+				})
 			}
 		})
 	})
@@ -656,11 +700,15 @@ func (a *application) connectAddrs(addrs []string, fp string) {
 				a.connecting = false
 				a.toast = err.Error()
 				a.showAdd = true
+				if p := portOf(addrs[len(addrs)-1]); p != "" {
+					a.failPort = p
+				}
 			})
 			return
 		}
 		a.update(func() {
 			a.connecting = false
+			a.failPort = ""
 			a.showAdd = false
 			a.refreshContacts()
 			a.openChat(ct.FP)
