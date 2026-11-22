@@ -1,0 +1,206 @@
+package chat
+
+import (
+	"bufio"
+	"bytes"
+	"crypto/rand"
+	"fmt"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"birdnet/internal/proto"
+)
+
+// newTestHub 在临时目录里创建一个自动同意连接请求的枢纽。
+func newTestHub(t *testing.T, name string) (*Hub, string) {
+	t.Helper()
+	dir := t.TempDir()
+	h, err := NewHub(dir, name)
+	if err != nil {
+		t.Fatalf("NewHub: %v", err)
+	}
+	h.ConsentHook = func(req PairRequest) bool { return true }
+	t.Cleanup(h.StopListen)
+	return h, dir
+}
+
+func waitFor(t *testing.T, timeout time.Duration, cond func() bool, what string) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("等待超时：%s", what)
+}
+
+func TestLocalSession(t *testing.T) {
+	alice, _ := newTestHub(t, "Alice")
+	bob, _ := newTestHub(t, "Bob")
+
+	port, err := bob.Listen(0)
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+
+	c, err := alice.Connect(fmt.Sprintf("127.0.0.1:%d", port), bob.Fingerprint())
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	if c.FP != bob.Fingerprint() {
+		t.Fatalf("对端指纹不符: %s", c.FP)
+	}
+	waitFor(t, 5*time.Second, func() bool { return bob.IsOnline(alice.Fingerprint()) }, "Bob 未见 Alice 上线")
+
+	// 文本消息
+	if _, err := alice.SendText(bob.Fingerprint(), "你好，BirdNet"); err != nil {
+		t.Fatalf("SendText: %v", err)
+	}
+	var got []Msg
+	waitFor(t, 5*time.Second, func() bool {
+		got = bob.Store().History(alice.Fingerprint(), 10)
+		for _, m := range got {
+			if m.Dir == "in" && m.Kind == "text" && m.Text == "你好，BirdNet" {
+				return true
+			}
+		}
+		return false
+	}, "Bob 未收到文本消息")
+
+	// 发出的消息也应记录在 Alice 侧
+	out := alice.Store().History(bob.Fingerprint(), 10)
+	if len(out) == 0 || out[0].Dir != "out" || out[0].Text != "你好，Bob" && out[0].Text != "你好，BirdNet" {
+		t.Fatalf("Alice 的发件记录不对: %+v", out)
+	}
+
+	// 文件传输（大于一个分块）
+	payload := make([]byte, 200*1024+137)
+	if _, err := rand.Read(payload); err != nil {
+		t.Fatal(err)
+	}
+	src := filepath.Join(t.TempDir(), "报表数据.bin")
+	if err := os.WriteFile(src, payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := alice.SendFile(bob.Fingerprint(), src); err != nil {
+		t.Fatalf("SendFile: %v", err)
+	}
+	var recvPath string
+	waitFor(t, 10*time.Second, func() bool {
+		for _, m := range bob.Store().History(alice.Fingerprint(), 20) {
+			if m.Dir == "in" && m.Kind == "file" && m.Size == int64(len(payload)) && m.Path != "" {
+				recvPath = m.Path
+				return true
+			}
+		}
+		return false
+	}, "Bob 未收到文件")
+	data, err := os.ReadFile(recvPath)
+	if err != nil {
+		t.Fatalf("读取收到的文件: %v", err)
+	}
+	if !bytes.Equal(data, payload) {
+		t.Fatalf("文件内容不一致：发送 %d 字节，收到 %d 字节", len(payload), len(data))
+	}
+
+	// 断开
+	bob.Disconnect(alice.Fingerprint())
+	waitFor(t, 5*time.Second, func() bool { return !alice.IsOnline(bob.Fingerprint()) }, "Alice 未见 Bob 离线")
+}
+
+func TestFingerprintMismatch(t *testing.T) {
+	alice, _ := newTestHub(t, "Alice")
+	bob, _ := newTestHub(t, "Bob")
+	port, err := bob.Listen(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 期望指纹与真实不符：握手应失败。
+	wrong := bob.Fingerprint()
+	wrongBytes := []byte(wrong)
+	wrongBytes[0] ^= 0xff
+	if _, err := alice.Connect(fmt.Sprintf("127.0.0.1:%d", port), string(wrongBytes)); err == nil {
+		t.Fatal("指纹不匹配的连接竟然成功了")
+	}
+}
+
+func TestRefuseConnection(t *testing.T) {
+	alice, _ := newTestHub(t, "Alice")
+	dir := t.TempDir()
+	bob, err := NewHub(dir, "Bob")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(bob.StopListen)
+	bob.ConsentHook = func(req PairRequest) bool { return false }
+	port, err := bob.Listen(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := alice.Connect(fmt.Sprintf("127.0.0.1:%d", port), "")
+	// 拒绝后连接关闭：Alice 端应报错（读不到对方 hello）。
+	if err == nil && c.FP == bob.Fingerprint() {
+		t.Fatal("被拒绝的连接不应建立")
+	}
+}
+
+func TestContactPersistence(t *testing.T) {
+	alice, dir := newTestHub(t, "Alice")
+	_ = alice.Store().SaveContact(Contact{FP: alice.Fingerprint(), Name: "老王", Addr: "192.168.1.2:27950"})
+	// 重新打开同一个目录，联系人应还在。
+	h2, err := NewHub(dir, "Alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	list := h2.Store().ListContacts()
+	if len(list) != 1 || list[0].Name != "老王" {
+		t.Fatalf("联系人未持久化: %+v", list)
+	}
+}
+
+func TestHistoryLimitAndClear(t *testing.T) {
+	h, dir := newTestHub(t, "T")
+	fp := "ab" + fmt.Sprintf("%062d", 0)
+	for i := 0; i < 10; i++ {
+		h.Store().AppendMsg(fp, Msg{Dir: "out", Kind: "text", Text: fmt.Sprint(i)})
+	}
+	got := h.Store().History(fp, 3)
+	if len(got) != 3 || got[0].Text != "7" || got[2].Text != "9" {
+		t.Fatalf("最近 3 条应为 7/8/9: %+v", got)
+	}
+	h.Store().ClearHistory(fp)
+	if got := h.Store().History(fp, 10); len(got) != 0 {
+		t.Fatalf("清空后仍有记录: %+v", got)
+	}
+	_ = dir
+}
+
+func TestProtoFrameRoundtrip(t *testing.T) {
+	var buf bytes.Buffer
+	f := &proto.Frame{
+		Type: proto.TypeFileChunk, ID: "abc123",
+		FileName: "测试 文件.txt", FileSize: 123456,
+		Data: []byte{0, 1, 2, 250, 251, 252}, Seq: 7,
+	}
+	if err := proto.Write(&buf, f); err != nil {
+		t.Fatal(err)
+	}
+	got, err := proto.Read(bufio.NewReader(&buf))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Type != f.Type || got.ID != f.ID || got.FileName != f.FileName ||
+		got.FileSize != f.FileSize || got.Seq != f.Seq || !bytes.Equal(got.Data, f.Data) {
+		t.Fatalf("帧往返不一致: %+v vs %+v", got, f)
+	}
+}
+
+func TestLocalIPs(t *testing.T) {
+	ips := LocalIPs()
+	t.Logf("局域网 IP: %v", ips)
+	// 无网络环境下可能为空，不做强断言。
+}

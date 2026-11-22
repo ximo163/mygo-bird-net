@@ -1,0 +1,692 @@
+package chat
+
+import (
+	"bufio"
+	"crypto/rand"
+	"crypto/tls"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"runtime"
+	"strings"
+	"sync"
+	"time"
+
+	"birdnet/internal/identity"
+	"birdnet/internal/proto"
+
+	"github.com/egoist/mygo"
+)
+
+// ---- 发给前端的事件 ----
+
+// PairRequest 表示有人请求与本机建立会话，等待用户同意。
+type PairRequest struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+	FP   string `json:"fp"`
+	Addr string `json:"addr"`
+}
+
+// ConnState 表示某个联系人的在线状态变化。
+type ConnState struct {
+	FP     string `json:"fp"`
+	Name   string `json:"name"`
+	Online bool   `json:"online"`
+}
+
+// MsgEvent 表示一条新消息（收到或发出）。
+type MsgEvent struct {
+	FP  string `json:"fp"`
+	Msg Msg    `json:"msg"`
+}
+
+// Progress 表示文件传输进度。
+type Progress struct {
+	FP    string `json:"fp"`
+	ID    string `json:"id"`
+	Name  string `json:"name"`
+	Sent  int64  `json:"sent"`
+	Total int64  `json:"total"`
+	Dir   string `json:"dir"` // in / out
+	Done  bool   `json:"done"`
+}
+
+var (
+	// EvPairRequest 在有新的连接请求时广播。
+	EvPairRequest = mygo.NewEvent[PairRequest]("pair-request")
+	// EvConnState 在联系人的在线状态变化时广播。
+	EvConnState = mygo.NewEvent[ConnState]("conn-state")
+	// EvMsg 在有新消息时广播。
+	EvMsg = mygo.NewEvent[MsgEvent]("chat-msg")
+	// EvProgress 在文件传输进度变化时广播。
+	EvProgress = mygo.NewEvent[Progress]("file-progress")
+)
+
+// Hub 是整个聊天应用的核心：监听、拨号、会话与收发。
+type Hub struct {
+	mu       sync.Mutex
+	id       *identity.Identity
+	store    *Store
+	name     string
+	platform string
+	sessions map[string]*session // key: 对端指纹
+
+	// ConsentHook 非空时，来路连接不再弹窗询问用户，
+	// 而是由该函数决定是否同意（测试与自动化用）。
+	ConsentHook func(req PairRequest) bool
+
+	listenMu   sync.Mutex
+	listener   net.Listener
+	port       int
+	acceptDone chan struct{}
+
+	pendMu  sync.Mutex
+	pendSeq int
+	pending map[string]*inbound
+}
+
+// NewHub 创建枢纽。dataDir 是数据目录，name 是本机昵称。
+func NewHub(dataDir, name string) (*Hub, error) {
+	id, err := identity.Load(dataDir)
+	if err != nil {
+		return nil, fmt.Errorf("加载身份失败: %w", err)
+	}
+	store, err := NewStore(dataDir)
+	if err != nil {
+		return nil, err
+	}
+	return &Hub{
+		id:         id,
+		store:      store,
+		name:       name,
+		platform:   runtime.GOOS,
+		sessions:   map[string]*session{},
+		pending:    map[string]*inbound{},
+		acceptDone: make(chan struct{}),
+	}, nil
+}
+
+// Fingerprint 返回本机指纹。
+func (h *Hub) Fingerprint() string { return h.id.Fingerprint }
+
+// Name 返回本机昵称。
+func (h *Hub) Name() string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.name
+}
+
+// SetName 修改本机昵称。
+func (h *Hub) SetName(name string) {
+	h.mu.Lock()
+	h.name = name
+	h.mu.Unlock()
+}
+
+// Store 返回存储（联系人与聊天记录）。
+func (h *Hub) Store() *Store { return h.store }
+
+// ---- 监听 ----
+
+// Listen 开始在 port 上监听（port=0 时随机端口），返回实际端口。
+func (h *Hub) Listen(port int) (int, error) {
+	h.listenMu.Lock()
+	defer h.listenMu.Unlock()
+	if h.listener != nil {
+		return h.port, nil
+	}
+	ln, err := net.Listen("tcp", fmt.Sprintf(":%d", port))
+	if err != nil {
+		return 0, fmt.Errorf("监听端口 %d 失败: %w", port, err)
+	}
+	h.listener = ln
+	h.port = ln.Addr().(*net.TCPAddr).Port
+	done := make(chan struct{})
+	h.acceptDone = done
+	go h.acceptLoop(ln, done)
+	return h.port, nil
+}
+
+// StopListen 停止监听，不影响已建立的会话。
+func (h *Hub) StopListen() {
+	h.listenMu.Lock()
+	defer h.listenMu.Unlock()
+	if h.listener != nil {
+		_ = h.listener.Close()
+		h.listener = nil
+		close(h.acceptDone)
+	}
+}
+
+// Listening 返回当前监听端口，未监听时返回 0。
+func (h *Hub) Listening() int {
+	h.listenMu.Lock()
+	defer h.listenMu.Unlock()
+	if h.listener == nil {
+		return 0
+	}
+	return h.port
+}
+
+func (h *Hub) acceptLoop(ln net.Listener, done chan struct{}) {
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			select {
+			case <-done:
+				return
+			default:
+			}
+			continue
+		}
+		go h.acceptInbound(conn)
+	}
+}
+
+// inbound 是等待用户同意的来路连接。
+type inbound struct {
+	id    string
+	tls   *tls.Conn
+	hello *proto.Frame
+}
+
+// acceptInbound 完成 TLS 握手并读取对方 hello，然后等待用户同意。
+func (h *Hub) acceptInbound(raw net.Conn) {
+	tlsConn := tls.Server(raw, h.id.TLSConfig("", true))
+	if err := tlsConn.Handshake(); err != nil {
+		_ = raw.Close()
+		return
+	}
+	_ = tlsConn.SetDeadline(time.Now().Add(60 * time.Second))
+	r := bufio.NewReaderSize(tlsConn, 1<<16)
+	hello, err := proto.Read(r)
+	if err != nil || hello.Type != proto.TypeHello || hello.FP == "" {
+		_ = tlsConn.Close()
+		return
+	}
+	req := &inbound{id: newID(), tls: tlsConn, hello: hello}
+	h.pendMu.Lock()
+	h.pending[req.id] = req
+	h.pendMu.Unlock()
+
+	// 自动同意钩子：测试或自动化场景使用；nil 时走界面同意流程。
+	if hook := h.ConsentHook; hook != nil {
+		allow := hook(PairRequest{ID: req.id, Name: hello.Name, FP: hello.FP, Addr: tlsConn.RemoteAddr().String()})
+		_ = h.Respond(req.id, allow)
+		return
+	}
+
+	// 60 秒内没有答复就关闭。
+	timer := time.AfterFunc(60*time.Second, func() { h.Respond(req.id, false) })
+	_ = timer
+
+	EvPairRequest.Broadcast(PairRequest{
+		ID:   req.id,
+		Name: hello.Name,
+		FP:   hello.FP,
+		Addr: tlsConn.RemoteAddr().String(),
+	})
+}
+
+// Respond 对来路连接请求作出答复：allow=true 同意建立会话。
+func (h *Hub) Respond(id string, allow bool) error {
+	h.pendMu.Lock()
+	req, ok := h.pending[id]
+	if ok {
+		delete(h.pending, id)
+	}
+	h.pendMu.Unlock()
+	if !ok {
+		return errors.New("请求不存在或已处理")
+	}
+	if !allow {
+		_ = req.tls.Close()
+		return nil
+	}
+	_ = req.tls.SetDeadline(time.Time{})
+	s := newSession(h, req.tls, req.hello.FP, req.hello.Name)
+	s.r = bufio.NewReaderSize(req.tls, 1<<16)
+	// 回发自己的 hello，完成双向握手。
+	me := &proto.Frame{Type: proto.TypeHello, Name: h.Name(), FP: h.id.Fingerprint, Platform: h.platform}
+	if err := s.write(me); err != nil {
+		_ = req.tls.Close()
+		return err
+	}
+	if !h.registerSession(s) {
+		return errors.New("无法注册会话")
+	}
+	s.start()
+	return nil
+}
+
+// ---- 拨号 ----
+
+// Connect 主动连接 ip:port。expectFP 非空时校验对方指纹（扫码连接时用）。
+// 成功返回对端信息。
+func (h *Hub) Connect(addr string, expectFP string) (Contact, error) {
+	if !strings.Contains(addr, ":") {
+		return Contact{}, errors.New("地址格式应为 ip:端口")
+	}
+	raw, err := net.DialTimeout("tcp", addr, 10*time.Second)
+	if err != nil {
+		return Contact{}, fmt.Errorf("无法连接 %s: %w", addr, err)
+	}
+	tlsConn := tls.Client(raw, h.id.TLSConfig(expectFP, false))
+	if err := tlsConn.Handshake(); err != nil {
+		_ = raw.Close()
+		return Contact{}, fmt.Errorf("加密握手失败: %w", err)
+	}
+	// 发送自己的 hello，再读对方的。
+	_ = tlsConn.SetDeadline(time.Now().Add(15 * time.Second))
+	me := &proto.Frame{Type: proto.TypeHello, Name: h.Name(), FP: h.id.Fingerprint, Platform: h.platform}
+	if err := proto.Write(tlsConn, me); err != nil {
+		_ = tlsConn.Close()
+		return Contact{}, err
+	}
+	r := bufio.NewReaderSize(tlsConn, 1<<16)
+	hello, err := proto.Read(r)
+	if err != nil || hello.Type != proto.TypeHello || hello.FP == "" {
+		_ = tlsConn.Close()
+		return Contact{}, errors.New("对方没有完成握手")
+	}
+	_ = tlsConn.SetDeadline(time.Time{})
+
+	s := newSession(h, tlsConn, hello.FP, hello.Name)
+	s.r = r
+	h.registerSession(s)
+	s.start()
+
+	c := Contact{FP: hello.FP, Name: hello.Name, Addr: addr}
+	// 已有联系人则只更新地址。
+	found := false
+	for _, old := range h.store.ListContacts() {
+		if old.FP == hello.FP {
+			c.Name = old.Name
+			found = true
+		}
+	}
+	if !found && hello.Name != "" {
+		c.Name = hello.Name
+	}
+	_ = h.store.SaveContact(c)
+	return c, nil
+}
+
+// registerSession 登记（并替换同指纹的旧会话）。
+func (h *Hub) registerSession(s *session) bool {
+	h.mu.Lock()
+	old := h.sessions[s.fp]
+	h.sessions[s.fp] = s
+	h.mu.Unlock()
+	if old != nil {
+		old.closeConn()
+	}
+	return true
+}
+
+// removeSession 仅当 map 里仍是这个会话时才移除。
+func (h *Hub) removeSession(s *session) {
+	h.mu.Lock()
+	if h.sessions[s.fp] == s {
+		delete(h.sessions, s.fp)
+	}
+	h.mu.Unlock()
+	EvConnState.Broadcast(ConnState{FP: s.fp, Name: s.name, Online: false})
+}
+
+// IsOnline 返回某联系人是否在线（有活动会话）。
+func (h *Hub) IsOnline(fp string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	_, ok := h.sessions[fp]
+	return ok
+}
+
+// OnlineFPs 返回所有在线联系人的指纹。
+func (h *Hub) OnlineFPs() []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	out := make([]string, 0, len(h.sessions))
+	for fp := range h.sessions {
+		out = append(out, fp)
+	}
+	return out
+}
+
+// Disconnect 主动断开与某联系人的会话。
+func (h *Hub) Disconnect(fp string) {
+	h.mu.Lock()
+	s := h.sessions[fp]
+	h.mu.Unlock()
+	if s != nil {
+		s.closeConn()
+	}
+}
+
+// ---- 发送 ----
+
+// SendText 发送文本消息并记录。
+func (h *Hub) SendText(fp, text string) (Msg, error) {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return Msg{}, errors.New("消息不能为空")
+	}
+	s := h.sessionOf(fp)
+	if s == nil {
+		return Msg{}, errors.New("对方不在线，请先连接")
+	}
+	if err := s.write(&proto.Frame{Type: proto.TypeText, Text: text}); err != nil {
+		return Msg{}, err
+	}
+	m := Msg{Dir: "out", Kind: "text", Text: text, At: time.Now().Format(time.RFC3339)}
+	h.store.AppendMsg(fp, m)
+	EvMsg.Broadcast(MsgEvent{FP: fp, Msg: m})
+	return m, nil
+}
+
+// SendFile 发送本地文件 path 给 fp。
+func (h *Hub) SendFile(fp, path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if st.IsDir() {
+		return errors.New("暂不支持发送文件夹")
+	}
+	s := h.sessionOf(fp)
+	if s == nil {
+		return errors.New("对方不在线，请先连接")
+	}
+	id := newID()
+	name := filepathBase(path)
+	if err := s.write(&proto.Frame{Type: proto.TypeFileOffer, ID: id, FileName: name, FileSize: st.Size()}); err != nil {
+		return err
+	}
+	buf := make([]byte, proto.ChunkSize)
+	var sent int64
+	seq := 0
+	lastEvent := time.Now()
+	for {
+		n, err := f.Read(buf)
+		if n > 0 {
+			seq++
+			data := make([]byte, n)
+			copy(data, buf[:n])
+			if werr := s.write(&proto.Frame{Type: proto.TypeFileChunk, ID: id, Data: data, Seq: seq}); werr != nil {
+				return werr
+			}
+			sent += int64(n)
+			if time.Since(lastEvent) > 300*time.Millisecond {
+				lastEvent = time.Now()
+				EvProgress.Broadcast(Progress{FP: fp, ID: id, Name: name, Sent: sent, Total: st.Size(), Dir: "out"})
+			}
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			return err
+		}
+	}
+	if err := s.write(&proto.Frame{Type: proto.TypeFileEnd, ID: id, FileName: name}); err != nil {
+		return err
+	}
+	m := Msg{Dir: "out", Kind: "file", Name: name, Path: path, Size: st.Size(), At: time.Now().Format(time.RFC3339)}
+	h.store.AppendMsg(fp, m)
+	EvMsg.Broadcast(MsgEvent{FP: fp, Msg: m})
+	EvProgress.Broadcast(Progress{FP: fp, ID: id, Name: name, Sent: st.Size(), Total: st.Size(), Dir: "out", Done: true})
+	return nil
+}
+
+func (h *Hub) sessionOf(fp string) *session {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.sessions[fp]
+}
+
+// ---- 会话 ----
+
+type session struct {
+	hub  *Hub
+	fp   string
+	name string
+	tls  *tls.Conn
+	r    *bufio.Reader
+	wmu  sync.Mutex
+
+	closed    bool
+	recvMu    sync.Mutex
+	recvFiles map[string]*recvFile
+}
+
+// recvFile 记录一个正在接收的文件。
+type recvFile struct {
+	file  *os.File
+	path  string
+	name  string
+	size  int64
+	got   int64
+	last  time.Time
+	event Progress
+}
+
+func newSession(h *Hub, conn *tls.Conn, fp, name string) *session {
+	return &session{hub: h, tls: conn, fp: fp, name: name, recvFiles: map[string]*recvFile{}}
+}
+
+func (s *session) start() {
+	go s.readLoop()
+	go s.pingLoop()
+	EvConnState.Broadcast(ConnState{FP: s.fp, Name: s.name, Online: true})
+}
+
+func (s *session) write(f *proto.Frame) error {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	return proto.Write(s.tls, f)
+}
+
+func (s *session) closeConn() {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	if s.closed {
+		return
+	}
+	s.closed = true
+	_ = s.tls.Close()
+}
+
+func (s *session) readLoop() {
+	defer func() {
+		s.hub.removeSession(s)
+		s.cleanupRecv()
+		s.closeConn()
+	}()
+	for {
+		_ = s.tls.SetDeadline(time.Now().Add(90 * time.Second))
+		frame, err := proto.Read(s.r)
+		if err != nil {
+			return
+		}
+		switch frame.Type {
+		case proto.TypeText:
+			m := Msg{Dir: "in", Kind: "text", Text: frame.Text, At: time.Now().Format(time.RFC3339)}
+			s.hub.store.AppendMsg(s.fp, m)
+			EvMsg.Broadcast(MsgEvent{FP: s.fp, Msg: m})
+		case proto.TypeFileOffer:
+			s.beginRecv(frame)
+		case proto.TypeFileChunk:
+			s.recvChunk(frame)
+		case proto.TypeFileEnd:
+			s.endRecv(frame)
+		case proto.TypePing, proto.TypeHello:
+			// 忽略
+		case proto.TypeBye:
+			return
+		}
+	}
+}
+
+func (s *session) pingLoop() {
+	t := time.NewTicker(30 * time.Second)
+	defer t.Stop()
+	for range t.C {
+		if s.isClosed() {
+			return
+		}
+		if err := s.write(&proto.Frame{Type: proto.TypePing}); err != nil {
+			return
+		}
+	}
+}
+
+func (s *session) isClosed() bool {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	return s.closed
+}
+
+// beginRecv 收到文件预告：创建下载文件。
+func (s *session) beginRecv(f *proto.Frame) {
+	if f.ID == "" || f.FileName == "" {
+		return
+	}
+	path := s.hub.store.UniquePath(f.FileName)
+	file, err := os.Create(path)
+	if err != nil {
+		return
+	}
+	s.recvMu.Lock()
+	s.recvFiles[f.ID] = &recvFile{
+		file: file, path: path, name: f.FileName, size: f.FileSize,
+		event: Progress{FP: s.fp, ID: f.ID, Name: f.FileName, Total: f.FileSize, Dir: "in"},
+		last:  time.Now(),
+	}
+	s.recvMu.Unlock()
+}
+
+// recvChunk 写入一个文件分块。
+func (s *session) recvChunk(f *proto.Frame) {
+	s.recvMu.Lock()
+	rf, ok := s.recvFiles[f.ID]
+	if !ok {
+		s.recvMu.Unlock()
+		return
+	}
+	if len(f.Data) > 0 {
+		if _, err := rf.file.Write(f.Data); err != nil {
+			_ = rf.file.Close()
+			_ = os.Remove(rf.path)
+			delete(s.recvFiles, f.ID)
+			s.recvMu.Unlock()
+			return
+		}
+		rf.got += int64(len(f.Data))
+	}
+	if time.Since(rf.last) > 300*time.Millisecond {
+		rf.last = time.Now()
+		rf.event.Sent = rf.got
+		EvProgress.Broadcast(rf.event)
+	}
+	s.recvMu.Unlock()
+}
+
+// endRecv 文件接收完毕：关闭文件并记入聊天记录。
+func (s *session) endRecv(f *proto.Frame) {
+	s.recvMu.Lock()
+	rf, ok := s.recvFiles[f.ID]
+	if !ok {
+		s.recvMu.Unlock()
+		return
+	}
+	delete(s.recvFiles, f.ID)
+	_ = rf.file.Close()
+	s.recvMu.Unlock()
+
+	m := Msg{Dir: "in", Kind: "file", Name: rf.name, Path: rf.path, Size: rf.got, At: time.Now().Format(time.RFC3339)}
+	s.hub.store.AppendMsg(s.fp, m)
+	EvMsg.Broadcast(MsgEvent{FP: s.fp, Msg: m})
+	p := rf.event
+	p.Sent = rf.got
+	p.Done = true
+	EvProgress.Broadcast(p)
+}
+
+func (s *session) cleanupRecv() {
+	s.recvMu.Lock()
+	defer s.recvMu.Unlock()
+	for id, rf := range s.recvFiles {
+		_ = rf.file.Close()
+		_ = os.Remove(rf.path)
+		delete(s.recvFiles, id)
+	}
+}
+
+// ---- 工具 ----
+
+func newID() string {
+	b := make([]byte, 12)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+func filepathBase(p string) string {
+	i := strings.LastIndexAny(p, `/\`)
+	if i >= 0 {
+		return p[i+1:]
+	}
+	return p
+}
+
+// LocalIPs 返回本机在局域网中的私有 IPv4 地址。
+func LocalIPs() []string {
+	var out []string
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return out
+	}
+	for _, ifc := range ifaces {
+		if ifc.Flags&net.FlagUp == 0 || ifc.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		addrs, err := ifc.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			ipnet, ok := a.(*net.IPNet)
+			if !ok {
+				continue
+			}
+			ip4 := ipnet.IP.To4()
+			if ip4 == nil || ip4.IsLoopback() || ip4.IsLinkLocalUnicast() {
+				continue
+			}
+			// 只取私有网段（局域网）。
+			if isPrivate(ip4) {
+				out = append(out, ip4.String())
+			}
+		}
+	}
+	return out
+}
+
+func isPrivate(ip net.IP) bool {
+	private := []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"}
+	for _, cidr := range private {
+		_, network, _ := net.ParseCIDR(cidr)
+		if network.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
