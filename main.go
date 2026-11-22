@@ -66,6 +66,8 @@ type application struct {
 
 	qrBitmap     *ui.Bitmap
 	qrAddrs      []string // 本机全部局域网 IP（不带端口）
+	qrSel        []bool   // 每个地址是否放进二维码
+	qrShownKey   string   // 当前二维码对应的勾选集合，变化时重新生成
 	qrPortSuffix string   // ":端口"
 	showQR       bool
 
@@ -517,20 +519,34 @@ func (a *application) modals(c *ui.Context) {
 		ui.Column(c).Center().Gap(10).Padding(10).Children(func() {
 			if a.qrBitmap != nil {
 				ui.Image(c, a.qrBitmap).Size(220, 220).Radius(8)
+			} else {
+				ui.Text(c, "（未选择任何地址）").FontSize(12).TextColor(t.TextMuted)
 			}
-			ui.Text(c, "对方扫码即可添加你；也可以直接把地址发给对方：").FontSize(12).TextColor(t.TextMuted)
 			if len(a.qrAddrs) > 1 {
-				ui.Textf(c, "本机有 %d 个局域网地址（二维码已全部包含，扫码时自动尝试可达的）：", len(a.qrAddrs)).FontSize(12).TextColor(t.TextMuted)
+				ui.Text(c, "勾选要放进二维码的地址（扫码时自动尝试可达的那个）：").FontSize(12).TextColor(t.TextMuted)
+				ui.Row(c).Gap(8).Children(func() {
+					if ui.Button(c, "全选").Clicked() {
+						a.setAllQRSelected(true)
+					}
+					if ui.Button(c, "全不选").Clicked() {
+						a.setAllQRSelected(false)
+					}
+				})
 			}
-			for _, ip := range a.qrAddrs {
+			for i, ip := range a.qrAddrs {
+				i, ip := i, ip
 				addr := ip + a.qrPortSuffix
 				ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-					ui.Text(c, addr).FontSize(12).Grow(1)
+					ui.Checkbox(c, &a.qrSel[i], addr)
 					if ui.Button(c, "复制").Clicked() {
 						c.WriteClipboard(addr)
 						a.toast = "已复制 " + addr
 					}
 				})
+			}
+			// 勾选集合变化后重新生成二维码。
+			if key := a.qrSelKey(); key != a.qrShownKey {
+				a.regenQR(key)
 			}
 		})
 	})
@@ -680,10 +696,60 @@ func (a *application) showMyQR() {
 		a.update(func() {
 			a.qrBitmap = bmp
 			a.qrAddrs = ips
+			a.qrSel = make([]bool, len(ips))
+			for i := range a.qrSel {
+				a.qrSel[i] = true
+			}
+			a.qrShownKey = strings.Join(ips, ",")
 			a.qrPortSuffix = fmt.Sprintf(":%d", port)
 			a.showQR = true
 		})
 	}()
+}
+
+// qrSelKey 返回当前勾选的地址集合（逗号连接）。
+func (a *application) qrSelKey() string {
+	return strings.Join(a.selectedQRIPs(), ",")
+}
+
+// selectedQRIPs 返回勾选进二维码的 IP 列表。
+func (a *application) selectedQRIPs() []string {
+	var out []string
+	for i, ip := range a.qrAddrs {
+		if i < len(a.qrSel) && a.qrSel[i] {
+			out = append(out, ip)
+		}
+	}
+	return out
+}
+
+func (a *application) setAllQRSelected(v bool) {
+	for i := range a.qrSel {
+		a.qrSel[i] = v
+	}
+}
+
+// regenQR 按当前勾选集合重新生成二维码（key 为调用时勾选集合，防重复生成）。
+func (a *application) regenQR(key string) {
+	a.qrShownKey = key
+	port := a.hub.Listening()
+	ips := a.selectedQRIPs()
+	if len(ips) == 0 || port == 0 {
+		a.qrBitmap = nil
+		return
+	}
+	content := fmt.Sprintf("birdnet://%s:%d/%s/%s", strings.Join(ips, ","), port, a.hub.Fingerprint(), a.hub.Name())
+	png, err := qrcode.Encode(content, qrcode.Medium, 512)
+	if err != nil {
+		a.toast = "生成二维码失败：" + err.Error()
+		return
+	}
+	bmp, err := ui.DecodeBitmap(png)
+	if err != nil {
+		a.toast = "生成二维码失败：" + err.Error()
+		return
+	}
+	a.qrBitmap = bmp
 }
 
 func (a *application) scanQR() {
