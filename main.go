@@ -64,9 +64,10 @@ type application struct {
 	manualFP   string
 	connecting bool
 
-	qrBitmap *ui.Bitmap
-	qrAddr   string
-	showQR   bool
+	qrBitmap     *ui.Bitmap
+	qrAddrs      []string // 本机全部局域网 IP（不带端口）
+	qrPortSuffix string   // ":端口"
+	showQR       bool
 
 	showSettings bool
 	nick         string
@@ -249,13 +250,23 @@ func (a *application) sidebar(c *ui.Context) {
 			}
 		})
 		// 底部状态
-		ui.Row(c).Padding(8, 14).Gap(6).BorderWidth(0, 0, 1, 0).BorderColor(t.Border).Children(func() {
+		ui.Row(c).Padding(8, 14).Gap(6).AlignItems(ui.Center).BorderWidth(0, 0, 1, 0).BorderColor(t.Border).Children(func() {
 			ips := chat.LocalIPs()
-			addr := "无网络"
-			if len(ips) > 0 {
-				addr = ips[0]
+			port := a.hub.Listening()
+			if len(ips) == 0 || port == 0 {
+				ui.Text(c, "我的地址 无网络（服务未监听）").FontSize(12).TextColor(t.TextMuted)
+				return
 			}
-			ui.Textf(c, "我的地址 %s", addr).FontSize(12).TextColor(t.TextMuted)
+			label := ips[0]
+			if len(ips) > 1 {
+				label = fmt.Sprintf("%s（本机共 %d 个局域网地址，二维码已全部包含）", ips[0], len(ips))
+			}
+			ui.Textf(c, "我的地址 %s", label).FontSize(12).TextColor(t.TextMuted).Grow(1)
+			if ui.Button(c, "复制").Clicked() {
+				addr := fmt.Sprintf("%s:%d", ips[0], port)
+				c.WriteClipboard(addr)
+				a.toast = "已复制 " + addr
+			}
 		})
 	})
 }
@@ -508,7 +519,19 @@ func (a *application) modals(c *ui.Context) {
 				ui.Image(c, a.qrBitmap).Size(220, 220).Radius(8)
 			}
 			ui.Text(c, "对方扫码即可添加你；也可以直接把地址发给对方：").FontSize(12).TextColor(t.TextMuted)
-			ui.Text(c, a.qrAddr).Bold()
+			if len(a.qrAddrs) > 1 {
+				ui.Textf(c, "本机有 %d 个局域网地址（二维码已全部包含，扫码时自动尝试可达的）：", len(a.qrAddrs)).FontSize(12).TextColor(t.TextMuted)
+			}
+			for _, ip := range a.qrAddrs {
+				addr := ip + a.qrPortSuffix
+				ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+					ui.Text(c, addr).FontSize(12).Grow(1)
+					if ui.Button(c, "复制").Clicked() {
+						c.WriteClipboard(addr)
+						a.toast = "已复制 " + addr
+					}
+				})
+			}
 		})
 	})
 
@@ -594,9 +617,24 @@ func (a *application) respond(allow bool) {
 // ---- 动作（goroutine + update）----
 
 func (a *application) connect(addr, fp string) {
+	a.connectAddrs([]string{addr}, fp)
+}
+
+// connectAddrs 依次尝试多个地址（扫码得到的二维码可能含对方全部网卡 IP），
+// 第一个连上的生效。
+func (a *application) connectAddrs(addrs []string, fp string) {
 	a.update(func() { a.connecting = true })
 	go func() {
-		ct, err := a.hub.Connect(addr, fp)
+		var (
+			ct  chat.Contact
+			err error
+		)
+		for _, addr := range addrs {
+			ct, err = a.hub.Connect(addr, fp)
+			if err == nil {
+				break
+			}
+		}
 		if err != nil {
 			a.update(func() {
 				a.connecting = false
@@ -627,7 +665,8 @@ func (a *application) showMyQR() {
 			a.update(func() { a.toast = "没有可用的局域网 IP" })
 			return
 		}
-		content := fmt.Sprintf("birdnet://%s:%d/%s/%s", ips[0], port, a.hub.Fingerprint(), a.hub.Name())
+		// 二维码里带上全部局域网地址（逗号分隔），扫码端会逐个尝试可达的那个。
+		content := fmt.Sprintf("birdnet://%s:%d/%s/%s", strings.Join(ips, ","), port, a.hub.Fingerprint(), a.hub.Name())
 		png, err := qrcode.Encode(content, qrcode.Medium, 512)
 		if err != nil {
 			a.update(func() { a.toast = "生成二维码失败：" + err.Error() })
@@ -640,7 +679,8 @@ func (a *application) showMyQR() {
 		}
 		a.update(func() {
 			a.qrBitmap = bmp
-			a.qrAddr = fmt.Sprintf("%s:%d", ips[0], port)
+			a.qrAddrs = ips
+			a.qrPortSuffix = fmt.Sprintf(":%d", port)
 			a.showQR = true
 		})
 	}()
@@ -669,7 +709,7 @@ func (a *application) scanQR() {
 			return
 		}
 		a.update(func() { a.showAdd = false })
-		a.connect(p.addr, p.fp)
+		a.connectAddrs(p.addrs, p.fp)
 	}()
 }
 
@@ -730,13 +770,13 @@ func (a *application) renameCurrent(name string) {
 
 // ---- 二维码解析 ----
 
-var qrPattern = regexp.MustCompile(`^birdnet://([\d.]+):(\d+)/([0-9a-fA-F]{64})(?:/(.*))?$`)
+var qrPattern = regexp.MustCompile(`^birdnet://([\d.]+(?:,[\d.]+)*):(\d+)/([0-9a-fA-F]{64})(?:/(.*))?$`)
 var fpPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 type qrInfo struct {
-	addr string
-	fp   string
-	name string
+	addrs []string // "ip:端口" 列表，可能对应多个网卡，按顺序逐个尝试
+	fp    string
+	name  string
 }
 
 func parseQR(text string) *qrInfo {
@@ -744,7 +784,12 @@ func parseQR(text string) *qrInfo {
 	if m == nil {
 		return nil
 	}
-	return &qrInfo{addr: m[1] + ":" + m[2], fp: strings.ToLower(m[3]), name: m[4]}
+	ips := strings.Split(m[1], ",")
+	addrs := make([]string, len(ips))
+	for i, ip := range ips {
+		addrs[i] = ip + ":" + m[2]
+	}
+	return &qrInfo{addrs: addrs, fp: strings.ToLower(m[3]), name: m[4]}
 }
 
 // decodeQRImage 从图片文件里解出二维码文本。
