@@ -22,7 +22,8 @@ const DefaultPort = 27950
 // msgView 是聊天列表里的一条消息，带本地序号作为列表键。
 type msgView struct {
 	chat.Msg
-	id int
+	id    int
+	fresh bool // 刚收到/发出：入场时上浮淡入一次
 }
 
 // application 持有全部应用状态；view 每帧由它构建界面。
@@ -191,7 +192,7 @@ func (a *application) openChat(fp string) {
 func (a *application) appendMsg(fp string, m chat.Msg) {
 	if fp == a.current {
 		a.msgSeq++
-		a.msgs = append(a.msgs, msgView{Msg: m, id: a.msgSeq})
+		a.msgs = append(a.msgs, msgView{Msg: m, id: a.msgSeq, fresh: true})
 	}
 	a.refreshContacts()
 }

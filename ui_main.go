@@ -31,19 +31,49 @@ func (a *application) view(c *ui.Context) {
 
 	if a.isMobile {
 		if a.inChat {
-			a.chatPane(c, p)
+			ui.Box(c.Key("pane-chat")).Fill().Background(p.bg).
+				Transition(mobileNav(true)).Children(func() {
+				a.chatPane(c, p)
+			})
 		} else {
-			a.sidebar(c, p)
+			ui.Box(c.Key("pane-list")).Fill().Background(p.sidebar).
+				Transition(mobileNav(false)).Children(func() {
+				a.sidebar(c, p)
+			})
 		}
 	} else {
 		ui.Row(c).Fill().AlignItems(ui.Stretch).Children(func() {
 			a.sidebar(c, p)
 			ui.Box(c).Grow(1).FillHeight().Background(p.bg).Children(func() {
-				a.chatPane(c, p)
+				// 切换联系人时旧窗格上滑模糊淡出、新窗格淡入（官方 swap 模式）。
+				ui.Column(c.Key("chat-" + a.current)).Fill().
+					Transition(chatSwap).Children(func() {
+					a.chatPane(c, p)
+				})
 			})
 		})
 	}
 	a.modals(c)
+}
+
+// mobileNav 是移动端侧栏与聊天窗格的左右滑动转场。
+func mobileNav(forward bool) ui.ElementTransition {
+	x := float32(36)
+	if !forward {
+		x = -36
+	}
+	return ui.ElementTransition{
+		Animation: &ui.Snappy,
+		Enter:     &ui.Motion{X: x},
+		Exit:      &ui.Motion{X: -x},
+	}
+}
+
+// chatSwap 是桌面端切换聊天窗格时的模糊交叉过渡。
+var chatSwap = ui.ElementTransition{
+	Animation: &ui.Snappy,
+	Enter:     &ui.Motion{Y: 4, Blur: 4},
+	Exit:      &ui.Motion{Y: -4, Blur: 4},
 }
 
 // topInset 是桌面端留给窗口按钮条顶部空隙（标题栏隐藏时按钮浮在内容上）。
@@ -131,7 +161,12 @@ func (a *application) contactRow(c *ui.Context, i int, p palette) {
 	ct := a.contacts[i]
 	selected := a.current == ct.FP
 	row := ui.Row(c.Key("contact")).FillWidth().Height(46).Padding(0, 12).Gap(10).
-		AlignItems(ui.Center).Radius(8)
+		AlignItems(ui.Center).Radius(8).
+		Transition(ui.ElementTransition{
+			Animation: &ui.Snappy,
+			Enter:     &ui.Motion{Y: 6},
+			Exit:      &ui.Motion{Collapse: true},
+		})
 	bg := ui.Transparent
 	switch {
 	case selected:
@@ -157,9 +192,9 @@ func (a *application) contactRow(c *ui.Context, i int, p palette) {
 		})
 		dot := ui.Box(c).Size(9, 9).Radius(4.5).Label("在线状态")
 		if ct.Online {
-			dot.Background(p.accent)
+			dot.Background(dot.AnimateColor("on", p.accent, ui.Animation{Duration: 200 * time.Millisecond}))
 		} else {
-			dot.Background(p.faint)
+			dot.Background(dot.AnimateColor("on", p.faint, ui.Animation{Duration: 200 * time.Millisecond}))
 		}
 	})
 	if row.RowClicked() {

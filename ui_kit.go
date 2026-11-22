@@ -68,6 +68,13 @@ func paletteFor(t *ui.Theme) palette {
 // topBarHeight 是窗口顶部放系统按钮的条的高度（标题栏隐藏时）。
 const topBarHeight = 40
 
+// reveal 是内容块出现/消失时的展开收起过渡（连接中、错误提示、防火墙命令等）。
+var reveal = ui.ElementTransition{
+	Animation: &ui.Snappy,
+	Enter:     &ui.Motion{Collapse: true},
+	Exit:      &ui.Motion{Collapse: true},
+}
+
 // iconButton 是无边框图标按钮：悬停时浮出一圈软底色，按下微微缩一下
 // （官方实践 ui_kit 的做法）。
 func iconButton(c *ui.Context, icon *ui.SVG, size float32, color ui.Color, label string) ui.Element {

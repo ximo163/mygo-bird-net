@@ -67,7 +67,7 @@ func (a *application) chatPane(c *ui.Context, p palette) {
 			if pr.Total > 0 {
 				ratio = float64(pr.Sent) / float64(pr.Total)
 			}
-			ui.Row(c).Padding(4, 16).Gap(8).AlignItems(ui.Center).Children(func() {
+			ui.Row(c.Key("progress")).Transition(reveal).Padding(4, 16).Gap(8).AlignItems(ui.Center).Children(func() {
 				dir := "发送"
 				if pr.Dir == "in" {
 					dir = "接收"
@@ -127,7 +127,7 @@ func (a *application) sendDraft() {
 // msgRow 构建一条消息气泡：发出=强调色，收到=悬停底色，靠边一角收窄。
 func (a *application) msgRow(c *ui.Context, i int, p palette) {
 	m := a.msgs[i].Msg
-	ui.Row(c).Padding(2, 0).Children(func() {
+	row := ui.Row(c).Padding(2, 0).Children(func() {
 		if m.Dir == "out" {
 			ui.Spacer(c)
 		}
@@ -158,6 +158,17 @@ func (a *application) msgRow(c *ui.Context, i int, p palette) {
 			ui.Spacer(c)
 		}
 	})
+	// 刚收到/发出的消息上浮淡入一次（官方入场动画模式：
+	// 首次构建放起始姿态并请求下一帧，下一帧回到原位播放过渡）。
+	if a.msgs[i].fresh {
+		entered := ui.Local(row, "entered", func() bool { return false })
+		pose := ui.Pose{}
+		if !*entered {
+			pose, *entered = ui.Pose{Y: 8, Fade: 0.5}, true
+			c.Invalidate()
+		}
+		row.AnimatePose(pose, ui.Snappy)
+	}
 }
 
 func timeLabel(at string) string {

@@ -145,14 +145,18 @@ func (a *application) scanTab(c *ui.Context, p palette) {
 			ui.Text(c, a.scanMsg).TextColor(p.muted)
 		}
 		if a.connecting {
-			ui.Text(c, "连接中…等待对方同意").TextColor(p.muted)
-			ui.Progress(c, -1)
-			if ui.Button(c.Key("cancel-scan"), "取消").Clicked() {
-				a.cancelConnect()
-			}
+			ui.Column(c.Key("connecting")).Transition(reveal).Gap(8).Children(func() {
+				ui.Text(c, "连接中…等待对方同意").TextColor(p.muted)
+				ui.Progress(c, -1)
+				if ui.Button(c.Key("cancel-scan"), "取消").Clicked() {
+					a.cancelConnect()
+				}
+			})
 		}
 		if a.connectErr != "" {
-			ui.Text(c, a.connectErr).FontSize(12).TextColor(p.danger)
+			ui.Row(c.Key("scan-err")).Transition(reveal).Children(func() {
+				ui.Text(c, a.connectErr).FontSize(12).TextColor(p.danger)
+			})
 		}
 		if pillButton(c.Key("shoot"), iconScan, "拍照识别二维码").Clicked() && !a.connecting {
 			a.scanQR()
@@ -172,14 +176,18 @@ func (a *application) manualTab(c *ui.Context, p palette) {
 		ui.Text(c, "对方指纹（可选，用于校验身份）").TextColor(p.muted)
 		ui.TextInput(c, &a.manualFP).Placeholder("64 位十六进制，扫码时自动带上")
 		if a.connecting {
-			ui.Text(c, "连接中…等待对方同意").TextColor(p.muted)
-			ui.Progress(c, -1)
-			if ui.Button(c.Key("cancel-manual"), "取消").Clicked() {
-				a.cancelConnect()
-			}
+			ui.Column(c.Key("connecting-manual")).Transition(reveal).Gap(8).Children(func() {
+				ui.Text(c, "连接中…等待对方同意").TextColor(p.muted)
+				ui.Progress(c, -1)
+				if ui.Button(c.Key("cancel-manual"), "取消").Clicked() {
+					a.cancelConnect()
+				}
+			})
 		}
 		if a.connectErr != "" {
-			ui.Text(c, a.connectErr).FontSize(12).TextColor(p.danger)
+			ui.Row(c.Key("manual-err")).Transition(reveal).Children(func() {
+				ui.Text(c, a.connectErr).FontSize(12).TextColor(p.danger)
+			})
 		}
 		if pillButton(c.Key("connect"), iconLink, "连接").Clicked() && !a.connecting {
 			addr := strings.TrimSpace(a.manualAddr)
@@ -209,7 +217,7 @@ func (a *application) manualTab(c *ui.Context, p palette) {
 
 // firewallHint 渲染防火墙放行命令提示（主动显示，不必等连接失败）。
 func (a *application) firewallHint(c *ui.Context, port string, p palette, note string) {
-	ui.Column(c).Gap(6).Padding(10, 0).Children(func() {
+	ui.Column(c.Key("fw-"+port)).Transition(reveal).Gap(6).Padding(10, 0).Children(func() {
 		ui.Text(c, note).FontSize(12).TextColor(p.muted)
 		cmd := firewallCommand(port)
 		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
