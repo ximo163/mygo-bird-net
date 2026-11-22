@@ -80,7 +80,47 @@ type Hub struct {
 	pendMu  sync.Mutex
 	pendSeq int
 	pending map[string]*inbound
+
+	// 出站连接（等待对方同意期间的取消支持）
+	outMu       sync.Mutex
+	outConn     net.Conn
+	outCanceled bool
 }
+
+// CancelConnect 取消正在进行中的出站连接（等待对方同意时用户点「取消」）。
+// 没有进行中的连接时是无害的空操作。
+func (h *Hub) CancelConnect() {
+	h.outMu.Lock()
+	h.outCanceled = true
+	c := h.outConn
+	h.outConn = nil
+	h.outMu.Unlock()
+	if c != nil {
+		_ = c.Close()
+	}
+}
+
+func (h *Hub) beginOutbound(c net.Conn) {
+	h.outMu.Lock()
+	h.outConn = c
+	h.outCanceled = false
+	h.outMu.Unlock()
+}
+
+func (h *Hub) endOutbound() {
+	h.outMu.Lock()
+	h.outConn = nil
+	h.outCanceled = false
+	h.outMu.Unlock()
+}
+
+func (h *Hub) outboundCanceled() bool {
+	h.outMu.Lock()
+	defer h.outMu.Unlock()
+	return h.outCanceled
+}
+
+var errCanceled = errors.New("已取消连接")
 
 // NewHub 创建枢纽。dataDir 是数据目录，name 是本机昵称。
 func NewHub(dataDir, name string) (*Hub, error) {
@@ -213,8 +253,8 @@ func (h *Hub) acceptInbound(raw net.Conn) {
 		return
 	}
 
-	// 60 秒内没有答复就关闭。
-	timer := time.AfterFunc(60*time.Second, func() { h.Respond(req.id, false) })
+	// 5 分钟内没有答复就关闭（给用户足够时间注意弹窗）。
+	timer := time.AfterFunc(300*time.Second, func() { h.Respond(req.id, false) })
 	_ = timer
 
 	if h.OnPairRequest != nil {
@@ -250,6 +290,19 @@ func (h *Hub) Respond(id string, allow bool) error {
 		return errors.New("无法注册会话")
 	}
 	s.start()
+	// 同意方也保存联系人，否则对方不会出现在自己的好友列表里。
+	// 远端地址是对方的临时拨号端口，只保留 IP 部分。
+	c := Contact{FP: req.hello.FP, Name: req.hello.Name}
+	if host, _, err := net.SplitHostPort(req.tls.RemoteAddr().String()); err == nil {
+		c.Addr = host
+	}
+	for _, old := range h.store.ListContacts() {
+		if old.FP == c.FP {
+			c.Name = old.Name
+			break
+		}
+	}
+	_ = h.store.SaveContact(c)
 	return nil
 }
 
@@ -265,22 +318,36 @@ func (h *Hub) Connect(addr string, expectFP string) (Contact, error) {
 	if err != nil {
 		return Contact{}, fmt.Errorf("无法连接 %s: %w", addr, err)
 	}
+	h.beginOutbound(raw)
+	defer h.endOutbound()
 	tlsConn := tls.Client(raw, h.id.TLSConfig(expectFP, false))
+	// TCP 已通，握手和发送 hello 限时 30 秒。
+	_ = tlsConn.SetDeadline(time.Now().Add(30 * time.Second))
 	if err := tlsConn.Handshake(); err != nil {
 		_ = raw.Close()
+		if h.outboundCanceled() {
+			return Contact{}, errCanceled
+		}
 		return Contact{}, fmt.Errorf("加密握手失败: %w", err)
 	}
 	// 发送自己的 hello，再读对方的。
-	_ = tlsConn.SetDeadline(time.Now().Add(15 * time.Second))
 	me := &proto.Frame{Type: proto.TypeHello, Name: h.Name(), FP: h.id.Fingerprint, Platform: h.platform}
 	if err := proto.Write(tlsConn, me); err != nil {
 		_ = tlsConn.Close()
+		if h.outboundCanceled() {
+			return Contact{}, errCanceled
+		}
 		return Contact{}, err
 	}
 	r := bufio.NewReaderSize(tlsConn, 1<<16)
+	// 等待对方同意：不设超时，由用户主动取消。
+	_ = tlsConn.SetDeadline(time.Time{})
 	hello, err := proto.Read(r)
-	if err != nil || hello.Type != proto.TypeHello || hello.FP == "" {
+	if err != nil {
 		_ = tlsConn.Close()
+		if h.outboundCanceled() {
+			return Contact{}, errCanceled
+		}
 		return Contact{}, errors.New("对方没有完成握手")
 	}
 	_ = tlsConn.SetDeadline(time.Time{})

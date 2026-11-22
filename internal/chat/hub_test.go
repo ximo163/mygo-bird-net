@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -203,4 +204,64 @@ func TestLocalIPs(t *testing.T) {
 	ips := LocalIPs()
 	t.Logf("局域网 IP: %v", ips)
 	// 无网络环境下可能为空，不做强断言。
+}
+
+func TestResponderSavesContact(t *testing.T) {
+	alice, _ := newTestHub(t, "Alice")
+	bob, _ := newTestHub(t, "Bob")
+	port, err := bob.Listen(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := alice.Connect(fmt.Sprintf("127.0.0.1:%d", port), ""); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	// 同意方（Bob）也应在联系人列表里看到 Alice。
+	waitFor(t, 5*time.Second, func() bool {
+		for _, c := range bob.Store().ListContacts() {
+			if c.FP == alice.Fingerprint() {
+				return true
+			}
+		}
+		return false
+	}, "同意方未保存联系人")
+}
+
+func TestCancelConnectWhileWaitingConsent(t *testing.T) {
+	alice, _ := newTestHub(t, "Alice")
+	dir := t.TempDir()
+	bob, err := NewHub(dir, "Bob")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(bob.StopListen)
+	release := make(chan struct{})
+	bob.ConsentHook = func(req PairRequest) bool {
+		<-release // 挂起同意流程，模拟用户一直不答复
+		return false
+	}
+	port, err := bob.Listen(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	type result struct {
+		c   Contact
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		c, err := alice.Connect(fmt.Sprintf("127.0.0.1:%d", port), "")
+		done <- result{c, err}
+	}()
+	time.Sleep(300 * time.Millisecond) // 等连接进入等待同意状态
+	alice.CancelConnect()
+	close(release)
+	select {
+	case r := <-done:
+		if r.err == nil || !strings.Contains(r.err.Error(), "取消") {
+			t.Fatalf("取消后应返回取消错误, got: %v", r.err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("取消后 Connect 未返回")
+	}
 }

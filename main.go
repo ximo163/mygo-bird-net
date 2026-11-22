@@ -83,7 +83,8 @@ type application struct {
 
 	progress *chat.Progress // 当前聊天最近的文件传输进度
 
-	failPort string // 最近一次连接失败的目标端口（用于给出防火墙放行命令）
+	failPort   string // 最近一次连接失败的目标端口（用于给出防火墙放行命令）
+	connectErr string // 最近一次连接失败的错误（显示在添加好友弹窗内）
 
 	toast string
 }
@@ -498,7 +499,14 @@ func (a *application) modals(c *ui.Context) {
 					ui.Text(c, a.scanMsg).TextColor(t.TextMuted)
 				}
 				if a.connecting {
+					ui.Text(c, "连接中…等待对方同意").TextColor(t.TextMuted)
 					ui.Progress(c, -1)
+					if ui.Button(c, "取消").Clicked() {
+						a.cancelConnect()
+					}
+				}
+				if a.connectErr != "" {
+					ui.Text(c, a.connectErr).FontSize(12).TextColor(ui.Hex("#ef4444"))
 				}
 				if ui.PrimaryButton(c, "📷 拍照识别二维码").Disabled(a.connecting).Clicked() {
 					a.scanQR()
@@ -511,7 +519,14 @@ func (a *application) modals(c *ui.Context) {
 				ui.Text(c, "对方指纹（可选，用于校验身份）").TextColor(t.TextMuted)
 				ui.TextInput(c, &a.manualFP).Placeholder("64 位十六进制，扫码时自动带上")
 				if a.connecting {
+					ui.Text(c, "连接中…等待对方同意").TextColor(t.TextMuted)
 					ui.Progress(c, -1)
+					if ui.Button(c, "取消").Clicked() {
+						a.cancelConnect()
+					}
+				}
+				if a.connectErr != "" {
+					ui.Text(c, a.connectErr).FontSize(12).TextColor(ui.Hex("#ef4444"))
 				}
 				if ui.PrimaryButton(c, "连接").Disabled(a.connecting).Clicked() {
 					addr := strings.TrimSpace(a.manualAddr)
@@ -521,7 +536,7 @@ func (a *application) modals(c *ui.Context) {
 					} else if fp != "" && !fpPattern.MatchString(fp) {
 						a.toast = "指纹格式不对（应为 64 位十六进制）"
 					} else {
-						a.showAdd = false
+						// 弹窗保持打开，显示「等待对方同意中」，成功或失败后再更新状态。
 						a.connect(addr, fp)
 					}
 				}
@@ -681,9 +696,12 @@ func (a *application) connect(addr, fp string) {
 }
 
 // connectAddrs 依次尝试多个地址（扫码得到的二维码可能含对方全部网卡 IP），
-// 第一个连上的生效。
+// 第一个连上的生效。等待对方同意期间弹窗保持打开，可随时取消。
 func (a *application) connectAddrs(addrs []string, fp string) {
-	a.update(func() { a.connecting = true })
+	a.update(func() {
+		a.connecting = true
+		a.connectErr = ""
+	})
 	go func() {
 		var (
 			ct  chat.Contact
@@ -698,8 +716,8 @@ func (a *application) connectAddrs(addrs []string, fp string) {
 		if err != nil {
 			a.update(func() {
 				a.connecting = false
+				a.connectErr = err.Error()
 				a.toast = err.Error()
-				a.showAdd = true
 				if p := portOf(addrs[len(addrs)-1]); p != "" {
 					a.failPort = p
 				}
@@ -708,6 +726,7 @@ func (a *application) connectAddrs(addrs []string, fp string) {
 		}
 		a.update(func() {
 			a.connecting = false
+			a.connectErr = ""
 			a.failPort = ""
 			a.showAdd = false
 			a.refreshContacts()
@@ -715,6 +734,15 @@ func (a *application) connectAddrs(addrs []string, fp string) {
 			a.toast = "已连接 " + displayName(chat.ContactInfo{Contact: ct})
 		})
 	}()
+}
+
+// cancelConnect 用户主动取消等待同意的连接。
+func (a *application) cancelConnect() {
+	if a.hub != nil {
+		a.hub.CancelConnect()
+	}
+	a.connecting = false
+	a.connectErr = ""
 }
 
 func (a *application) showMyQR() {
@@ -822,7 +850,7 @@ func (a *application) scanQR() {
 			a.update(func() { a.scanMsg = "识别到了二维码，但不是 BirdNet 的连接码" })
 			return
 		}
-		a.update(func() { a.showAdd = false })
+		// 弹窗保持打开，显示「等待对方同意中」，成功后由 connectAddrs 关闭。
 		a.connectAddrs(p.addrs, p.fp)
 	}()
 }
