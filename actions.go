@@ -94,7 +94,7 @@ func (a *application) respond(allow bool) {
 func (a *application) showMyQR() {
 	go func() {
 		port := a.hub.Listening()
-		ips := chat.LocalIPs()
+		ips := a.localIPs()
 		if port == 0 {
 			a.update(func() { a.toast = "服务尚未监听，请先在设置里开启" })
 			return

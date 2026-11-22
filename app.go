@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"time"
 
 	"birdnet/internal/chat"
 
@@ -71,6 +72,8 @@ type application struct {
 	failPort   string // 最近一次连接失败的目标端口（用于给出防火墙放行命令）
 	connectErr string // 最近一次连接失败的错误（显示在添加好友弹窗内）
 
+	ips []string // 本机局域网 IP 缓存（后台定时刷新，视图每帧只读缓存）
+
 	toast string
 }
 
@@ -79,6 +82,28 @@ func (a *application) update(fn func()) {
 	if a.win != nil {
 		a.win.Update(fn)
 	}
+}
+
+// localIPs 返回缓存的本机局域网 IP。视图每帧调用，
+// 绝不能在这里做 net.Interfaces() 这类系统调用（Windows 上单次可达几毫秒，
+// 逐帧调用会导致拖动/点击明显卡顿），所以只在缓存为空时同步兜底一次。
+func (a *application) localIPs() []string {
+	if len(a.ips) == 0 {
+		a.ips = chat.LocalIPs()
+	}
+	return a.ips
+}
+
+// refreshIPsInBackground 每 10 秒在后台刷新一次本机 IP 缓存，
+// 变化时触发重绘（如连上新的 Wi-Fi 后底部地址栏自动更新）。
+func (a *application) refreshIPsInBackground() {
+	tick := time.NewTicker(10 * time.Second)
+	go func() {
+		for range tick.C {
+			ips := chat.LocalIPs()
+			a.update(func() { a.ips = ips })
+		}
+	}()
 }
 
 // refreshContacts 从存储与枢纽重建联系人列表（在线的排前面）。
@@ -248,6 +273,8 @@ func run() {
 		if _, err := hub.Listen(DefaultPort); err != nil {
 			_, _ = hub.Listen(0)
 		}
+		// 本机 IP 缓存的后台定时刷新（视图每帧只读缓存，避免逐帧系统调用）。
+		a.refreshIPsInBackground()
 	})
 	if err := app.Run(); err != nil {
 		log.Fatal(err)

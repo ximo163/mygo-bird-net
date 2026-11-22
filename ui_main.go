@@ -6,8 +6,6 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/ui"
-
-	"birdnet/internal/chat"
 )
 
 // sidebarWidth 是桌面端侧栏的宽度。
@@ -108,7 +106,7 @@ func (a *application) sidebar(c *ui.Context, p palette) {
 		// 底部状态
 		ui.Row(c).Padding(8, 14).Gap(8).AlignItems(ui.Center).
 			BorderWidth(0, 1, 0, 0).BorderColor(p.hairline).Children(func() {
-			ips := chat.LocalIPs()
+			ips := a.localIPs()
 			port := a.hub.Listening()
 			if len(ips) == 0 || port == 0 {
 				ui.Text(c, "无网络").FontSize(11.5).TextColor(p.faint).Grow(1)
