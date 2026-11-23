@@ -14,6 +14,9 @@
 | `TestHiddenFolderRepeatKeepsName` | 隐藏名同名重发：第二次落盘为 `.cargo.年月日时分秒`、文件为 `.gitignore (1)`，不出现「文件夹」目录 |
 | `TestDiskFullRejectsWholeFolder` | 空间不足整包拒绝：发送方收到「空间不足」，接收方不建任何目录/文件（替换 `diskFree` 模拟） |
 | `TestFileResume` | 半成品文件续传：只补缺口、复用原路径、不留副本 |
+| `TestFolderResumeAfterRestart` | 接收方重启后自动续传：任务表交换 → 沿用原 ID 认领原目录、已收完文件跳过、不另存带时间戳副本、双方任务清空 |
+| `TestFileResumeAfterRestart` | 单文件重启后续传：认领原半成品（不另存 ` (1)`）、对端没列出的陈旧任务被清掉不重发 |
+| `TestFolderResumeAfterInterrupt` | 真实链路中断线（接收方中途「关机」）→ 重连后不调用发送接口即自动续传完整，200 个文件内容逐个校验 |
 | `TestResumeWrongPrefixFallsBackToFull` | 同名同长度但内容不同：前缀 hash 校验失败 → 全量覆盖为标准内容 |
 | `TestOverwriteReusesIdenticalFile` | 选覆盖且内容相同：直接复用原文件（mtime 不变），不另存 |
 | `TestAskNewSuffixKeepsOriginal` | 选新尾缀：原文件不动，另存新文件 |

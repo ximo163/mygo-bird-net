@@ -25,11 +25,12 @@ type Frame struct {
     RelPath      string `json:"relPath,omitempty"`      // 文件/目录在文件夹内的相对路径
     TotalSize    int64  `json:"totalSize,omitempty"`    // begin 帧：总字节数
     // 预检 / 同名策略 / 断点续传：
-    Action     string `json:"action,omitempty"`     // reply: send / probe / reject
+    Action     string `json:"action,omitempty"`     // reply: send / probe / reject；xfer: state
     Mode       string `json:"mode,omitempty"`       // probe: overwrite / resume
     Offset     int64  `json:"offset,omitempty"`     // probe: 对端已有长度；resume: 续传起点
     Hash       string `json:"hash,omitempty"`       // probe: 对端文件 sha256（hex）
     Reason     string `json:"reason,omitempty"`     // reject: 原因
+    Xfers      []string `json:"xfers,omitempty"`    // xfer(state): 本机未接收完的任务 ID
 }
 ```
 
@@ -50,6 +51,7 @@ type Frame struct {
 | `file-end` | → 对端 | 传输完成，双方落盘聊天记录 | ID |
 | `folder` | → 对端 | 文件夹传输控制：begin / dir / end，按 RelPath 还原目录结构 | ID / FolderName / FolderAction / RelPath / TotalSize |
 | `folder-reply` | ← 接收方 | 文件夹预检应答：send / reject（空间不足整包拒绝） | ID / Action / Reason |
+| `xfer` | 双向 | 握手后交换未完成任务表：本机没接收完的传输 ID 列表，对端据此自动续传 | Action(state) / Xfers |
 | `bye` | 双向 | 断开 / 拒绝同意 / 「对方是自己」信号 | — |
 | `ping` | → 对端 | 30s 保活（90s 无帧判离线） | — |
 

@@ -1339,3 +1339,205 @@ func TestSecondFolderSendAsks(t *testing.T) {
 		t.Errorf("整个文件夹应只问一次，实际 %d 次", asks.Load())
 	}
 }
+
+// ---- 断点续传（跨重启 / 断线重连后自动继续）----
+
+// TestFolderResumeAfterRestart 接收方关机重启：只要双方还留着同一个传输 ID
+// 的任务，重连握手后发送方应自动续传，不需要用户再点一次发送；
+// 接收方认领原来的落盘目录（不另存成 .cargo.年月日时分秒），已收完的文件跳过。
+func TestFolderResumeAfterRestart(t *testing.T) {
+	alice, _ := newTestHub(t)
+	bob, _ := newTestHub(t)
+
+	root := filepath.Join(t.TempDir(), ".cargo")
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	half := bytes.Repeat([]byte{7}, 300<<10)
+	rest := bytes.Repeat([]byte{9}, 300<<10)
+	if err := os.WriteFile(filepath.Join(root, "part.bin"), half, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "done.txt"), []byte("已经收完"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 造出「上次中断」的现场：双方各留一条同 ID 任务，接收方磁盘上
+	// part.bin 只有一部分、done.txt 完整。
+	id := "xfer-folder-restart"
+	dest := filepath.Join(bob.Store().DownloadsDir(), ".cargo")
+	if err := os.MkdirAll(dest, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dest, "part.bin"), half[:100<<10], 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dest, "done.txt"), []byte("已经收完"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	total := int64(len(half) + len(rest))
+	alice.Store().SaveXfer(Xfer{ID: id, Dir: "out", Kind: "folder", Peer: bob.Fingerprint(), Name: ".cargo", Path: root, Size: total})
+	bob.Store().SaveXfer(Xfer{ID: id, Dir: "in", Kind: "folder", Peer: alice.Fingerprint(), Name: ".cargo", Path: dest, Size: total})
+
+	// 上线重连：不调用 SendFolder，靠握手后的任务表交换自动续传。
+	port, err := bob.Listen(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := alice.Connect(fmt.Sprintf("127.0.0.1:%d", port), bob.Fingerprint()); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+
+	waitFor(t, 15*time.Second, func() bool {
+		got, err := os.ReadFile(filepath.Join(dest, "part.bin"))
+		if err != nil || !bytes.Equal(got, half) {
+			return false
+		}
+		for _, m := range bob.Store().History(alice.Fingerprint(), 20) {
+			if m.Dir == "in" && m.Kind == "folder" && !m.Pending {
+				return true
+			}
+		}
+		return false
+	}, "重连后未自动续传完成")
+
+	// 认领原目录：下载目录里只该有 .cargo，没有时间戳副本。
+	entries, _ := os.ReadDir(bob.Store().DownloadsDir())
+	if len(entries) != 1 || entries[0].Name() != ".cargo" {
+		names := make([]string, 0, len(entries))
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		t.Errorf("续传应认领原目录，实际 downloads=%v", names)
+	}
+	if got, err := os.ReadFile(filepath.Join(dest, "done.txt")); err != nil || string(got) != "已经收完" {
+		t.Errorf("已收完的文件被改写: %q, err=%v", got, err)
+	}
+	if msgs := bob.Store().History(alice.Fingerprint(), 20); len(msgs) != 1 || msgs[0].Name != ".cargo" {
+		t.Errorf("应收敛成一条 .cargo 消息，实际 %+v", msgs)
+	}
+	// 双方任务表都该清空。
+	if left := alice.Store().Xfers(); len(left) != 0 {
+		t.Errorf("发送方任务表应清空: %+v", left)
+	}
+	if left := bob.Store().Xfers(); len(left) != 0 {
+		t.Errorf("接收方任务表应清空: %+v", left)
+	}
+}
+
+// TestFileResumeAfterRestart 单个文件同理：续传认领原来那个半成品文件名，
+// 不另存 a (1).txt；对端没有这个任务的发送任务会被清掉（不重发已完成的）。
+func TestFileResumeAfterRestart(t *testing.T) {
+	alice, _ := newTestHub(t)
+	bob, _ := newTestHub(t)
+
+	payload := bytes.Repeat([]byte("resume-after-restart-"), 20000) // ~440 KB
+	src := filepath.Join(t.TempDir(), "报告.bin")
+	if err := os.WriteFile(src, payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	id := "xfer-file-restart"
+	target := filepath.Join(bob.Store().DownloadsDir(), "报告.bin")
+	if err := os.WriteFile(target, payload[:1000], 0o600); err != nil {
+		t.Fatal(err)
+	}
+	alice.Store().SaveXfer(Xfer{ID: id, Dir: "out", Kind: "file", Peer: bob.Fingerprint(), Name: "报告.bin", Path: src, Size: int64(len(payload))})
+	bob.Store().SaveXfer(Xfer{ID: id, Dir: "in", Kind: "file", Peer: alice.Fingerprint(), Name: "报告.bin", Path: target, Size: int64(len(payload))})
+	// 一条早已完成的旧任务：对端不会认领，握手后应被清掉而不是重发。
+	alice.Store().SaveXfer(Xfer{ID: "xfer-stale", Dir: "out", Kind: "file", Peer: bob.Fingerprint(), Name: "旧.png", Path: src, Size: 1})
+
+	port, err := bob.Listen(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := alice.Connect(fmt.Sprintf("127.0.0.1:%d", port), bob.Fingerprint()); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+
+	waitFor(t, 15*time.Second, func() bool {
+		got, err := os.ReadFile(target)
+		return err == nil && bytes.Equal(got, payload)
+	}, "重连后未自动续传完成")
+
+	entries, _ := os.ReadDir(bob.Store().DownloadsDir())
+	if len(entries) != 1 || entries[0].Name() != "报告.bin" {
+		names := make([]string, 0, len(entries))
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		t.Errorf("续传不应另存副本，实际 downloads=%v", names)
+	}
+	waitFor(t, 5*time.Second, func() bool { return len(alice.Store().Xfers()) == 0 }, "陈旧任务应被清掉")
+	if msgs := bob.Store().History(alice.Fingerprint(), 20); len(msgs) != 1 || msgs[0].Name != "报告.bin" {
+		t.Errorf("应收敛成一条消息，实际 %+v", msgs)
+	}
+}
+
+// TestFolderResumeAfterInterrupt 真实链路：传到一半断线（接收方中途"关机"），
+// 重连后发送方自动接着传，已收完的文件不重传、半成品从断点补。
+func TestFolderResumeAfterInterrupt(t *testing.T) {
+	alice, bob := connectedHubs(t)
+
+	const nFiles = 200
+	root := filepath.Join(t.TempDir(), "工程")
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	want := make(map[string][]byte, nFiles)
+	for i := 0; i < nFiles; i++ {
+		name := fmt.Sprintf("f%03d.txt", i)
+		data := bytes.Repeat([]byte{byte('a' + i%26)}, 4096)
+		want[name] = data
+		if err := os.WriteFile(filepath.Join(root, name), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 收到一定数量的文件后断线，模拟对方关机。
+	addr := fmt.Sprintf("127.0.0.1:%d", bob.Listening())
+	var cuts int32
+	bob.OnProgress = func(p Progress) {
+		if p.Dir == "in" && p.ID != "" && atomic.AddInt32(&cuts, 1) == 120 {
+			go bob.Disconnect(alice.Fingerprint())
+		}
+	}
+
+	if err := alice.SendFolder(bob.Fingerprint(), root); err == nil {
+		t.Log("首次发送未被中断（链路太快），后续断言仍然有效")
+	} else if left := alice.Store().Xfers(); len(left) != 1 {
+		t.Errorf("中断后发送方应保留恰好 1 条待续传任务，实际 %+v", left)
+	}
+
+	// 等断线被感知，再重新连回去——相当于对方开机后重新上线。
+	waitFor(t, 10*time.Second, func() bool {
+		return !alice.IsOnline(bob.Fingerprint())
+	}, "断线未生效")
+	if _, err := alice.Connect(addr, bob.Fingerprint()); err != nil {
+		t.Fatalf("重连: %v", err)
+	}
+
+	// 没有再次调用 SendFolder：靠握手后的任务表交换自动续传。
+	dest := filepath.Join(bob.Store().DownloadsDir(), "工程")
+	last := filepath.Join(dest, fmt.Sprintf("f%03d.txt", nFiles-1))
+	waitFor(t, 30*time.Second, func() bool {
+		if st, err := os.Stat(last); err != nil || st.Size() != 4096 {
+			return false
+		}
+		return len(alice.Store().Xfers()) == 0
+	}, "重连后未自动续传完成")
+
+	// 全部文件内容正确，且没有另存副本。
+	for name, data := range want {
+		got, err := os.ReadFile(filepath.Join(dest, name))
+		if err != nil || !bytes.Equal(got, data) {
+			t.Fatalf("文件 %s 未正确续传: len=%d, err=%v", name, len(got), err)
+		}
+	}
+	entries, _ := os.ReadDir(bob.Store().DownloadsDir())
+	if len(entries) != 1 || entries[0].Name() != "工程" {
+		t.Errorf("续传应认领原目录，实际 %d 个条目", len(entries))
+	}
+	if left := alice.Store().Xfers(); len(left) != 0 {
+		t.Errorf("完成后发送方任务表应清空: %+v", left)
+	}
+}

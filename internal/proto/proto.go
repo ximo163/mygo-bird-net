@@ -26,6 +26,7 @@ const (
 	TypeFileEnd     = "file-end"     // 文件发送完毕
 	TypeFolder      = "folder"       // 文件夹传输：预告 / 各文件 / 结束（按 RelPath 还原结构）
 	TypeFolderReply = "folder-reply" // 接收方对文件夹预告的应答（空间检查 / 同名策略）
+	TypeXfer        = "xfer"         // 传断点续传的任务表：本机未接收完的任务 ID（握手后交换）
 	TypeBye         = "bye"          // 对方断开
 	TypePing        = "ping"         // 保活
 )
@@ -59,11 +60,12 @@ type Frame struct {
 	TotalSize    int64  `json:"totalSize,omitempty"`    // begin 帧：整个文件夹的总字节数
 
 	// 传输预检 / 断点续传：
-	Action string `json:"action,omitempty"` // reply: send / probe / reject
-	Mode   string `json:"mode,omitempty"`   // probe: overwrite / resume（接收方的同名策略）
-	Offset int64  `json:"offset,omitempty"` // probe: 对端已有文件长度；resume: 续传起点
-	Hash   string `json:"hash,omitempty"`   // probe: 对端已有文件的 sha256（hex）
-	Reason string `json:"reason,omitempty"` // reject: 原因（如空间不足）
+	Action string   `json:"action,omitempty"` // reply: send / probe / reject；xfer: state
+	Mode   string   `json:"mode,omitempty"`   // probe: overwrite / resume（接收方的同名策略）
+	Offset int64    `json:"offset,omitempty"` // probe: 对端已有文件长度；resume: 续传起点
+	Hash   string   `json:"hash,omitempty"`   // probe: 对端已有文件的 sha256（hex）
+	Reason string   `json:"reason,omitempty"` // reject: 原因（如空间不足）
+	Xfers  []string `json:"xfers,omitempty"`  // xfer(state)：本机未接收完的传输任务 ID
 }
 
 // ErrTooLarge 表示收到了超大的帧，视为协议攻击或错乱。

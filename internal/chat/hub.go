@@ -104,6 +104,10 @@ type Hub struct {
 	reconnectMu   sync.Mutex
 	reconnecting  map[string]bool // 正在重连中的指纹，防止同一联系人并发重连
 	reconnectStop chan struct{}   // 非 nil 表示重连循环在运行
+
+	// 断点续传：重连后按对方的未完成任务表自动继续发送（见 xfer.go）。
+	resumeMu sync.Mutex
+	resuming map[string]bool // 正在续传中的指纹，防止多条状态帧并发续传
 }
 
 // CancelConnect 取消正在进行中的出站连接（等待对方同意时用户点「取消」）。
@@ -160,6 +164,7 @@ func NewHub(dataDir string) (*Hub, error) {
 		sessions:     map[string]*session{},
 		pending:      map[string]*inbound{},
 		reconnecting: map[string]bool{},
+		resuming:     map[string]bool{},
 		acceptDone:   make(chan struct{}),
 	}
 	// 清理历史上自连产生的「自己」联系人（指纹等于本机）。
@@ -772,7 +777,13 @@ func (h *Hub) SendFolder(fp, dir string) error {
 	if root == "" || root == "." || root == ".." {
 		root = "folder"
 	}
+	return h.sendFolderRun(s, fp, dir, root, newID())
+}
 
+// sendFolderRun 是 SendFolder 的主体。folderID 由调用方给定：首次发送是新
+// ID，**断点续传时沿用上次的 ID**——接收方靠它认领原来的落盘目录，而不是
+// 按同名策略另存一份（见 xfer.go）。
+func (h *Hub) sendFolderRun(s *session, fp, dir, root, folderID string) error {
 	// 先扫描一遍：收集普通文件及其相对路径，同时统计总大小（用于进度与落盘）。
 	type entry struct {
 		full string
@@ -813,7 +824,9 @@ func (h *Hub) SendFolder(fp, dir string) error {
 		return fmt.Errorf("读取文件夹失败: %w", err)
 	}
 
-	folderID := newID()
+	// 开始即登记任务：中途断线/退出后，重连时才有东西可续。
+	h.store.SaveXfer(Xfer{ID: folderID, Dir: "out", Kind: "folder", Peer: fp, Name: root, Path: dir, Size: total})
+
 	begin := &proto.Frame{Type: proto.TypeFolder, ID: folderID, FolderName: root, FolderAction: "begin", TotalSize: total}
 	if err := s.write(begin); err != nil {
 		return err
@@ -829,6 +842,7 @@ func (h *Hub) SendFolder(fp, dir string) error {
 		if reason == "" {
 			reason = "对方拒绝了这次文件夹传输"
 		}
+		h.store.DropXfer(folderID) // 明确拒绝：不重试（重连时对方也不会认领）
 		return errors.New(reason)
 	}
 	// 预检通过：先给界面一条「传输中」的占位气泡（仅 UI，不落盘），
@@ -861,10 +875,12 @@ func (h *Hub) SendFolder(fp, dir string) error {
 		return s.write(end)
 	}()
 	if err != nil {
+		// 任务保留：对方会在重连时报出「这个 ID 还没收完」，届时自动续传。
 		h.failPending(fp, pending)
 		return err
 	}
 
+	h.store.DropXfer(folderID)
 	m := pending
 	m.Pending = false
 	h.store.AppendMsg(fp, m)
@@ -876,6 +892,12 @@ func (h *Hub) SendFolder(fp, dir string) error {
 	}
 	return nil
 }
+
+// rejectErr 是对端明确拒绝（空间不足等）：文案直接给用户看，同时让调用方
+// 知道「重连时对方也不会认领这个任务」，可以立即从任务表里清掉。
+type rejectErr struct{ reason string }
+
+func (e *rejectErr) Error() string { return e.reason }
 
 // prepareSend 发出文件预告并等待接收方预检结果。
 // 返回 offset>0 表示从该字节续传；skip=true 表示对端已有完全相同的文件，
@@ -895,7 +917,7 @@ func (h *Hub) prepareSend(s *session, offer *proto.Frame, localPath string) (int
 		if reason == "" {
 			reason = "对方拒绝了这次传输"
 		}
-		return 0, false, errors.New(reason)
+		return 0, false, &rejectErr{reason: reason}
 	case "probe":
 		// 对端已有同名文件：比对内容。相同就复用；续传模式下比前缀，
 		// 前缀不一致说明不是同一个文件，退回从头发，不清理对端任何东西。
@@ -1001,13 +1023,26 @@ func (h *Hub) sendPath(fp, path, name string, st os.FileInfo) error {
 	if s == nil {
 		return errors.New("对方不在线，请先连接")
 	}
-	id := newID()
+	return h.sendPathRun(s, fp, path, name, st, newID())
+}
+
+// sendPathRun 是单个文件的发送主体。id 由调用方给定：首次发送是新 ID，
+// 断点续传沿用上次的 ID（接收方靠它认领原来那个半成品文件）。
+func (h *Hub) sendPathRun(s *session, fp, path, name string, st os.FileInfo, id string) error {
+	// 开始即登记任务，中途断线/退出后重连可自动续传。
+	h.store.SaveXfer(Xfer{ID: id, Dir: "out", Kind: "file", Peer: fp, Name: name, Path: path, Size: st.Size()})
+
 	offer := &proto.Frame{Type: proto.TypeFileOffer, ID: id, FileName: name, FileSize: st.Size()}
 	offset, skip, err := h.prepareSend(s, offer, path)
 	if err != nil {
+		var rej *rejectErr
+		if errors.As(err, &rej) {
+			h.store.DropXfer(id) // 明确拒绝：不重试
+		}
 		return err
 	}
 	if skip {
+		h.store.DropXfer(id)
 		recordSentFile(h, fp, id, name, path, st.Size())
 		return nil
 	}
@@ -1019,9 +1054,11 @@ func (h *Hub) sendPath(fp, path, name string, st os.FileInfo) error {
 		h.OnProgress(Progress{FP: fp, ID: id, Name: name, Sent: offset, Total: st.Size(), Dir: "out"})
 	}
 	if err := h.sendFileChunks(s, fp, id, name, path, st, offset); err != nil {
+		// 任务保留：重连后由对方报出的未完成任务表触发续传。
 		h.failPending(fp, pending)
 		return err
 	}
+	h.store.DropXfer(id)
 	recordSentFile(h, fp, id, name, path, st.Size())
 	return nil
 }
@@ -1143,12 +1180,25 @@ type recvFile struct {
 // recvDir 记录一个正在接收的文件夹（按 RelPath 还原结构）。
 type recvDir struct {
 	id       string
-	name     string    // 根文件夹名（最终落盘名，可能带时间戳后缀）
-	root     string    // 落盘根目录绝对路径
-	total    int64     // 文件夹总字节数
-	received int64     // 已收字节（用于统一进度）
-	mode     string    // overwrite / resume：文件夹级同名策略
-	last     time.Time // 文件夹级进度节流（大量小文件时按文件节流会一个事件都发不出）
+	name     string // 根文件夹名（最终落盘名，可能带时间戳后缀）
+	root     string // 落盘根目录绝对路径
+	total    int64  // 文件夹总字节数
+	received int64  // 本次会话收到的字节（用于统一进度）
+	base     int64  // 续传起点：上次已落盘的字节（进度从这里接着走）
+	// 任务续传（同一个传输 ID 接着收）：磁盘上已有的字节都算进 base，
+	// 复用/续传的字节不再重复计入 received，否则进度会瞬间冲到 100%。
+	taskResume bool
+	mode       string    // overwrite / resume：文件夹级同名策略
+	last       time.Time // 文件夹级进度节流（大量小文件时按文件节流会一个事件都发不出）
+}
+
+// progress 返回「已处理字节」= 续传起点 + 本次会话收到的字节。
+func (rd *recvDir) progress() int64 {
+	v := rd.base + rd.received
+	if rd.total > 0 && v > rd.total {
+		v = rd.total
+	}
+	return v
 }
 
 func newSession(h *Hub, conn *tls.Conn, fp, name string) *session {
@@ -1164,6 +1214,9 @@ func newSession(h *Hub, conn *tls.Conn, fp, name string) *session {
 func (s *session) start() {
 	go s.readLoop()
 	go s.pingLoop()
+	// 握手一完成就把「本机没接收完的任务」告诉对方：对方据此自动续传，
+	// 不需要用户重新点发送（见 xfer.go）。
+	go s.announceXfers()
 	if s.hub.OnConnState != nil {
 		s.hub.OnConnState(ConnState{FP: s.fp, Name: s.name, Online: true})
 	}
@@ -1299,6 +1352,8 @@ func (s *session) readLoop() {
 			s.endRecv(frame)
 		case proto.TypeFolder:
 			s.handleFolder(frame)
+		case proto.TypeXfer:
+			s.handleXfer(frame)
 		case proto.TypeRename:
 			// 对端改了设备名：更新本机记录（保留备注），刷新界面。
 			if frame.Name != "" && frame.Name != s.name {
@@ -1355,19 +1410,21 @@ func (s *session) handleFolder(f *proto.Frame) {
 		}
 		name := safeFileName(f.FolderName, "文件夹")
 		total := f.TotalSize
-
-		// 预检：空间不够就整包拒绝，一个目录都不建，避免传一半。
 		dir := s.hub.store.DownloadsDir()
-		if !spaceEnough(dir, total) {
-			reason := fmt.Sprintf("磁盘空间不足：需要 %s，可用 %s，已拒绝整个文件夹", humanSize(total), humanSize(max(0, diskFree(dir))))
-			_ = s.write(&proto.Frame{Type: proto.TypeFolderReply, ID: f.ID, Action: "reject", Reason: reason})
-			s.hub.notice(reason)
-			return
-		}
 
 		root := filepath.Join(dir, name)
 		mode := ""
-		if st, err := os.Stat(root); err == nil && st.IsDir() {
+		resume := false // 是不是接着上次没接完的那一份
+		var got int64
+		if t, ok := s.hub.store.XferByID(f.ID); ok && t.Dir == "in" && t.Kind == "folder" && t.Peer == s.fp {
+			// 续传：这个 ID 是本机上次没收完的任务 → 认领原落盘目录，
+			// **不**再走同名策略（否则会另存成 .cargo.年月日时分秒，进度全丢）。
+			root = t.Path
+			name = filepathBase(root)
+			mode = "resume"
+			resume = true
+			got = dirBytes(root) // 已收部分不再要求空间
+		} else if st, err := os.Stat(root); err == nil && st.IsDir() {
 			if s.hub.Settings().ConflictPolicy == ConflictAsk {
 				d := s.hub.askConflict(ConflictRequest{Name: name, Size: total, Path: root, Folder: true})
 				switch d.Action {
@@ -1383,6 +1440,20 @@ func (s *session) handleFolder(f *proto.Frame) {
 				root = s.hub.store.UniqueFolderPath(name)
 			}
 		}
+
+		// 预检：空间不够就整包拒绝，一个目录都不建，避免传一半。
+		// 续传时按缺口算（已收的那部分不重复占空间）。
+		need := total - got
+		if need < 0 {
+			need = 0
+		}
+		if !spaceEnough(dir, need) {
+			reason := fmt.Sprintf("磁盘空间不足：需要 %s，可用 %s，已拒绝整个文件夹", humanSize(need), humanSize(max(0, diskFree(dir))))
+			_ = s.write(&proto.Frame{Type: proto.TypeFolderReply, ID: f.ID, Action: "reject", Reason: reason})
+			s.hub.notice(reason)
+			return
+		}
+
 		if err := s.write(&proto.Frame{Type: proto.TypeFolderReply, ID: f.ID, Action: "send"}); err != nil {
 			return
 		}
@@ -1390,14 +1461,19 @@ func (s *session) handleFolder(f *proto.Frame) {
 			return
 		}
 		now := time.Now().Format(time.RFC3339)
+		// 登记任务：中断/退出后仍是「没收完」，重连时用来认领这份目录。
+		s.hub.store.SaveXfer(Xfer{ID: f.ID, Dir: "in", Kind: "folder", Peer: s.fp, Name: filepathBase(root), Path: root, Size: total})
 		s.recvMu.Lock()
-		s.recvDirs[f.ID] = &recvDir{id: f.ID, name: filepathBase(root), root: root, total: total, mode: mode, last: time.Now()}
+		s.recvDirs[f.ID] = &recvDir{id: f.ID, name: filepathBase(root), root: root, total: total, base: got, taskResume: resume, mode: mode, last: time.Now()}
 		s.recvMu.Unlock()
 		// 接收也先给一条「传输中」占位气泡（仅 UI，不落盘），folder/end
 		// 的正式消息按同一 ID 原位替换。
 		s.hub.notify(s.fp, Msg{ID: f.ID, Dir: "in", Kind: "folder", Name: filepathBase(root), Path: root, Size: total, At: now, Pending: true})
 		if s.hub.OnProgress != nil {
-			s.hub.OnProgress(Progress{FP: s.fp, ID: f.ID, Name: filepathBase(root), Sent: 0, Total: total, Dir: "in"})
+			s.hub.OnProgress(Progress{FP: s.fp, ID: f.ID, Name: filepathBase(root), Sent: got, Total: total, Dir: "in"})
+		}
+		if resume {
+			s.hub.notice(fmt.Sprintf("继续接收「%s」（上次中断）", filepathBase(root)))
 		}
 	case "dir":
 		// 子目录（含空目录）：在根目录下创建对应层级。
@@ -1420,6 +1496,7 @@ func (s *session) handleFolder(f *proto.Frame) {
 		if rd == nil {
 			return
 		}
+		s.hub.store.DropXfer(rd.id) // 整包收完：任务删除，重连时不再认领
 		m := Msg{Dir: "in", Kind: "folder", ID: f.ID, Name: rd.name, Path: rd.root, Size: rd.total, At: time.Now().Format(time.RFC3339)}
 		s.hub.store.AppendMsg(s.fp, m)
 		if s.hub.OnMsg != nil {
@@ -1460,15 +1537,7 @@ func (s *session) beginRecv(f *proto.Frame) {
 	}
 	name = safeFileName(name, "未命名文件")
 
-	// 空间不足：整包拒绝，不创建任何文件。
 	dir := s.hub.store.DownloadsDir()
-	if !spaceEnough(dir, f.FileSize) {
-		reason := fmt.Sprintf("磁盘空间不足：无法接收 %s（需要 %s）", name, humanSize(f.FileSize))
-		_ = s.write(&proto.Frame{Type: proto.TypeFileReply, ID: f.ID, Action: "reject", Reason: reason})
-		s.hub.notice(reason)
-		return
-	}
-
 	var target, mode string
 	probe := false
 	var existingSize int64
@@ -1492,6 +1561,15 @@ func (s *session) beginRecv(f *proto.Frame) {
 				probe, existingSize = true, st.Size()
 				existingHash = hashFile(target)
 			}
+		}
+	} else if t, ok := s.hub.store.XferByID(f.ID); ok && t.Dir == "in" && t.Kind == "file" && t.Peer == s.fp {
+		// 续传：这个 ID 是本机上次没收完的文件 → 认领原来那个半成品，
+		// 不走同名策略（否则会另存成 a (1).txt，已收的字节白费）。
+		target = t.Path
+		mode = "resume"
+		if st, err := os.Stat(target); err == nil && st.Mode().IsRegular() {
+			probe, existingSize = true, st.Size()
+			existingHash = hashFile(target)
 		}
 	} else {
 		target = filepath.Join(dir, name)
@@ -1517,12 +1595,27 @@ func (s *session) beginRecv(f *proto.Frame) {
 		name = filepathBase(target)
 	}
 
+	// 空间不足：整包拒绝，不创建任何文件。续传只按缺口算（已收部分
+	// 不再重复占空间），否则快收完的大文件会被误拒。
+	need := f.FileSize
+	if mode == "resume" {
+		need = max(0, f.FileSize-existingSize)
+	}
+	if !spaceEnough(dir, need) {
+		reason := fmt.Sprintf("磁盘空间不足：无法接收 %s（需要 %s）", name, humanSize(need))
+		_ = s.write(&proto.Frame{Type: proto.TypeFileReply, ID: f.ID, Action: "reject", Reason: reason})
+		s.hub.notice(reason)
+		return
+	}
+
 	// 单独文件（非文件夹内）也先给一条「传输中」占位气泡（仅 UI，不落
 	// 盘）：endRecv / recvSkip 的正式消息按同一 ID 原位替换。
 	if f.FolderID == "" {
+		// 登记任务：中断/退出后重连时靠这个 ID 认领半成品继续收。
+		s.hub.store.SaveXfer(Xfer{ID: f.ID, Dir: "in", Kind: "file", Peer: s.fp, Name: name, Path: target, Size: f.FileSize})
 		s.hub.notify(s.fp, Msg{ID: f.ID, Dir: "in", Kind: "file", Name: name, Path: target, Size: f.FileSize, At: time.Now().Format(time.RFC3339), Pending: true})
 		if s.hub.OnProgress != nil {
-			s.hub.OnProgress(Progress{FP: s.fp, ID: f.ID, Name: name, Sent: 0, Total: f.FileSize, Dir: "in"})
+			s.hub.OnProgress(Progress{FP: s.fp, ID: f.ID, Name: name, Sent: existingSize, Total: f.FileSize, Dir: "in"})
 		}
 	}
 
@@ -1576,7 +1669,8 @@ func (s *session) recvResume(f *proto.Frame) {
 	rf.file = file
 	rf.got = f.Offset
 	if rf.folderID != "" {
-		if rd := s.recvDirs[rf.folderID]; rd != nil {
+		if rd := s.recvDirs[rf.folderID]; rd != nil && !rd.taskResume {
+			// 任务续传时断点前那部分已算在 base 里，不重复计入。
 			rd.received += f.Offset
 		}
 	}
@@ -1594,7 +1688,8 @@ func (s *session) recvSkip(f *proto.Frame) {
 		}
 		rf.got = rf.size
 		if rf.folderID != "" {
-			if rd := s.recvDirs[rf.folderID]; rd != nil {
+			if rd := s.recvDirs[rf.folderID]; rd != nil && !rd.taskResume {
+				// 复用对端已有文件：任务续传时这些字节已在 base 里。
 				rd.received += rf.size
 			}
 		}
@@ -1603,6 +1698,7 @@ func (s *session) recvSkip(f *proto.Frame) {
 	if rf == nil || rf.folderID != "" {
 		return // 文件夹内的文件由 folder/end 统一记一条消息
 	}
+	s.hub.store.DropXfer(rf.event.ID) // 已复用对端文件：任务完成
 	m := Msg{ID: rf.event.ID, Dir: "in", Kind: "file", Name: rf.name, Path: rf.path, Size: rf.got, At: time.Now().Format(time.RFC3339)}
 	s.hub.store.AppendMsg(s.fp, m)
 	if s.hub.OnMsg != nil {
@@ -1677,7 +1773,7 @@ func (s *session) recvChunk(f *proto.Frame) {
 		if rd := s.recvDirs[rf.folderID]; rd != nil && time.Since(rd.last) > 300*time.Millisecond {
 			rd.last = time.Now()
 			if s.hub.OnProgress != nil {
-				s.hub.OnProgress(Progress{FP: s.fp, ID: rd.id, Name: rd.name, Sent: rd.received, Total: rd.total, Dir: "in"})
+				s.hub.OnProgress(Progress{FP: s.fp, ID: rd.id, Name: rd.name, Sent: rd.progress(), Total: rd.total, Dir: "in"})
 			}
 		}
 	} else if time.Since(rf.last) > 300*time.Millisecond {
@@ -1710,10 +1806,11 @@ func (s *session) endRecv(f *proto.Frame) {
 	// 才能看到持续进度。
 	if rf.folderID != "" {
 		if rd := s.recvDirByID(rf.folderID); rd != nil && s.hub.OnProgress != nil {
-			s.hub.OnProgress(Progress{FP: s.fp, ID: rd.id, Name: rd.name, Sent: rd.received, Total: rd.total, Dir: "in"})
+			s.hub.OnProgress(Progress{FP: s.fp, ID: rd.id, Name: rd.name, Sent: rd.progress(), Total: rd.total, Dir: "in"})
 		}
 		return
 	}
+	s.hub.store.DropXfer(rf.event.ID) // 单个文件收完：任务完成
 	m := Msg{ID: rf.event.ID, Dir: "in", Kind: "file", Name: rf.name, Path: rf.path, Size: rf.got, At: time.Now().Format(time.RFC3339)}
 	s.hub.store.AppendMsg(s.fp, m)
 	if s.hub.OnMsg != nil {

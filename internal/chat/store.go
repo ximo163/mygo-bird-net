@@ -43,12 +43,13 @@ type Msg struct {
 }
 
 // Store 管理本地留存：联系人、聊天记录（每个联系人一个 JSONL 文件）、
-// 收到的文件目录。
+// 收到的文件目录、未完成的传输任务（transfers.json，见 xfer.go）。
 type Store struct {
 	mu       sync.Mutex
 	base     string // 数据目录
 	contacts []Contact
 	unread   map[string]int // 每个联系人的未读消息数（持久化到 unread.json）
+	xfers    []Xfer         // 未完成的传输任务（持久化到 transfers.json）
 }
 
 // NewStore 打开 base 下的数据目录。
@@ -59,6 +60,7 @@ func NewStore(base string) (*Store, error) {
 	s := &Store{base: base, unread: map[string]int{}}
 	s.loadContacts()
 	s.loadUnread()
+	s.loadXfers()
 	return s, nil
 }
 

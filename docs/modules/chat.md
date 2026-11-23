@@ -62,7 +62,7 @@ BirdNet 的业务核心：`Hub` 管连接与会话，`Store` 管持久化。本�
 | `SendText(fp, text)` | 文本消息（生成消息 ID 供已读回执）；双方各自落盘聊天记录 |
 | `SendRead(fp, ids)` | 已读回执：把已读的消息 ID 发给对方（离线/为空是空操作） |
 | `SendFile(fp, path)` | 发单个文件：`file-offer` → 等 `file-reply` → 视情况 `file-skip`/`file-resume` → 64KiB `file-chunk` × N → `file-end` |
-| `SendFolder(fp, dir)` | **按原目录结构发送**（不再 zip）：`WalkDir` 收集文件与目录 → `folder/begin` → 等 `folder-reply`（空间预检）→ `folder/dir`（含空目录）→ 每个文件走 offer/reply/chunk/end（带 FolderID+RelPath）→ `folder/end` |
+| `SendFolder(fp, dir)` | **按原目录结构发送**（不再 zip）：`WalkDir` 收集文件与目录 → 登记任务 → `folder/begin` → 等 `folder-reply`（空间预检）→ `folder/dir`（含空目录）→ 每个文件走 offer/reply/chunk/end（带 FolderID+RelPath）→ `folder/end`；完成才删任务，中断则留着重连自动续传 |
 
 `prepareSend` 是两种发送共用的预检：收到 `probe`（对端已有同名）时比对 sha256——整文件一致就发 `file-skip` 复用；续传模式下前缀一致则发 `file-resume(offset)` 从断点补；都不一致则从头发。`reject` 直接返回错误，整包收手。
 
@@ -75,6 +75,8 @@ BirdNet 的业务核心：`Hub` 管连接与会话，`Store` 管持久化。本�
 `readLoop` 分发各帧：`text` 落盘 + 回调（带 ID，老版本对端不带 ID 就本机生成，只是没有回执）；`read` 帧由 `recvRead` 处理——`Store.MarkMsgsRead` 按 ID 标记已读并回调 `OnRead`；文件帧由 `beginRecv`/`recvChunk`/`endRecv`/`recvResume`/`recvSkip` 处理。`beginRecv` 先做空间预检（`spaceEnough`，Windows `GetDiskFreeSpaceEx` / Unix `Statfs`，预留 1 MiB）与同名决策，再回 `file-reply`，不足直接 `reject` 且不创建任何文件。`folder` 帧由 `handleFolder` 处理：begin 按**文件夹总字节数**一次性预检、决定整个文件夹的同名策略（只弹一次窗），dir 建子目录（含空目录），end 记一条 `Kind=folder` 消息；文件夹内文件按 RelPath 落盘、不单独记消息，RelPath 做 `..` 逃逸校验。
 
 `recvResume` 打开已有半成品并 `Seek` 到断点；`recvSkip` 保留原文件一个字节都不写；`cleanupRecv` 断开时只关句柄、**保留半成品**供下次续传，对端目录里多出来的文件一律不动。
+
+**续传认领**：`handleFolder(begin)` / `beginRecv(offer)` 先按 ID 查任务表，命中本机未收完的任务就直接用记录里的落盘路径与 `resume` 模式（不弹同名窗、不另存），空间预检按「总量 − 已收」算缺口。详见 [xfer.go](#xfergo--传输任务表断点续传)。
 
 ### 设置与回调
 
@@ -98,6 +100,7 @@ BirdNet 的业务核心：`Hub` 管连接与会话，`Store` 管持久化。本�
 <数据目录>/
 ├── contacts.json       # 联系人数组
 ├── unread.json         # 每个联系人的未读消息数（fp -> count）
+├── transfers.json      # 未完成的传输任务（断点续传的锚点，见 xfer.go）
 ├── history/<fp>.jsonl  # 每个联系人一个 JSONL 聊天记录
 └── downloads/          # 收到的文件
 ```
@@ -125,7 +128,32 @@ Msg{ ID, Dir("in"/"out"), Kind("text"/"file"/"folder"), Text, Name, Size, Path, 
 | `Unread(fp)` / `BumpUnread(fp)` / `ClearUnread(fp)` | 未读计数（`unread.json` 持久化；删除联系人时一并清掉） |
 | `ClearHistory(fp)` | 清空并删除记录文件 |
 | `UniquePath(name)` / `UniqueFolderPath(name)` | downloads 下唯一文件名 / 文件夹名（空名或 `.`/`..` 才回退兜底名，点开头的隐藏名如 `.cargo` 原样保留）；`beginRecv` / `handleFolder` 落盘后按实际路径名记消息，气泡名与「已保存到 …」始终一致 |
+| `SaveXfer` / `DropXfer` / `XferByID` / `Xfers` / `XferIDs` | 未完成传输任务（`transfers.json`），断点续传用；见 [xfer.go](#xfergo--传输任务表断点续传) |
 | `DownloadsDir` / `BaseDir` | 目录路径 |
+
+## xfer.go —— 传输任务表（断点续传）
+
+跨「关机 / 断线」续传的实现：**传输一开始就登记任务，正常完成才删**，重连后双方交换任务表自动接着传。
+
+```go
+Xfer{ ID, Dir("in"/"out"), Kind("file"/"folder"), Peer, Name, Path, Size, At }
+// Path：out=本地源路径，in=落盘路径（文件夹为根目录）
+// 超过 xferTTL（7 天）在启动时清理
+```
+
+| 函数 / 方法 | 说明 |
+|---|---|
+| `Store.SaveXfer` / `DropXfer` / `XferByID` / `Xfers` / `XferIDs(dir, peer)` | 任务表的增删查（落 `transfers.json`，原子替换写） |
+| `session.announceXfers()` | 握手后（`start()`）把「本机未接收完的 ID 列表」发给对端，空列表也发 |
+| `session.handleXfer(f)` | 收到对端列表：交集 → `resumeBatch` 续传；自己的其它 out 任务 → 判为对方已完成，删掉不重发 |
+| `Hub.resumeBatch(fp, tasks)` | 同一对端串行续传（`resuming` 防并发），单个失败只提示不中断其它任务 |
+| `Hub.resumeTransfer(t)` | 源文件还在 → 用**原 ID** 重走 `sendFolderRun` / `sendPathRun` |
+| `sendFolderRun` / `sendPathRun` | 发送主体，ID 由调用方给定（首次是新 ID，续传是上次的 ID）——接收方靠它认领原落盘目录 |
+| `dirBytes(root)` | 统计目录现有字节，续传时按缺口做空间预检 |
+
+接收侧认领逻辑：`handleFolder(begin)` 与 `beginRecv(offer)` 先查 `XferByID(f.ID)`，命中 `in` 且同对端时直接用任务里的 `Path`、进入 `resume` 模式（**跳过同名策略**，不另存 `.年月日时分秒`）；`folder/end` / `endRecv` / `recvSkip` 收完删任务。
+
+**踩坑**：`handleXfer` 跑在 `readLoop` 上，续传必须另起 goroutine——否则续传里的 `awaitReply` 等应答会读不到帧，整个会话卡死。
 
 ## 并发模型
 
