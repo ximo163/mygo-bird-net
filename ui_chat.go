@@ -72,19 +72,6 @@ func (a *application) chatPane(c *ui.Context, p palette) {
 					ui.Text(c, "还没有消息，打个招呼吧；也可以把文件拖进来发送").TextColor(p.faint).FontSize(12.5).Padding(12)
 				}
 			})
-			// 文件接收进度：发出的传输已经在气泡上显示进度，这里只留给接收。
-			if a.progress != nil && a.progress.Dir == "in" {
-				pr := *a.progress
-				var ratio float64
-				if pr.Total > 0 {
-					ratio = float64(pr.Sent) / float64(pr.Total)
-				}
-				ui.Row(c.Key("progress")).Transition(reveal).Padding(4, 16).Gap(8).AlignItems(ui.Center).Children(func() {
-					ui.Textf(c, "接收 %s %s/%s", pr.Name, fmtSize(pr.Sent), fmtSize(pr.Total)).
-						FontSize(11.5).TextColor(p.muted).SingleLine()
-					ui.Progress(c, ratio).Grow(1)
-				})
-			}
 			// 拖放悬停提示：文件悬停在窗口上时出现，松开即发送。
 			if over {
 				hint := ui.Row(c.Key("drop-hint")).Transition(reveal).Margin(8, 16, 12, 16).Padding(10, 14).Gap(8).
@@ -196,7 +183,12 @@ func (a *application) msgRow(c *ui.Context, i int, p palette) {
 				bubble.LinearGradient(ui.LinearGradient{
 					Angle: 90,
 					Stops: []ui.GradientStop{{Color: fill, At: ratio}, {Color: base, At: ratio}},
-				}).TextColor(p.text).Radius(16, 16, 4, 16)
+				}).TextColor(p.text)
+				if m.Dir == "out" {
+					bubble.Radius(16, 16, 4, 16)
+				} else {
+					bubble.Radius(16, 16, 16, 4)
+				}
 			case m.Dir == "out":
 				bubble.Background(p.accent).Radius(16, 16, 4, 16).TextColor(p.onAccent)
 			default:
@@ -237,9 +229,13 @@ func (a *application) msgRow(c *ui.Context, i int, p palette) {
 							ui.Text(c, "发送失败").FontSize(11).TextColor(p.danger)
 						})
 					case m.Pending:
-						status := "等待发送"
+						verb, waiting := "发送中", "等待发送"
+						if m.Dir == "in" {
+							verb, waiting = "接收中", "准备接收"
+						}
+						status := waiting
 						if sending {
-							status = fmt.Sprintf("发送中 %d%%", int(ratio*100))
+							status = fmt.Sprintf("%s %d%%", verb, int(ratio*100))
 						}
 						ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
 							ui.Textf(c, "%s · %s · %s", label, fmtSize(m.Size), status).FontSize(11).TextColor(muted)

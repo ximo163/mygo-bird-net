@@ -836,6 +836,11 @@ func (h *Hub) SendFolder(fp, dir string) error {
 	// 原位替换成正式消息，失败则替换成失败样式。
 	pending := Msg{ID: folderID, Dir: "out", Kind: "folder", Name: root, Path: dir, Size: total, At: time.Now().Format(time.RFC3339), Pending: true}
 	h.notify(fp, pending)
+	// 初始进度事件：气泡立刻进入「发送中」状态。
+	if h.OnProgress != nil {
+		h.OnProgress(Progress{FP: fp, ID: folderID, Name: root, Sent: 0, Total: total, Dir: "out"})
+	}
+	last := time.Now()
 
 	err = func() error {
 		// 先建目录：空目录里没有文件，必须显式声明才能还原。
@@ -847,7 +852,7 @@ func (h *Hub) SendFolder(fp, dir string) error {
 
 		var sent int64
 		for _, e := range files {
-			if err := h.sendFolderFile(s, fp, folderID, root, e.full, e.rel, e.size, &sent, total); err != nil {
+			if err := h.sendFolderFile(s, fp, folderID, root, e.full, e.rel, e.size, &sent, total, &last); err != nil {
 				return err
 			}
 		}
@@ -915,8 +920,10 @@ func (h *Hub) prepareSend(s *session, offer *proto.Frame, localPath string) (int
 
 // sendFolderFile 发送文件夹里的一个普通文件，沿用文件分块协议，
 // 但在 offer/end 帧上带 FolderID 与相对路径，接收方据此还原结构。
-// progress 为整个文件夹已完成字节（含复用与续传跳过的部分），用于统一进度条。
-func (h *Hub) sendFolderFile(s *session, fp, folderID, folderName, full, rel string, size int64, progress *int64, total int64) error {
+// progress 为整个文件夹已完成字节（含复用与续传跳过的部分）；last 是
+// 整个文件夹共享的进度节流时间点——大量小文件时每个文件几毫秒就传完，
+// 若按单文件节流，整个传输一个进度事件都发不出来。
+func (h *Hub) sendFolderFile(s *session, fp, folderID, folderName, full, rel string, size int64, progress *int64, total int64, last *time.Time) error {
 	fileID := newID()
 	name := filepathBase(rel)
 	offer := &proto.Frame{Type: proto.TypeFileOffer, ID: fileID, FileName: name, FileSize: size, FolderID: folderID, RelPath: rel}
@@ -927,9 +934,7 @@ func (h *Hub) sendFolderFile(s *session, fp, folderID, folderName, full, rel str
 	if skip {
 		// 对端复用了已有文件，这部分也算完成，进度条才能走到 100%。
 		*progress += size
-		if h.OnProgress != nil {
-			h.OnProgress(Progress{FP: fp, ID: folderID, Name: folderName, Sent: *progress, Total: total, Dir: "out"})
-		}
+		h.transferProgress(fp, folderID, folderName, "out", *progress, total, last)
 		return nil
 	}
 	f, err := os.Open(full)
@@ -945,7 +950,6 @@ func (h *Hub) sendFolderFile(s *session, fp, folderID, folderName, full, rel str
 	}
 	buf := make([]byte, proto.ChunkSize)
 	seq := 0
-	lastEvent := time.Now()
 	for {
 		n, err := f.Read(buf)
 		if n > 0 {
@@ -956,12 +960,7 @@ func (h *Hub) sendFolderFile(s *session, fp, folderID, folderName, full, rel str
 				return werr
 			}
 			*progress += int64(n)
-			if time.Since(lastEvent) > 300*time.Millisecond {
-				lastEvent = time.Now()
-				if h.OnProgress != nil {
-					h.OnProgress(Progress{FP: fp, ID: folderID, Name: folderName, Sent: *progress, Total: total, Dir: "out"})
-				}
-			}
+			h.transferProgress(fp, folderID, folderName, "out", *progress, total, last)
 		}
 		if err != nil {
 			if errors.Is(err, io.EOF) {
@@ -974,7 +973,26 @@ func (h *Hub) sendFolderFile(s *session, fp, folderID, folderName, full, rel str
 	if err := s.write(end); err != nil {
 		return err
 	}
+	// 每个文件完成都无条件推进一次进度：次数受文件数限制，且大量
+	// 小文件在 300ms 内传完时只有靠文件边界才能看到进度。
+	if h.OnProgress != nil {
+		h.OnProgress(Progress{FP: fp, ID: folderID, Name: folderName, Sent: *progress, Total: total, Dir: "out"})
+	}
 	return nil
+}
+
+// transferProgress 按 300ms 节流发一条传输进度事件（发送与接收共用）。
+// last 为该传输共享的时间点；文件夹里的许多小文件靠共享节流才能在
+// 文件边界处持续刷出进度。
+func (h *Hub) transferProgress(fp, id, name, dir string, sent, total int64, last *time.Time) {
+	if h.OnProgress == nil || total <= 0 {
+		return
+	}
+	if time.Since(*last) < 300*time.Millisecond {
+		return
+	}
+	*last = time.Now()
+	h.OnProgress(Progress{FP: fp, ID: id, Name: name, Sent: sent, Total: total, Dir: dir})
 }
 
 // sendPath 实际发送一个本地文件给 fp（SendFile/SendFolder 的公共实现）。
@@ -993,9 +1011,13 @@ func (h *Hub) sendPath(fp, path, name string, st os.FileInfo) error {
 		recordSentFile(h, fp, id, name, path, st.Size())
 		return nil
 	}
-	// 与文件夹一致：先给界面一条「传输中」的占位气泡（仅 UI，不落盘）。
+	// 与文件夹一致：先给界面一条「传输中」的占位气泡（仅 UI，不落盘），
+	// 并立刻发一条初始进度让气泡进入「发送中」状态。
 	pending := Msg{ID: id, Dir: "out", Kind: "file", Name: name, Path: path, Size: st.Size(), At: time.Now().Format(time.RFC3339), Pending: true}
 	h.notify(fp, pending)
+	if h.OnProgress != nil {
+		h.OnProgress(Progress{FP: fp, ID: id, Name: name, Sent: offset, Total: st.Size(), Dir: "out"})
+	}
 	if err := h.sendFileChunks(s, fp, id, name, path, st, offset); err != nil {
 		h.failPending(fp, pending)
 		return err
@@ -1126,6 +1148,7 @@ type recvDir struct {
 	total    int64  // 文件夹总字节数
 	received int64  // 已收字节（用于统一进度）
 	mode     string // overwrite / resume：文件夹级同名策略
+	last     time.Time // 文件夹级进度节流（大量小文件时按文件节流会一个事件都发不出）
 }
 
 func newSession(h *Hub, conn *tls.Conn, fp, name string) *session {
@@ -1366,9 +1389,16 @@ func (s *session) handleFolder(f *proto.Frame) {
 		if err := os.MkdirAll(root, 0o755); err != nil {
 			return
 		}
+		now := time.Now().Format(time.RFC3339)
 		s.recvMu.Lock()
-		s.recvDirs[f.ID] = &recvDir{id: f.ID, name: filepathBase(root), root: root, total: total, mode: mode}
+		s.recvDirs[f.ID] = &recvDir{id: f.ID, name: filepathBase(root), root: root, total: total, mode: mode, last: time.Now()}
 		s.recvMu.Unlock()
+		// 接收也先给一条「传输中」占位气泡（仅 UI，不落盘），folder/end
+		// 的正式消息按同一 ID 原位替换。
+		s.hub.notify(s.fp, Msg{ID: f.ID, Dir: "in", Kind: "folder", Name: filepathBase(root), Path: root, Size: total, At: now, Pending: true})
+		if s.hub.OnProgress != nil {
+			s.hub.OnProgress(Progress{FP: s.fp, ID: f.ID, Name: filepathBase(root), Sent: 0, Total: total, Dir: "in"})
+		}
 	case "dir":
 		// 子目录（含空目录）：在根目录下创建对应层级。
 		s.recvMu.Lock()
@@ -1484,6 +1514,15 @@ func (s *session) beginRecv(f *proto.Frame) {
 		}
 	}
 
+	// 单独文件（非文件夹内）也先给一条「传输中」占位气泡（仅 UI，不落
+	// 盘）：endRecv / recvSkip 的正式消息按同一 ID 原位替换。
+	if f.FolderID == "" {
+		s.hub.notify(s.fp, Msg{ID: f.ID, Dir: "in", Kind: "file", Name: name, Path: target, Size: f.FileSize, At: time.Now().Format(time.RFC3339), Pending: true})
+		if s.hub.OnProgress != nil {
+			s.hub.OnProgress(Progress{FP: s.fp, ID: f.ID, Name: name, Sent: 0, Total: f.FileSize, Dir: "in"})
+		}
+	}
+
 	rf := &recvFile{
 		path: target, name: name, size: f.FileSize, folderID: f.FolderID, mode: mode,
 		event: Progress{FP: s.fp, ID: f.ID, Name: name, Total: f.FileSize, Dir: "in"},
@@ -1573,6 +1612,26 @@ func (s *session) recvSkip(f *proto.Frame) {
 	}
 }
 
+// recvDirByID 取一个正在接收的文件夹记录（可能为 nil）。
+func (s *session) recvDirByID(id string) *recvDir {
+	s.recvMu.Lock()
+	defer s.recvMu.Unlock()
+	return s.recvDirs[id]
+}
+
+// failRecv 把一条接收中的占位气泡标记为失败（仅单独文件；文件夹内的
+// 单个文件失败不打断整个文件夹）。
+func (s *session) failRecv(rf *recvFile) {
+	if rf.folderID != "" {
+		return
+	}
+	m := Msg{ID: rf.event.ID, Dir: "in", Kind: "file", Name: rf.name, Path: rf.path, Size: rf.size, Failed: true}
+	s.hub.notify(s.fp, m)
+	if s.hub.OnProgress != nil {
+		s.hub.OnProgress(Progress{FP: s.fp, ID: m.ID, Name: m.Name, Total: m.Size, Dir: "in", Done: true})
+	}
+}
+
 // recvChunk 写入一个文件分块。
 func (s *session) recvChunk(f *proto.Frame) {
 	s.recvMu.Lock()
@@ -1588,6 +1647,7 @@ func (s *session) recvChunk(f *proto.Frame) {
 			if err != nil {
 				delete(s.recvFiles, f.ID)
 				s.recvMu.Unlock()
+				s.failRecv(rf)
 				return
 			}
 			rf.file = file
@@ -1598,6 +1658,7 @@ func (s *session) recvChunk(f *proto.Frame) {
 			_ = os.Remove(rf.path)
 			delete(s.recvFiles, f.ID)
 			s.recvMu.Unlock()
+			s.failRecv(rf)
 			return
 		}
 		rf.got += int64(len(f.Data))
@@ -1607,18 +1668,20 @@ func (s *session) recvChunk(f *proto.Frame) {
 			}
 		}
 	}
-	if time.Since(rf.last) > 300*time.Millisecond {
-		rf.last = time.Now()
-		if rf.folderID != "" {
-			// 文件夹内文件：按整个文件夹汇总进度。
-			if rd := s.recvDirs[rf.folderID]; rd != nil && s.hub.OnProgress != nil {
+	// 进度按 300ms 节流；文件夹按整个文件夹共享节流（rd.last）——
+	// 大量小文件时若按单文件节流，整个传输一个进度事件都发不出来。
+	if rf.folderID != "" {
+		if rd := s.recvDirs[rf.folderID]; rd != nil && time.Since(rd.last) > 300*time.Millisecond {
+			rd.last = time.Now()
+			if s.hub.OnProgress != nil {
 				s.hub.OnProgress(Progress{FP: s.fp, ID: rd.id, Name: rd.name, Sent: rd.received, Total: rd.total, Dir: "in"})
 			}
-		} else {
-			rf.event.Sent = rf.got
-			if s.hub.OnProgress != nil {
-				s.hub.OnProgress(rf.event)
-			}
+		}
+	} else if time.Since(rf.last) > 300*time.Millisecond {
+		rf.last = time.Now()
+		rf.event.Sent = rf.got
+		if s.hub.OnProgress != nil {
+			s.hub.OnProgress(rf.event)
 		}
 	}
 	s.recvMu.Unlock()
@@ -1639,8 +1702,13 @@ func (s *session) endRecv(f *proto.Frame) {
 	}
 	s.recvMu.Unlock()
 
-	// 文件夹内的单个文件不单独产生聊天消息/进度，等 folder/end 统一记一条。
+	// 文件夹内的单个文件不单独产生聊天消息，但在文件边界无条件推进
+	// 一次文件夹进度——大量小文件在 300ms 内传完时，只有靠文件边界
+	// 才能看到持续进度。
 	if rf.folderID != "" {
+		if rd := s.recvDirByID(rf.folderID); rd != nil && s.hub.OnProgress != nil {
+			s.hub.OnProgress(Progress{FP: s.fp, ID: rd.id, Name: rd.name, Sent: rd.received, Total: rd.total, Dir: "in"})
+		}
 		return
 	}
 	m := Msg{ID: rf.event.ID, Dir: "in", Kind: "file", Name: rf.name, Path: rf.path, Size: rf.got, At: time.Now().Format(time.RFC3339)}
@@ -1661,15 +1729,29 @@ func (s *session) endRecv(f *proto.Frame) {
 // 自己多出来的文件也一律不清理。
 func (s *session) cleanupRecv() {
 	s.recvMu.Lock()
-	defer s.recvMu.Unlock()
+	// 没走完的传输不会再来正式消息了：收集起来，解锁后标记占位气泡失败。
+	var failed []Msg
 	for id, rf := range s.recvFiles {
 		if rf.file != nil {
 			_ = rf.file.Close()
 			rf.file = nil
 		}
+		if rf.folderID == "" {
+			failed = append(failed, Msg{ID: rf.event.ID, Dir: "in", Kind: "file", Name: rf.name, Path: rf.path, Size: rf.size, Failed: true})
+		}
 		delete(s.recvFiles, id)
 	}
-	s.recvDirs = map[string]*recvDir{}
+	for id, rd := range s.recvDirs {
+		failed = append(failed, Msg{ID: rd.id, Dir: "in", Kind: "folder", Name: rd.name, Path: rd.root, Size: rd.total, Failed: true})
+		delete(s.recvDirs, id)
+	}
+	s.recvMu.Unlock()
+	for _, m := range failed {
+		s.hub.notify(s.fp, m)
+		if s.hub.OnProgress != nil {
+			s.hub.OnProgress(Progress{FP: s.fp, ID: m.ID, Name: m.Name, Total: m.Size, Dir: "in", Done: true})
+		}
+	}
 }
 
 // ---- 工具 ----

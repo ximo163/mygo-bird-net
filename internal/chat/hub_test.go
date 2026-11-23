@@ -1157,3 +1157,123 @@ func TestHiddenFolderNameKept(t *testing.T) {
 		t.Errorf("config.toml 缺失: %v", err)
 	}
 }
+
+// TestFolderProgressEvents 很多小文件组成的文件夹也要有持续进度：
+// 节流按整个传输共享，发送方与接收方都会收到多次进度事件；
+// 接收方还会先收到 Pending 占位消息、完成时按同一 ID 收到正式消息。
+func TestFolderProgressEvents(t *testing.T) {
+	alice, bob := connectedHubs(t)
+
+	root := filepath.Join(t.TempDir(), "many")
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const nFiles = 60
+	for i := 0; i < nFiles; i++ {
+		name := fmt.Sprintf("file-%02d.txt", i)
+		if err := os.WriteFile(filepath.Join(root, name), []byte("小文件"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var mu sync.Mutex
+	sentEvents, recvEvents := 0, 0
+	alice.OnProgress = func(p Progress) {
+		mu.Lock()
+		if p.Dir == "out" && !p.Done {
+			sentEvents++
+		}
+		mu.Unlock()
+	}
+	var bobPending, bobFinal Msg
+	bob.OnMsg = func(ev MsgEvent) {
+		mu.Lock()
+		defer mu.Unlock()
+		if ev.Msg.Kind != "folder" {
+			return
+		}
+		if ev.Msg.Pending {
+			bobPending = ev.Msg
+		} else {
+			bobFinal = ev.Msg
+		}
+	}
+	bob.OnProgress = func(p Progress) {
+		mu.Lock()
+		if p.Dir == "in" && !p.Done {
+			recvEvents++
+		}
+		mu.Unlock()
+	}
+
+	if err := alice.SendFolder(bob.Fingerprint(), root); err != nil {
+		t.Fatalf("SendFolder: %v", err)
+	}
+	waitFor(t, 10*time.Second, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return bobFinal.ID != ""
+	}, "接收完成")
+
+	mu.Lock()
+	defer mu.Unlock()
+	if sentEvents < 2 {
+		t.Errorf("发送方进度事件应 >= 2 次，实际 %d（小文件文件夹必须有持续进度）", sentEvents)
+	}
+	if recvEvents < 2 {
+		t.Errorf("接收方进度事件应 >= 2 次，实际 %d", recvEvents)
+	}
+	if !bobPending.Pending || bobPending.Dir != "in" || bobPending.Name != "many" {
+		t.Errorf("接收方应先收到 in 方向的占位消息: %+v", bobPending)
+	}
+	if bobFinal.ID == "" || bobFinal.ID != bobPending.ID {
+		t.Errorf("正式消息应与占位同 ID: %q vs %q", bobFinal.ID, bobPending.ID)
+	}
+	if bobFinal.Pending || bobFinal.Path == "" {
+		t.Errorf("正式消息应是完成态: %+v", bobFinal)
+	}
+}
+
+// TestSecondFolderSendAsks 同名策略为 ask 时，第二次发送同名文件夹必须
+// 触发一次同名询问（接收方目录已存在）。
+func TestSecondFolderSendAsks(t *testing.T) {
+	alice, bob := connectedHubs(t)
+	if err := bob.SaveSettings(Settings{ConflictPolicy: ConflictAsk}); err != nil {
+		t.Fatal(err)
+	}
+
+	root := filepath.Join(t.TempDir(), "again")
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "a.txt"), []byte("1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := alice.SendFolder(bob.Fingerprint(), root); err != nil {
+		t.Fatalf("第一次发送: %v", err)
+	}
+	waitFor(t, 10*time.Second, func() bool {
+		for _, m := range bob.Store().History(alice.Fingerprint(), 10) {
+			if m.Kind == "folder" {
+				return true
+			}
+		}
+		return false
+	}, "第一次接收完成")
+
+	var asks atomic.Int32
+	bob.OnConflict = func(req ConflictRequest) ConflictDecision {
+		asks.Add(1)
+		if !req.Folder {
+			t.Error("文件夹重名应按整个文件夹询问")
+		}
+		return ConflictDecision{Action: "suffix"}
+	}
+	if err := alice.SendFolder(bob.Fingerprint(), root); err != nil {
+		t.Fatalf("第二次发送: %v", err)
+	}
+	waitFor(t, 10*time.Second, func() bool { return asks.Load() > 0 }, "第二次发送应触发同名询问")
+	if asks.Load() != 1 {
+		t.Errorf("整个文件夹应只问一次，实际 %d 次", asks.Load())
+	}
+}
