@@ -59,7 +59,8 @@ BirdNet 的业务核心：`Hub` 管连接与会话，`Store` 管持久化。本�
 
 | API | 说明 |
 |---|---|
-| `SendText(fp, text)` | 文本消息；双方各自落盘聊天记录 |
+| `SendText(fp, text)` | 文本消息（生成消息 ID 供已读回执）；双方各自落盘聊天记录 |
+| `SendRead(fp, ids)` | 已读回执：把已读的消息 ID 发给对方（离线/为空是空操作） |
 | `SendFile(fp, path)` | 发单个文件：`file-offer` → 等 `file-reply` → 视情况 `file-skip`/`file-resume` → 64KiB `file-chunk` × N → `file-end` |
 | `SendFolder(fp, dir)` | **按原目录结构发送**（不再 zip）：`WalkDir` 收集文件与目录 → `folder/begin` → 等 `folder-reply`（空间预检）→ `folder/dir`（含空目录）→ 每个文件走 offer/reply/chunk/end（带 FolderID+RelPath）→ `folder/end` |
 
@@ -69,7 +70,7 @@ BirdNet 的业务核心：`Hub` 管连接与会话，`Store` 管持久化。本�
 
 ### 接收
 
-`readLoop` 分发各帧：`text` 落盘 + 回调；文件帧由 `beginRecv`/`recvChunk`/`endRecv`/`recvResume`/`recvSkip` 处理。`beginRecv` 先做空间预检（`spaceEnough`，Windows `GetDiskFreeSpaceEx` / Unix `Statfs`，预留 1 MiB）与同名决策，再回 `file-reply`，不足直接 `reject` 且不创建任何文件。`folder` 帧由 `handleFolder` 处理：begin 按**文件夹总字节数**一次性预检、决定整个文件夹的同名策略（只弹一次窗），dir 建子目录（含空目录），end 记一条 `Kind=folder` 消息；文件夹内文件按 RelPath 落盘、不单独记消息，RelPath 做 `..` 逃逸校验。
+`readLoop` 分发各帧：`text` 落盘 + 回调（带 ID，老版本对端不带 ID 就本机生成，只是没有回执）；`read` 帧由 `recvRead` 处理——`Store.MarkMsgsRead` 按 ID 标记已读并回调 `OnRead`；文件帧由 `beginRecv`/`recvChunk`/`endRecv`/`recvResume`/`recvSkip` 处理。`beginRecv` 先做空间预检（`spaceEnough`，Windows `GetDiskFreeSpaceEx` / Unix `Statfs`，预留 1 MiB）与同名决策，再回 `file-reply`，不足直接 `reject` 且不创建任何文件。`folder` 帧由 `handleFolder` 处理：begin 按**文件夹总字节数**一次性预检、决定整个文件夹的同名策略（只弹一次窗），dir 建子目录（含空目录），end 记一条 `Kind=folder` 消息；文件夹内文件按 RelPath 落盘、不单独记消息，RelPath 做 `..` 逃逸校验。
 
 `recvResume` 打开已有半成品并 `Seek` 到断点；`recvSkip` 保留原文件一个字节都不写；`cleanupRecv` 断开时只关句柄、**保留半成品**供下次续传，对端目录里多出来的文件一律不动。
 
@@ -80,6 +81,7 @@ BirdNet 的业务核心：`Hub` 管连接与会话，`Store` 管持久化。本�
 | `Settings` / `SaveSettings` | 持久化到 `settings.json`：`ConflictPolicy`（`ConflictSuffix` 默认自动加尾缀 / `ConflictAsk` 每次询问）+ `ListenPort`（固定监听端口，0=未确定） |
 | `OnConflict` | 接收方遇到同名且策略为 ask 时回调；UI 阻塞等用户点「覆盖复用 / 断点续传 / 新尾缀」，未接 UI 时兜底为另存 |
 | `OnNotice` | 把「磁盘空间不足，已拒绝」等提示回传 UI |
+| `OnRead(fp, ids)` | 对方回执已读时触发：UI 把对应发出的消息从单对钩改成双对钩 |
 
 ### 工具函数
 
@@ -93,6 +95,7 @@ BirdNet 的业务核心：`Hub` 管连接与会话，`Store` 管持久化。本�
 ```
 <数据目录>/
 ├── contacts.json       # 联系人数组
+├── unread.json         # 每个联系人的未读消息数（fp -> count）
 ├── history/<fp>.jsonl  # 每个联系人一个 JSONL 聊天记录
 └── downloads/          # 收到的文件
 ```
@@ -104,7 +107,8 @@ Contact{ FP, Alias, Name, Addr, AddedAt }
 // FP 指纹（唯一键）；Name 设备名（对端 rename 同步）；
 // Alias 本机备注（独立字段，与 Name 互不覆盖）
 
-Msg{ ID, Dir("in"/"out"), Kind("text"/"file"), Text, Name, Size, Path, At }
+Msg{ ID, Dir("in"/"out"), Kind("text"/"file"/"folder"), Text, Name, Size, Path, At, Read }
+// ID 双方一致（已读回执对账键）；Read 仅对发出的消息有意义：对方已读
 // 文件消息：Name 文件名、Size 字节、Path 本地路径（接收方=保存位置，发送方=原路径）
 ```
 
@@ -115,6 +119,8 @@ Msg{ ID, Dir("in"/"out"), Kind("text"/"file"), Text, Name, Size, Path, At }
 | `ListContacts` / `SaveContact` / `RemoveContact` | 联系人 CRUD（`contacts.json`，互斥锁保护） |
 | `AppendMsg(fp, msg)` | 追加一条消息（JSONL 行追加，文件句柄缓存） |
 | `History(fp, limit)` | 读最近 limit 条（**倒序文件，需反转**返回正序） |
+| `MarkMsgsRead(fp, ids)` | 按 ID 把消息标成已读（重写 jsonl，返回实际标记数） |
+| `Unread(fp)` / `BumpUnread(fp)` / `ClearUnread(fp)` | 未读计数（`unread.json` 持久化；删除联系人时一并清掉） |
 | `ClearHistory(fp)` | 清空并删除记录文件 |
 | `UniquePath(name)` | downloads 下唯一文件名 |
 | `DownloadsDir` / `BaseDir` | 目录路径 |

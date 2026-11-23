@@ -13,6 +13,7 @@ type Frame struct {
     Platform string `json:"platform,omitempty"`  // hello: GOOS
     Port     int    `json:"port,omitempty"`      // hello / addr: 本机监听端口（重连 + 地址变更通知）
     Text     string `json:"text,omitempty"`      // text: 消息内容
+    IDs      []string `json:"ids,omitempty"`    // read: 已读的消息 ID 列表
     FileName string `json:"fileName,omitempty"`  // file-offer: 文件名
     FileSize int64  `json:"fileSize,omitempty"`  // file-offer: 字节数
     Seq      int    `json:"seq,omitempty"`       // file-chunk: 块序号
@@ -39,7 +40,8 @@ type Frame struct {
 | `hello` | 双向 | 握手自报家门（同意后双向各发一次） | Name / FP / Platform / Port |
 | `addr` | → 对端 | 本机端口变了，对方用连接 IP + Port 更新通讯录地址（好友自动信任） | Port |
 | `rename` | → 对端 | 本机改了设备名，对方更新联系人 Name（不动备注） | Name |
-| `text` | → 对端 | 文本消息 | Text |
+| `text` | → 对端 | 文本消息（带 ID，回执按它对账） | ID / Text |
+| `read` | → 对端 | 已读回执：对方查看会话后把已读消息 ID 通知发送方 | IDs |
 | `file-offer` | → 对端 | 文件预告，接收方据此做空间/同名预检 | ID / FileName / FileSize |
 | `file-reply` | ← 接收方 | 预检应答：send / probe（附 Offset+Hash）/ reject（附 Reason） | ID / Action / Mode / Offset / Hash / Reason |
 | `file-resume` | → 对端 | 前缀校验通过，从 Offset 续传 | ID / Offset |

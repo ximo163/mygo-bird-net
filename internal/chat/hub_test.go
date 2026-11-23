@@ -948,3 +948,94 @@ func TestRelistenKeepsOldOnFailure(t *testing.T) {
 		t.Fatalf("失败换端口后旧监听应仍可用: %v", err)
 	}
 }
+
+// TestReadReceipt 验证已读回执链路：Alice 发文本（带 ID）→ Bob 收到 →
+// Bob 查看后 SendRead → Alice 的聊天记录被标成已读（单对钩→双对钩）。
+func TestReadReceipt(t *testing.T) {
+	alice, _ := newTestHub(t)
+	bob, _ := newTestHub(t)
+	bobPort, err := bob.Listen(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := alice.Connect(fmt.Sprintf("127.0.0.1:%d", bobPort), bob.Fingerprint()); err != nil {
+		t.Fatalf("连接失败: %v", err)
+	}
+	waitFor(t, 5*time.Second, func() bool { return alice.IsOnline(bob.Fingerprint()) }, "连接未建立")
+
+	m, err := alice.SendText(bob.Fingerprint(), "看看这条")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.ID == "" {
+		t.Fatal("发出的消息应带 ID（回执对账用）")
+	}
+
+	// Bob 收到同一 ID 的消息。
+	waitFor(t, 5*time.Second, func() bool {
+		for _, mm := range bob.Store().History(alice.Fingerprint(), 10) {
+			if mm.Dir == "in" && mm.ID == m.ID {
+				return true
+			}
+		}
+		return false
+	}, "Bob 未收到带 ID 的消息")
+
+	// Bob 回执已读；Alice 的记录应标成 Read。
+	bob.SendRead(alice.Fingerprint(), []string{m.ID})
+	waitFor(t, 5*time.Second, func() bool {
+		for _, mm := range alice.Store().History(bob.Fingerprint(), 10) {
+			if mm.ID == m.ID && mm.Read {
+				return true
+			}
+		}
+		return false
+	}, "Alice 的消息未被标记已读")
+
+	// 已读状态应持久化：重开 store 还在。
+	alice2, err := NewStore(alice.Store().BaseDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, mm := range alice2.History(bob.Fingerprint(), 10) {
+		if mm.ID == m.ID {
+			found = mm.Read
+		}
+	}
+	if !found {
+		t.Error("已读状态未持久化")
+	}
+}
+
+// TestUnreadCounter 未读计数：累加、清零、重启仍在；删除联系人一并清掉。
+func TestUnreadCounter(t *testing.T) {
+	dir := t.TempDir()
+	s, err := NewStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fp := "abc123"
+	s.BumpUnread(fp)
+	s.BumpUnread(fp)
+	if s.Unread(fp) != 2 {
+		t.Fatalf("未读计数应为 2，实际 %d", s.Unread(fp))
+	}
+	// 重开仍在（持久化）。
+	s2, err := NewStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s2.Unread(fp) != 2 {
+		t.Fatalf("重启后未读计数丢失: %d", s2.Unread(fp))
+	}
+	s2.ClearUnread(fp)
+	if s2.Unread(fp) != 0 {
+		t.Fatal("清零失败")
+	}
+	// 再重开确认清零也持久化。
+	s3, _ := NewStore(dir)
+	if s3.Unread(fp) != 0 {
+		t.Fatal("清零未持久化")
+	}
+}

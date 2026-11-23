@@ -17,6 +17,7 @@ const (
 	TypeAddr        = "addr"         // 对端监听地址变更（主动通知好友更新 ip:port）
 	TypeRename      = "rename"       // 对端改了设备名
 	TypeText        = "text"         // 文本消息
+	TypeRead        = "read"         // 已读回执：对端查看会话，IDs 为已读的消息 ID
 	TypeFileOffer   = "file-offer"   // 发送文件前的预告
 	TypeFileReply   = "file-reply"   // 接收方应答：send / probe / reject
 	TypeFileResume  = "file-resume"  // 发送方：从指定偏移续传
@@ -37,17 +38,18 @@ const ChunkSize = 64 << 10
 
 // Frame 是协议的传输单元。
 type Frame struct {
-	Type     string `json:"type"`
-	ID       string `json:"id,omitempty"`
-	Name     string `json:"name,omitempty"`     // hello：对方昵称
-	FP       string `json:"fp,omitempty"`       // hello：对方指纹
-	Platform string `json:"platform,omitempty"` // hello：windows / android / ...
-	Port     int    `json:"port,omitempty"`     // hello：对方的监听端口（断线重连用）
-	Text     string `json:"text,omitempty"`
-	FileName string `json:"fileName,omitempty"`
-	FileSize int64  `json:"fileSize,omitempty"`
-	Data     []byte `json:"data,omitempty"`
-	Seq      int    `json:"seq,omitempty"`
+	Type     string   `json:"type"`
+	ID       string   `json:"id,omitempty"`
+	Name     string   `json:"name,omitempty"`     // hello：对方昵称
+	FP       string   `json:"fp,omitempty"`       // hello：对方指纹
+	Platform string   `json:"platform,omitempty"` // hello：windows / android / ...
+	Port     int      `json:"port,omitempty"`     // hello：对方的监听端口（断线重连用）
+	Text     string   `json:"text,omitempty"`
+	IDs      []string `json:"ids,omitempty"` // read: 已读的消息 ID 列表
+	FileName string   `json:"fileName,omitempty"`
+	FileSize int64    `json:"fileSize,omitempty"`
+	Data     []byte   `json:"data,omitempty"`
+	Seq      int      `json:"seq,omitempty"`
 
 	// 文件夹传输（TypeFolder/TypeFileOffer）：
 	FolderID     string `json:"folderId,omitempty"`     // 一次文件夹传输的批次 ID

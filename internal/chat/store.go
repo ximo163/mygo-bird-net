@@ -29,13 +29,15 @@ type ContactInfo struct {
 
 // Msg 是聊天记录里的一条消息。
 type Msg struct {
+	ID   string `json:"id,omitempty"`   // 消息 ID（双方一致，已读回执按它对账）
 	Dir  string `json:"dir"`            // "in" 收到 / "out" 发出
-	Kind string `json:"kind"`           // "text" / "file"
+	Kind string `json:"kind"`           // "text" / "file" / "folder"
 	Text string `json:"text,omitempty"` // kind=text 时的内容
 	Name string `json:"name,omitempty"` // kind=file 时的文件名
 	Path string `json:"path,omitempty"` // kind=file 收到后保存的位置
 	Size int64  `json:"size,omitempty"` // 文件大小
 	At   string `json:"at"`             // RFC3339
+	Read bool   `json:"read,omitempty"` // 发出的消息：对方已读（单对钩→双对钩）
 }
 
 // Store 管理本地留存：联系人、聊天记录（每个联系人一个 JSONL 文件）、
@@ -44,6 +46,7 @@ type Store struct {
 	mu       sync.Mutex
 	base     string // 数据目录
 	contacts []Contact
+	unread   map[string]int // 每个联系人的未读消息数（持久化到 unread.json）
 }
 
 // NewStore 打开 base 下的数据目录。
@@ -51,8 +54,9 @@ func NewStore(base string) (*Store, error) {
 	if err := os.MkdirAll(filepath.Join(base, "history"), 0o755); err != nil {
 		return nil, err
 	}
-	s := &Store{base: base}
+	s := &Store{base: base, unread: map[string]int{}}
 	s.loadContacts()
+	s.loadUnread()
 	return s, nil
 }
 
@@ -127,6 +131,8 @@ func (s *Store) RemoveContact(fp string) error {
 	if err := s.writeContactsLocked(); err != nil {
 		return err
 	}
+	delete(s.unread, fp)
+	s.saveUnreadLocked()
 	_ = os.Remove(s.historyPath(fp))
 	return nil
 }
@@ -161,6 +167,100 @@ func (s *Store) AppendMsg(fp string, m Msg) {
 	}
 	defer f.Close()
 	_, _ = f.Write(append(data, '\n'))
+}
+
+// MarkMsgsRead 把指定 ID 的消息标记为已读（重写整个 jsonl）。返回实际
+// 新标记的条数；ID 为空的消息不动。聊天记录只有几百行，整体重写足够快。
+func (s *Store) MarkMsgsRead(fp string, ids []string) int {
+	want := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		if id != "" {
+			want[id] = true
+		}
+	}
+	if len(want) == 0 {
+		return 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	data, err := os.ReadFile(s.historyPath(fp))
+	if err != nil {
+		return 0
+	}
+	changed := 0
+	var out strings.Builder
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		var m Msg
+		if json.Unmarshal([]byte(line), &m) != nil {
+			continue
+		}
+		if !m.Read && m.ID != "" && want[m.ID] {
+			m.Read = true
+			changed++
+		}
+		if b, err := json.Marshal(m); err == nil {
+			out.Write(b)
+			out.WriteByte('\n')
+		}
+	}
+	if changed > 0 {
+		if err := os.WriteFile(s.historyPath(fp), []byte(out.String()), 0o600); err != nil {
+			return 0
+		}
+	}
+	return changed
+}
+
+// ---- 未读计数 ----
+
+func (s *Store) unreadPath() string { return filepath.Join(s.base, "unread.json") }
+
+func (s *Store) loadUnread() {
+	data, err := os.ReadFile(s.unreadPath())
+	if err != nil {
+		return
+	}
+	_ = json.Unmarshal(data, &s.unread)
+}
+
+func (s *Store) saveUnreadLocked() {
+	data, err := json.Marshal(s.unread)
+	if err != nil {
+		return
+	}
+	_ = os.WriteFile(s.unreadPath(), data, 0o600)
+}
+
+// Unread 返回联系人的未读消息数。
+func (s *Store) Unread(fp string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.unread[fp]
+}
+
+// BumpUnread 未读计数 +1（收到消息且用户当前不在该会话时）。
+func (s *Store) BumpUnread(fp string) {
+	if fp == "" {
+		return
+	}
+	s.mu.Lock()
+	s.unread[fp]++
+	s.saveUnreadLocked()
+	s.mu.Unlock()
+}
+
+// ClearUnread 打开会话时清零未读计数。
+func (s *Store) ClearUnread(fp string) {
+	s.mu.Lock()
+	if s.unread[fp] != 0 {
+		delete(s.unread, fp)
+		s.saveUnreadLocked()
+	}
+	s.mu.Unlock()
 }
 
 // History 返回某联系人的最近 limit 条记录（时间正序）。

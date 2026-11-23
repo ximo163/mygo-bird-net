@@ -76,6 +76,9 @@ type Hub struct {
 	OnConnState   func(st ConnState)
 	OnMsg         func(ev MsgEvent)
 	OnProgress    func(p Progress)
+	// OnRead 在有消息被对方标记已读时触发（goroutine 上）：
+	// fp 是已读这些消息的对方，ids 是已读的消息 ID 列表。
+	OnRead func(fp string, ids []string)
 
 	// OnConflict 在接收方遇到同名文件/文件夹且设置为「每次询问」时调用。
 	// 在 goroutine 上触发；UI 实现应阻塞等待用户点击后返回。
@@ -697,7 +700,8 @@ func (h *Hub) tryReconnect() {
 
 // ---- 发送 ----
 
-// SendText 发送文本消息并记录。
+// SendText 发送文本消息并记录。消息带 ID，对方查看会话后回执，本机把
+// 对应记录标成已读（气泡上的单对钩变双对钩）。
 func (h *Hub) SendText(fp, text string) (Msg, error) {
 	text = strings.TrimSpace(text)
 	if text == "" {
@@ -707,15 +711,38 @@ func (h *Hub) SendText(fp, text string) (Msg, error) {
 	if s == nil {
 		return Msg{}, errors.New("对方不在线，请先连接")
 	}
-	if err := s.write(&proto.Frame{Type: proto.TypeText, Text: text}); err != nil {
+	id := newID()
+	if err := s.write(&proto.Frame{Type: proto.TypeText, ID: id, Text: text}); err != nil {
 		return Msg{}, err
 	}
-	m := Msg{Dir: "out", Kind: "text", Text: text, At: time.Now().Format(time.RFC3339)}
+	m := Msg{ID: id, Dir: "out", Kind: "text", Text: text, At: time.Now().Format(time.RFC3339)}
 	h.store.AppendMsg(fp, m)
 	if h.OnMsg != nil {
 		h.OnMsg(MsgEvent{FP: fp, Msg: m})
 	}
 	return m, nil
+}
+
+// SendRead 把一批消息 ID 标为已读并回执给对方。ids 为空或对方离线时是空操作。
+func (h *Hub) SendRead(fp string, ids []string) {
+	if len(ids) == 0 {
+		return
+	}
+	s := h.sessionOf(fp)
+	if s == nil {
+		return
+	}
+	_ = s.write(&proto.Frame{Type: proto.TypeRead, IDs: ids})
+}
+
+// recvRead 处理对方的已读回执：把本机对应的消息标为已读并通知界面。
+func (h *Hub) recvRead(fp string, ids []string) {
+	if len(ids) == 0 {
+		return
+	}
+	if n := h.store.MarkMsgsRead(fp, ids); n > 0 && h.OnRead != nil {
+		h.OnRead(fp, ids)
+	}
 }
 
 // SendFile 发送本地文件 path 给 fp。path 是文件夹时按原目录结构发送。
@@ -823,7 +850,7 @@ func (h *Hub) SendFolder(fp, dir string) error {
 		return err
 	}
 
-	m := Msg{Dir: "out", Kind: "folder", Name: root, Path: dir, Size: total, At: time.Now().Format(time.RFC3339)}
+	m := Msg{ID: folderID, Dir: "out", Kind: "folder", Name: root, Path: dir, Size: total, At: time.Now().Format(time.RFC3339)}
 	h.store.AppendMsg(fp, m)
 	if h.OnMsg != nil {
 		h.OnMsg(MsgEvent{FP: fp, Msg: m})
@@ -1002,7 +1029,7 @@ func (h *Hub) sendPath(fp, path, name string, st os.FileInfo) error {
 
 // recordSentFile 给发出（或复用）的文件落一条聊天记录与完成进度。
 func recordSentFile(h *Hub, fp, id, name, path string, size int64) {
-	m := Msg{Dir: "out", Kind: "file", Name: name, Path: path, Size: size, At: time.Now().Format(time.RFC3339)}
+	m := Msg{ID: id, Dir: "out", Kind: "file", Name: name, Path: path, Size: size, At: time.Now().Format(time.RFC3339)}
 	h.store.AppendMsg(fp, m)
 	if h.OnMsg != nil {
 		h.OnMsg(MsgEvent{FP: fp, Msg: m})
@@ -1184,11 +1211,18 @@ func (s *session) readLoop() {
 		}
 		switch frame.Type {
 		case proto.TypeText:
-			m := Msg{Dir: "in", Kind: "text", Text: frame.Text, At: time.Now().Format(time.RFC3339)}
+			// 老版本对端不带 ID：消息照常落盘，只是没有已读回执。
+			id := frame.ID
+			if id == "" {
+				id = newID()
+			}
+			m := Msg{ID: id, Dir: "in", Kind: "text", Text: frame.Text, At: time.Now().Format(time.RFC3339)}
 			s.hub.store.AppendMsg(s.fp, m)
 			if s.hub.OnMsg != nil {
 				s.hub.OnMsg(MsgEvent{FP: s.fp, Msg: m})
 			}
+		case proto.TypeRead:
+			s.hub.recvRead(s.fp, frame.IDs)
 		case proto.TypeFileOffer:
 			s.beginRecv(frame)
 		case proto.TypeFileReply, proto.TypeFolderReply:
@@ -1317,7 +1351,7 @@ func (s *session) handleFolder(f *proto.Frame) {
 		if rd == nil {
 			return
 		}
-		m := Msg{Dir: "in", Kind: "folder", Name: rd.name, Path: rd.root, Size: rd.total, At: time.Now().Format(time.RFC3339)}
+		m := Msg{Dir: "in", Kind: "folder", ID: f.ID, Name: rd.name, Path: rd.root, Size: rd.total, At: time.Now().Format(time.RFC3339)}
 		s.hub.store.AppendMsg(s.fp, m)
 		if s.hub.OnMsg != nil {
 			s.hub.OnMsg(MsgEvent{FP: s.fp, Msg: m})
@@ -1488,7 +1522,7 @@ func (s *session) recvSkip(f *proto.Frame) {
 	if rf == nil || rf.folderID != "" {
 		return // 文件夹内的文件由 folder/end 统一记一条消息
 	}
-	m := Msg{Dir: "in", Kind: "file", Name: rf.name, Path: rf.path, Size: rf.got, At: time.Now().Format(time.RFC3339)}
+	m := Msg{ID: rf.event.ID, Dir: "in", Kind: "file", Name: rf.name, Path: rf.path, Size: rf.got, At: time.Now().Format(time.RFC3339)}
 	s.hub.store.AppendMsg(s.fp, m)
 	if s.hub.OnMsg != nil {
 		s.hub.OnMsg(MsgEvent{FP: s.fp, Msg: m})
@@ -1570,7 +1604,7 @@ func (s *session) endRecv(f *proto.Frame) {
 	if rf.folderID != "" {
 		return
 	}
-	m := Msg{Dir: "in", Kind: "file", Name: rf.name, Path: rf.path, Size: rf.got, At: time.Now().Format(time.RFC3339)}
+	m := Msg{ID: rf.event.ID, Dir: "in", Kind: "file", Name: rf.name, Path: rf.path, Size: rf.got, At: time.Now().Format(time.RFC3339)}
 	s.hub.store.AppendMsg(s.fp, m)
 	if s.hub.OnMsg != nil {
 		s.hub.OnMsg(MsgEvent{FP: s.fp, Msg: m})

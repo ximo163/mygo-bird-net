@@ -17,6 +17,8 @@
 | `TestAskNewSuffixKeepsOriginal` | 选新尾缀：原文件不动，另存新文件 |
 | `TestFolderOverwriteReuseKeepsExtraFiles` | 文件夹只问一次；相同文件复用、新文件送达、对端多余文件保留 |
 | `TestSettingsPersist` | 同名策略写入 settings.json，重开 Hub 仍在 |
+| `TestReadReceipt` | 已读回执链路：发文本带 ID → 对方收到同 ID → `SendRead` → 发送方记录标 `Read` 且持久化 |
+| `TestUnreadCounter` | 未读计数：累加/清零/重启保留/删除联系人清掉 |
 | `TestAddrUpdateOnPortChange` | 本机换端口后 `AnnouncePort` 通过 addr 帧让好友通讯录更新为新 `ip:port` |
 | `TestRelistenKeepsOldOnFailure` | 换端口失败（占用）时旧监听与旧会话不受影响，仍可拨号 |
 | 同意流程 | 入站弹请求 → Respond 同意 → 双方都保存联系人、双向 hello |

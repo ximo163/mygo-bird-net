@@ -32,9 +32,11 @@ main 包是唯一的非 internal 包，承担**全部界面职责**：状态容�
 | 方法 | 说明 |
 |---|---|
 | `update(fn)` | 把 goroutine 事件切回主线程执行（内部 `win.Update`）——所有 Hub 回调的必经之路 |
-| `wireHub` | 把 Hub 的四个回调（OnPairRequest/OnConnState/OnMsg/OnProgress）接线到界面状态 |
-| `openChat(fp)` | 切换到某联系人的聊天（重置滚动、跟随最新消息） |
-| `appendMsg` | 追加消息到当前聊天（触发气泡入场动画） |
+| `wireHub` | 把 Hub 的回调（OnPairRequest/OnConnState/OnMsg/OnProgress/OnRead/OnConflict/OnNotice）接线到界面状态 |
+| `openChat(fp)` | 切换到某联系人的聊天：清零未读计数、把对方发来的消息回执已读（重置滚动、跟随最新消息） |
+| `appendMsg` | 追加消息到当前聊天（触发气泡入场动画）；不在该会话时 `BumpUnread` 未读计数 +1 |
+| `sendReceipts(fp)` | 把当前会话里对方发来的带 ID 消息回执已读（打开会话/收到新消息时调用，幂等） |
+| `markRead(fp, ids)` | 处理对方的已读回执：更新当前会话里发出消息的已读状态（单对钩→双对钩） |
 | `localIPs` | 读 IP 缓存（视图安全）；后台协程每 10s 通过 `chat.LocalIPs()` 刷新并 `update` 写回 |
 | `dataDir()` | 决定数据目录：**PC=exe 所在文件夹**，Android=应用专属目录；首次运行会把 `%APPDATA%\BirdNet` 的旧数据迁回（`migrateAppDataData`） |
 
@@ -66,13 +68,13 @@ main 包是唯一的非 internal 包，承担**全部界面职责**：状态容�
 `view()` 是每帧重建的入口：
 
 - **移动端**：侧栏/聊天互斥显示，切换带滑动过渡；侧栏顶部是「我的二维码」与状态
-- **桌面端**：左侧栏（联系人列表 + 在线状态 + 本机指纹摘要）+ 右聊天窗格，切换带模糊交叉过渡
+- **桌面端**：左侧栏（联系人列表 + 在线状态 + 未读徽章 + 本机指纹摘要）+ 右聊天窗格，切换带模糊交叉过渡
 - toast 通知分发；自绘顶栏（`TitleBarHidden` + 40px 系统按钮条 + `DragWindow()`）
 
 ## ui_chat.go —— 聊天窗格
 
 - **头部**：对方显示名（备注优先）、在线状态、「在线 · TLS 加密」标识；自适应高度 + `Shrink(1).MinWidth(0)` 防溢出
-- **消息列表**：`ui.List` + 按 `msg.id` 的稳定 key + `FollowEnd`；`msgRow` 气泡——发出=强调色/收到=灰底，`Selectable` 可拖选复制，新消息 `ui.Local` 入场动画，文件气泡旁「打开所在文件夹」按钮（双方都有）
+- **消息列表**：`ui.List` + 按 `msg.id` 的稳定 key + `FollowEnd`；`msgRow` 气泡——发出=强调色/收到=灰底，`Selectable` 可拖选复制，新消息 `ui.Local` 入场动画，文件气泡旁「打开所在文件夹」按钮（双方都有）；发出的消息时间旁带回执对钩（单钩=已发送 / 双钩=对方已读）
 - **进度条**：传输中 300ms 节流显示（方向/文件名/已传/总量）
 - **输入区**：发送按钮 + 多行 TextArea（Enter 发送，稳定 key 保焦点）+ 发文件/发文件夹入口
 - **拖放投放**：消息区整体是投放目标，`FileDragOver` 悬停高亮（边框变绿 + 提示条「松开发送到…」），松开经 `sendDropped` 发送

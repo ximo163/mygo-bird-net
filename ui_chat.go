@@ -174,9 +174,12 @@ func (a *application) msgRow(c *ui.Context, i int, p palette) {
 			}
 			// 气泡内的文字可选可复制（拖选 / 双击选中，Ctrl+C 复制）。
 			bubble.Selectable()
-			muted := p.faint
-			if m.Dir == "in" {
-				muted = p.muted
+			// 发出气泡用 onAccent（气泡前景色）派生辅助色：它按明暗模式
+			// 自动取深/浅色，在强调色底上始终可读；faint 是为页面底色设计
+			// 的半透明色，叠在绿气泡上会几乎看不见。
+			muted := p.muted
+			if m.Dir == "out" {
+				muted = p.onAccent.Alpha(0.72)
 			}
 			bubble.Children(func() {
 				switch m.Kind {
@@ -186,15 +189,26 @@ func (a *application) msgRow(c *ui.Context, i int, p palette) {
 						label = "文件夹"
 					}
 					ui.Text(c, m.Name).FontWeight(600)
-					ui.Textf(c, "%s · %s · %s", label, fmtSize(m.Size), timeLabel(m.At)).FontSize(11).TextColor(muted)
-					if m.Dir == "in" && m.Path != "" {
+					// 发出的消息在时间旁带回执对钩：单钩=已发送，双钩=对方已读。
+					ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
+						ui.Textf(c, "%s · %s · %s", label, fmtSize(m.Size), timeLabel(m.At)).FontSize(11).TextColor(muted)
+					if m.Dir == "out" {
+						readStateIcon(c, m.Read, p.onAccent)
+					}
+				})
+				if m.Dir == "in" && m.Path != "" {
 						ui.Text(c, "已保存到 "+m.Path).FontSize(11).TextColor(muted)
 					}
 				default:
 					ui.Text(c, m.Text)
-					ui.Text(c, timeLabel(m.At)).FontSize(10).TextColor(muted)
-				}
-			})
+					ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
+						ui.Text(c, timeLabel(m.At)).FontSize(10).TextColor(muted)
+					if m.Dir == "out" {
+						readStateIcon(c, m.Read, p.onAccent)
+					}
+				})
+			}
+		})
 			// 文件/文件夹消息旁的「打开所在文件夹」：收到和发出的都给
 			// （发出的定位到本机的原文件/原文件夹）。
 			if (m.Kind == "file" || m.Kind == "folder") && m.Path != "" && !a.isMobile {
@@ -226,6 +240,17 @@ func timeLabel(at string) string {
 		return ""
 	}
 	return ts.Format("15:04:05")
+}
+
+// readStateIcon 是发出消息的已读回执对钩：单钩=已发送，双钩=对方已读。
+// 颜色取气泡前景色（onAccent）派生，保证在强调色气泡上明暗模式都可读；
+// 已读用更高的不透明度，让「对方看到了」一眼可辨。
+func readStateIcon(c *ui.Context, read bool, on ui.Color) {
+	if read {
+		ui.Icon(c, iconChecks).Size(12, 12).TextColor(on.Alpha(0.92)).Label("对方已读")
+	} else {
+		ui.Icon(c, iconCheck).Size(11, 11).TextColor(on.Alpha(0.68)).Label("已发送")
+	}
 }
 
 // dayKey 返回消息所属日期（本地时区），用于按天分组。

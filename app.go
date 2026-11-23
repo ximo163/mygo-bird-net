@@ -270,7 +270,8 @@ func shortFP(fp string) string {
 	return fp
 }
 
-// openChat 打开某个联系人的聊天。
+// openChat 打开某个联系人的聊天。清零未读计数，并把对方发来的消息
+// 回执已读（对方气泡上的单对钩变双对钩）。
 func (a *application) openChat(fp string) {
 	a.current = fp
 	a.inChat = true
@@ -285,15 +286,53 @@ func (a *application) openChat(fp string) {
 	a.draft = ""                // 换聊天清空输入框（编辑器元素保持不变，不丢焦点）
 	a.progress = nil
 	a.peerAlias = a.contactAlias(fp)
+	a.hub.Store().ClearUnread(fp)
+	a.refreshContacts()
+	go a.sendReceipts(fp)
 }
 
-// appendMsg 把一条消息加入当前聊天（或刷新联系人列表）。
+// sendReceipts 把当前已加载的对方发来的消息（带 ID 的）回执已读。
+// 重复回执无害——对方只按 ID 标记，历史回执幂等。
+func (a *application) sendReceipts(fp string) {
+	var ids []string
+	for _, mv := range a.msgs {
+		if mv.Dir == "in" && mv.ID != "" {
+			ids = append(ids, mv.ID)
+		}
+	}
+	a.hub.SendRead(fp, ids)
+}
+
+// appendMsg 把一条消息加入当前聊天（或刷新联系人列表 + 未读计数）。
 func (a *application) appendMsg(fp string, m chat.Msg) {
 	if fp == a.current {
 		a.msgSeq++
 		a.msgs = append(a.msgs, msgView{Msg: m, id: a.msgSeq, fresh: true})
+		// 正在看这个会话：消息即视为已读，回执给对方。
+		if m.Dir == "in" && m.ID != "" {
+			go a.sendReceipts(fp)
+		}
+	} else {
+		a.hub.Store().BumpUnread(fp)
 	}
 	a.refreshContacts()
+}
+
+// markRead 处理对方的已读回执：更新当前会话里对应消息的已读状态，
+// 让发出的气泡从单对钩变双对钩。
+func (a *application) markRead(fp string, ids []string) {
+	if fp != a.current {
+		return
+	}
+	want := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		want[id] = true
+	}
+	for i := range a.msgs {
+		if a.msgs[i].Dir == "out" && want[a.msgs[i].ID] {
+			a.msgs[i].Read = true
+		}
+	}
 }
 
 func fmtSize(n int64) string {
@@ -499,6 +538,9 @@ func wireHub(a *application) {
 	}
 	hub.OnMsg = func(ev chat.MsgEvent) {
 		a.update(func() { a.appendMsg(ev.FP, ev.Msg) })
+	}
+	hub.OnRead = func(fp string, ids []string) {
+		a.update(func() { a.markRead(fp, ids) })
 	}
 	hub.OnProgress = func(p chat.Progress) {
 		a.update(func() {

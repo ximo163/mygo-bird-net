@@ -157,9 +157,11 @@ func (a *application) sidebar(c *ui.Context, p palette) {
 }
 
 // contactRow 构建侧栏里的一个联系人行（悬停渐入，选中用 press 底色）。
+// 有未读消息时右侧显示强调色计数徽章，设备名加粗。
 func (a *application) contactRow(c *ui.Context, i int, p palette) {
 	ct := a.contacts[i]
 	selected := a.current == ct.FP
+	unread := a.hub.Store().Unread(ct.FP)
 	row := ui.Row(c.Key("contact")).FillWidth().Height(46).Padding(0, 12).Gap(10).
 		AlignItems(ui.Center).Radius(8).
 		Transition(ui.ElementTransition{
@@ -178,7 +180,12 @@ func (a *application) contactRow(c *ui.Context, i int, p palette) {
 	row.Children(func() {
 		ui.Avatar(c, displayName(ct), nil)
 		ui.Column(c).Gap(1).Grow(1).Shrink(1).MinWidth(0).Children(func() {
-			ui.Text(c, displayName(ct)).FontSize(13.5).FontWeight(500).SingleLine().Shrink(1).MinWidth(0)
+			name := ui.Text(c, displayName(ct)).FontSize(13.5).SingleLine().Shrink(1).MinWidth(0)
+			if unread > 0 {
+				name.FontWeight(700)
+			} else {
+				name.FontWeight(500)
+			}
 			if ct.Alias != "" && ct.Name != "" && ct.Alias != ct.Name {
 				ui.Text(c, "设备名 "+ct.Name).FontSize(11).TextColor(p.faint).SingleLine().Shrink(1).MinWidth(0)
 			} else {
@@ -190,6 +197,23 @@ func (a *application) contactRow(c *ui.Context, i int, p palette) {
 				}
 			}
 		})
+		// 未读徽章：强调色圆点里放数量，出现/消失有缩放过渡。
+		if unread > 0 {
+			badge := ui.Box(c.Key("unread")).MinWidth(18).Height(18).PaddingX(5).Radius(999).
+				Center().Background(p.accent).Label("未读消息")
+			badge.Children(func() {
+				label := strconv.Itoa(unread)
+				if unread > 99 {
+					label = "99+"
+				}
+				ui.Text(c, label).FontSize(10.5).FontWeight(700).TextColor(p.onAccent)
+			})
+			pose := ui.Pose{}
+			if badge.Hovered() {
+				pose.Scale = 1.08
+			}
+			badge.AnimatePose(pose, ui.Snappy)
+		}
 		dot := ui.Box(c).Size(9, 9).Radius(4.5).Label("在线状态")
 		if ct.Online {
 			dot.Background(dot.AnimateColor("on", p.accent, ui.Animation{Duration: 200 * time.Millisecond}))
