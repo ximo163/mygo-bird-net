@@ -267,7 +267,7 @@ func (a *application) sendDropped(paths []string) {
 func (a *application) sendPaths(fp string, paths []string) {
 	for _, p := range paths {
 		if st, err := os.Stat(p); err == nil && st.IsDir() {
-			a.update(func() { a.toast = "正在发送文件夹…" })
+			// 发送中会出现占位气泡（气泡本身是进度条），无需 toast 打扰。
 			if err := a.hub.SendFolder(fp, p); err != nil {
 				a.update(func() { a.toast = err.Error() })
 				return

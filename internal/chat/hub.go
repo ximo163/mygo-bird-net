@@ -831,26 +831,37 @@ func (h *Hub) SendFolder(fp, dir string) error {
 		}
 		return errors.New(reason)
 	}
-	// 先建目录：空目录里没有文件，必须显式声明才能还原。
-	for _, rel := range dirs {
-		if err := s.write(&proto.Frame{Type: proto.TypeFolder, ID: folderID, FolderAction: "dir", RelPath: rel}); err != nil {
-			return err
-		}
-	}
+	// 预检通过：先给界面一条「传输中」的占位气泡（仅 UI，不落盘），
+	// 让用户立刻看到要发的东西并把气泡当进度条用；完成后按同一 ID
+	// 原位替换成正式消息，失败则替换成失败样式。
+	pending := Msg{ID: folderID, Dir: "out", Kind: "folder", Name: root, Path: dir, Size: total, At: time.Now().Format(time.RFC3339), Pending: true}
+	h.notify(fp, pending)
 
-	var sent int64
-	for _, e := range files {
-		if err := h.sendFolderFile(s, fp, folderID, root, e.full, e.rel, e.size, &sent, total); err != nil {
-			return err
+	err = func() error {
+		// 先建目录：空目录里没有文件，必须显式声明才能还原。
+		for _, rel := range dirs {
+			if err := s.write(&proto.Frame{Type: proto.TypeFolder, ID: folderID, FolderAction: "dir", RelPath: rel}); err != nil {
+				return err
+			}
 		}
-	}
 
-	end := &proto.Frame{Type: proto.TypeFolder, ID: folderID, FolderName: root, FolderAction: "end", TotalSize: total}
-	if err := s.write(end); err != nil {
+		var sent int64
+		for _, e := range files {
+			if err := h.sendFolderFile(s, fp, folderID, root, e.full, e.rel, e.size, &sent, total); err != nil {
+				return err
+			}
+		}
+
+		end := &proto.Frame{Type: proto.TypeFolder, ID: folderID, FolderName: root, FolderAction: "end", TotalSize: total}
+		return s.write(end)
+	}()
+	if err != nil {
+		h.failPending(fp, pending)
 		return err
 	}
 
-	m := Msg{ID: folderID, Dir: "out", Kind: "folder", Name: root, Path: dir, Size: total, At: time.Now().Format(time.RFC3339)}
+	m := pending
+	m.Pending = false
 	h.store.AppendMsg(fp, m)
 	if h.OnMsg != nil {
 		h.OnMsg(MsgEvent{FP: fp, Msg: m})
@@ -982,6 +993,20 @@ func (h *Hub) sendPath(fp, path, name string, st os.FileInfo) error {
 		recordSentFile(h, fp, id, name, path, st.Size())
 		return nil
 	}
+	// 与文件夹一致：先给界面一条「传输中」的占位气泡（仅 UI，不落盘）。
+	pending := Msg{ID: id, Dir: "out", Kind: "file", Name: name, Path: path, Size: st.Size(), At: time.Now().Format(time.RFC3339), Pending: true}
+	h.notify(fp, pending)
+	if err := h.sendFileChunks(s, fp, id, name, path, st, offset); err != nil {
+		h.failPending(fp, pending)
+		return err
+	}
+	recordSentFile(h, fp, id, name, path, st.Size())
+	return nil
+}
+
+// sendFileChunks 分块发送一个文件的主体：打开、续传定位、逐块 write、
+// 最后发 file-end。占位气泡出现后的实际搬运都在这里。
+func (h *Hub) sendFileChunks(s *session, fp, id, name, path string, st os.FileInfo, offset int64) error {
 	f, err := os.Open(path)
 	if err != nil {
 		return err
@@ -1020,11 +1045,7 @@ func (h *Hub) sendPath(fp, path, name string, st os.FileInfo) error {
 			return err
 		}
 	}
-	if err := s.write(&proto.Frame{Type: proto.TypeFileEnd, ID: id, FileName: name}); err != nil {
-		return err
-	}
-	recordSentFile(h, fp, id, name, path, st.Size())
-	return nil
+	return s.write(&proto.Frame{Type: proto.TypeFileEnd, ID: id, FileName: name})
 }
 
 // recordSentFile 给发出（或复用）的文件落一条聊天记录与完成进度。
@@ -1036,6 +1057,24 @@ func recordSentFile(h *Hub, fp, id, name, path string, size int64) {
 	}
 	if h.OnProgress != nil {
 		h.OnProgress(Progress{FP: fp, ID: id, Name: name, Sent: size, Total: size, Dir: "out", Done: true})
+	}
+}
+
+// notify 给界面推一条消息事件。Pending / Failed 的占位消息只走这里，
+// 不落盘——正式记录仍由 AppendMsg 负责。
+func (h *Hub) notify(fp string, m Msg) {
+	if h.OnMsg != nil {
+		h.OnMsg(MsgEvent{FP: fp, Msg: m})
+	}
+}
+
+// failPending 把一条传输中的占位气泡标记为失败（界面换成失败样式），
+// 并结束对应的进度条。不落盘。
+func (h *Hub) failPending(fp string, m Msg) {
+	m.Pending, m.Failed = false, true
+	h.notify(fp, m)
+	if h.OnProgress != nil {
+		h.OnProgress(Progress{FP: fp, ID: m.ID, Name: m.Name, Total: m.Size, Dir: "out", Done: true})
 	}
 }
 

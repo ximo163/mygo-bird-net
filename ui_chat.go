@@ -72,19 +72,15 @@ func (a *application) chatPane(c *ui.Context, p palette) {
 					ui.Text(c, "还没有消息，打个招呼吧；也可以把文件拖进来发送").TextColor(p.faint).FontSize(12.5).Padding(12)
 				}
 			})
-			// 文件传输进度
-			if a.progress != nil {
+			// 文件接收进度：发出的传输已经在气泡上显示进度，这里只留给接收。
+			if a.progress != nil && a.progress.Dir == "in" {
 				pr := *a.progress
 				var ratio float64
 				if pr.Total > 0 {
 					ratio = float64(pr.Sent) / float64(pr.Total)
 				}
 				ui.Row(c.Key("progress")).Transition(reveal).Padding(4, 16).Gap(8).AlignItems(ui.Center).Children(func() {
-					dir := "发送"
-					if pr.Dir == "in" {
-						dir = "接收"
-					}
-					ui.Textf(c, "%s %s %s/%s", dir, pr.Name, fmtSize(pr.Sent), fmtSize(pr.Total)).
+					ui.Textf(c, "接收 %s %s/%s", pr.Name, fmtSize(pr.Sent), fmtSize(pr.Total)).
 						FontSize(11.5).TextColor(p.muted).SingleLine()
 					ui.Progress(c, ratio).Grow(1)
 				})
@@ -153,10 +149,24 @@ func (a *application) sendDraft() {
 
 // msgRow 构建一条消息气泡：发出=强调色，收到=悬停底色，靠边一角收窄。
 // 每天的第一条消息上方放一个圆角日期胶囊（tooltip 风格）。
+// 传输中的发出气泡（文件/文件夹）本身当进度条：背景按已传比例用强调色
+// 从左往右填充（LinearGradient 双色硬停靠点），完成后原位替换成正式气泡。
 func (a *application) msgRow(c *ui.Context, i int, p palette) {
 	m := a.msgs[i].Msg
 	// 与更早一条不在同一天（或这是第一条）时显示日期分隔。
 	showDate := i == 0 || dayKey(a.msgs[i-1].At) != dayKey(m.At)
+	// 传输进度：占位气泡 ID 与当前传输一致时才有比例，否则是排队等待。
+	var ratio float32
+	sending := false
+	if m.Pending && a.progress != nil && a.progress.ID == m.ID && a.progress.Total > 0 {
+		ratio = float32(float64(a.progress.Sent) / float64(a.progress.Total))
+		if ratio < 0 {
+			ratio = 0
+		} else if ratio > 1 {
+			ratio = 1
+		}
+		sending = true
+	}
 	ui.Column(c).Children(func() {
 		if showDate {
 			ui.Row(c).Center().Padding(6, 0, 8, 0).Children(func() {
@@ -169,9 +179,27 @@ func (a *application) msgRow(c *ui.Context, i int, p palette) {
 				ui.Spacer(c)
 			}
 			bubble := ui.Column(c).MaxWidthPercent(78).MaxWidth(560).Padding(8, 12).Gap(2)
-			if m.Dir == "out" {
+			switch {
+			case m.Failed:
+				// 传输失败：淡红底、正常前景色（仅 UI，不落盘）。
+				bubble.Background(p.danger.Alpha(0.18)).TextColor(p.text)
+				if m.Dir == "out" {
+					bubble.Radius(16, 16, 4, 16)
+				} else {
+					bubble.Radius(16, 16, 16, 4)
+				}
+			case m.Pending:
+				// 气泡本身是进度条：底色是半透明强调色，已传部分被
+				// 实色强调色从左往右填满。文字用页面前景色，保证在
+				// 空底与填充两段上都可读。
+				base, fill := p.accent.Alpha(0.32), p.accent
+				bubble.LinearGradient(ui.LinearGradient{
+					Angle: 90,
+					Stops: []ui.GradientStop{{Color: fill, At: ratio}, {Color: base, At: ratio}},
+				}).TextColor(p.text).Radius(16, 16, 4, 16)
+			case m.Dir == "out":
 				bubble.Background(p.accent).Radius(16, 16, 4, 16).TextColor(p.onAccent)
-			} else {
+			default:
 				bubble.Background(p.hover).Radius(16, 16, 16, 4)
 			}
 			// 气泡内的文字可选可复制（拖选 / 双击选中，Ctrl+C 复制）。
@@ -187,10 +215,13 @@ func (a *application) msgRow(c *ui.Context, i int, p palette) {
 			})
 			// 发出气泡用 onAccent（气泡前景色）派生辅助色：它按明暗模式
 			// 自动取深/浅色，在强调色底上始终可读；faint 是为页面底色设计
-			// 的半透明色，叠在绿气泡上会几乎看不见。
+			// 的半透明色，叠在绿气泡上会几乎看不见。占位/失败气泡的底色
+			// 不是强调色实色，改用页面前景色派生。
 			muted := p.muted
-			if m.Dir == "out" {
+			if m.Dir == "out" && !m.Pending && !m.Failed {
 				muted = p.onAccent.Alpha(0.72)
+			} else if m.Pending || m.Failed {
+				muted = p.text.Alpha(0.7)
 			}
 			bubble.Children(func() {
 				switch m.Kind {
@@ -200,33 +231,48 @@ func (a *application) msgRow(c *ui.Context, i int, p palette) {
 						label = "文件夹"
 					}
 					ui.Text(c, m.Name).FontWeight(600)
-					// 发出的消息在时间旁带回执对钩：单钩=已发送，双钩=对方已读。
-					ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
-						ui.Textf(c, "%s · %s · %s", label, fmtSize(m.Size), timeLabel(m.At)).FontSize(11).TextColor(muted)
-					if m.Dir == "out" {
-						readStateIcon(c, m.Read, p.onAccent)
+					switch {
+					case m.Failed:
+						ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
+							ui.Text(c, "发送失败").FontSize(11).TextColor(p.danger)
+						})
+					case m.Pending:
+						status := "等待发送"
+						if sending {
+							status = fmt.Sprintf("发送中 %d%%", int(ratio*100))
+						}
+						ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
+							ui.Textf(c, "%s · %s · %s", label, fmtSize(m.Size), status).FontSize(11).TextColor(muted)
+						})
+					default:
+						// 发出的消息在时间旁带回执对钩：单钩=已发送，双钩=对方已读。
+						ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
+							ui.Textf(c, "%s · %s · %s", label, fmtSize(m.Size), timeLabel(m.At)).FontSize(11).TextColor(muted)
+							if m.Dir == "out" {
+								readStateIcon(c, m.Read, p.onAccent)
+							}
+						})
 					}
-				})
-				if m.Dir == "in" && m.Path != "" {
+					if m.Dir == "in" && m.Path != "" {
 						ui.Text(c, "已保存到 "+m.Path).FontSize(11).TextColor(muted)
+					}
+					// 「打开所在文件夹」收进气泡内部当文字按钮：不再挤在
+					// 气泡外导致对不齐，且写明用途，一眼能懂。
+					if m.Path != "" && !m.Pending && !m.Failed && !a.isMobile {
+						if bubbleTextButton(c.Key(fmt.Sprintf("reveal-%d", a.msgs[i].id)), iconFolderOpen, "打开所在文件夹", muted) {
+							a.revealPath(m.Path)
+						}
 					}
 				default:
 					ui.Text(c, m.Text)
 					ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
 						ui.Text(c, timeLabel(m.At)).FontSize(10).TextColor(muted)
-					if m.Dir == "out" {
-						readStateIcon(c, m.Read, p.onAccent)
-					}
-				})
-			}
-		})
-			// 文件/文件夹消息旁的「打开所在文件夹」：收到和发出的都给
-			// （发出的定位到本机的原文件/原文件夹）。
-			if (m.Kind == "file" || m.Kind == "folder") && m.Path != "" && !a.isMobile {
-				if iconButton(c.Key(fmt.Sprintf("reveal-%d", a.msgs[i].id)), iconFolderOpen, 15, muted, "打开所在文件夹").Clicked() {
-					a.revealPath(m.Path)
+						if m.Dir == "out" && !m.Pending && !m.Failed {
+							readStateIcon(c, m.Read, p.onAccent)
+						}
+					})
 				}
-			}
+			})
 			if m.Dir == "in" {
 				ui.Spacer(c)
 			}
@@ -243,6 +289,23 @@ func (a *application) msgRow(c *ui.Context, i int, p palette) {
 			row.AnimatePose(pose, ui.Snappy)
 		}
 	})
+}
+
+// bubbleTextButton 是气泡内的文字链接按钮（如「打开所在文件夹」）：
+// 图标 + 文字说明用途，悬停浮出软底色。
+func bubbleTextButton(c *ui.Context, icon *ui.SVG, label string, color ui.Color) bool {
+	b := ui.ButtonBase(c).Padding(3, 6).Margin(-1, -6, -1, -6).Gap(5).AlignItems(ui.Center).
+		Radius(6).Label(label).TextColor(color)
+	bg := ui.Transparent
+	if b.Hovered() {
+		bg = ui.RGBA(128, 128, 128, 0.2)
+	}
+	b.Background(b.AnimateColor("bg", bg, ui.Animation{Duration: 120 * time.Millisecond}))
+	b.Children(func() {
+		ui.Icon(c, icon).Size(13, 13)
+		ui.Text(c, label).FontSize(11).SingleLine()
+	})
+	return b.Clicked()
 }
 
 func timeLabel(at string) string {

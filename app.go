@@ -304,7 +304,17 @@ func (a *application) sendReceipts(fp string) {
 }
 
 // appendMsg 把一条消息加入当前聊天（或刷新联系人列表 + 未读计数）。
+// 带同 ID 的消息（传输中占位 → 完成/失败）在原位替换，不重复添加。
 func (a *application) appendMsg(fp string, m chat.Msg) {
+	if m.ID != "" {
+		for i := range a.msgs {
+			if a.msgs[i].ID == m.ID {
+				a.msgs[i].Msg = m
+				a.msgs[i].fresh = false
+				return
+			}
+		}
+	}
 	if fp == a.current {
 		a.msgSeq++
 		a.msgs = append(a.msgs, msgView{Msg: m, id: a.msgSeq, fresh: true})
@@ -312,7 +322,8 @@ func (a *application) appendMsg(fp string, m chat.Msg) {
 		if m.Dir == "in" && m.ID != "" {
 			go a.sendReceipts(fp)
 		}
-	} else {
+	} else if !m.Pending && !m.Failed {
+		// 占位/失败消息不进别的会话的未读计数——正式消息随后会来。
 		a.hub.Store().BumpUnread(fp)
 	}
 	a.refreshContacts()

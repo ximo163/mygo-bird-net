@@ -29,15 +29,17 @@ type ContactInfo struct {
 
 // Msg 是聊天记录里的一条消息。
 type Msg struct {
-	ID   string `json:"id,omitempty"`   // 消息 ID（双方一致，已读回执按它对账）
-	Dir  string `json:"dir"`            // "in" 收到 / "out" 发出
-	Kind string `json:"kind"`           // "text" / "file" / "folder"
-	Text string `json:"text,omitempty"` // kind=text 时的内容
-	Name string `json:"name,omitempty"` // kind=file 时的文件名
-	Path string `json:"path,omitempty"` // kind=file 收到后保存的位置
-	Size int64  `json:"size,omitempty"` // 文件大小
-	At   string `json:"at"`             // RFC3339
-	Read bool   `json:"read,omitempty"` // 发出的消息：对方已读（单对钩→双对钩）
+	ID      string `json:"id,omitempty"`      // 消息 ID（双方一致，已读回执按它对账）
+	Dir     string `json:"dir"`               // "in" 收到 / "out" 发出
+	Kind    string `json:"kind"`              // "text" / "file" / "folder"
+	Text    string `json:"text,omitempty"`    // kind=text 时的内容
+	Name    string `json:"name,omitempty"`    // kind=file 时的文件名
+	Path    string `json:"path,omitempty"`    // kind=file 收到后保存的位置
+	Size    int64  `json:"size,omitempty"`    // 文件大小
+	At      string `json:"at"`                // RFC3339
+	Read    bool   `json:"read,omitempty"`    // 发出的消息：对方已读（单对钩→双对钩）
+	Pending bool   `json:"pending,omitempty"` // 仅 UI：传输中的占位气泡（不落盘，完成后按 ID 原位替换）
+	Failed  bool   `json:"failed,omitempty"`  // 仅 UI：这次传输失败了（不落盘）
 }
 
 // Store 管理本地留存：联系人、聊天记录（每个联系人一个 JSONL 文件）、

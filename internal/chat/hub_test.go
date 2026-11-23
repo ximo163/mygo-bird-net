@@ -1039,3 +1039,70 @@ func TestUnreadCounter(t *testing.T) {
 		t.Fatal("清零未持久化")
 	}
 }
+
+// TestSendPendingEvents 发出的文件/文件夹在预检通过后立即产生一条
+// Pending 占位消息（仅 UI），完成后按同一 ID 发正式消息；占位不落盘。
+func TestSendPendingEvents(t *testing.T) {
+	alice, _ := newTestHub(t)
+	bob, _ := newTestHub(t)
+	port, err := bob.Listen(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := alice.Connect(fmt.Sprintf("127.0.0.1:%d", port), ""); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	waitFor(t, 5*time.Second, func() bool { return bob.IsOnline(alice.Fingerprint()) }, "上线")
+
+	var mu sync.Mutex
+	var events []Msg
+	alice.OnMsg = func(ev MsgEvent) {
+		mu.Lock()
+		defer mu.Unlock()
+		if ev.FP == bob.Fingerprint() {
+			events = append(events, ev.Msg)
+		}
+	}
+
+	src := filepath.Join(t.TempDir(), "待传文件夹")
+	if err := os.MkdirAll(src, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(src, "a.txt"), []byte("data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := alice.SendFolder(bob.Fingerprint(), src); err != nil {
+		t.Fatalf("SendFolder: %v", err)
+	}
+	waitFor(t, 10*time.Second, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(events) >= 2
+	}, "占位与完成消息")
+
+	mu.Lock()
+	defer mu.Unlock()
+	first, last := events[0], events[len(events)-1]
+	if first.ID == "" || first.ID != last.ID {
+		t.Errorf("占位与正式消息 ID 应一致: %q vs %q", first.ID, last.ID)
+	}
+	if !first.Pending || first.Failed {
+		t.Errorf("第一条应是 Pending 占位: %+v", first)
+	}
+	if last.Pending || last.Failed {
+		t.Errorf("最后一条应是正式消息: %+v", last)
+	}
+	if last.Kind != "folder" || last.Name != "待传文件夹" {
+		t.Errorf("正式消息应是文件夹: %+v", last)
+	}
+	// 占位不落盘：发送方历史里只有一个正式记录。
+	n := 0
+	for _, m := range alice.Store().History(bob.Fingerprint(), 50) {
+		if m.Kind == "folder" {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Errorf("发送方历史应有 1 条文件夹记录，实际 %d", n)
+	}
+}

@@ -364,3 +364,59 @@ func TestBubbleContextMenuCopy(t *testing.T) {
 		t.Errorf("文件消息应复制路径，实际 %q", got)
 	}
 }
+
+// TestFolderPendingBubble 发送文件夹时立即出现占位气泡：排队显示「等待
+// 发送」，传输中气泡自身显示进度（发送中 N%），完成后按 ID 原位替换成
+// 正式气泡（不重复）；失败时显示「发送失败」。
+func TestFolderPendingBubble(t *testing.T) {
+	dir := t.TempDir()
+	hub, err := chat.NewHub(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(hub.StopListen)
+	a := &application{hub: hub, isMobile: false}
+	fp := "ab" + strings.Repeat("0", 62)
+	a.current = fp
+	tt := ui.NewTester(a.view, 800, 600)
+
+	pending := chat.Msg{ID: "folder-1", Dir: "out", Kind: "folder", Name: "项目资料",
+		Path: `D:/x/项目资料`, Size: 3000, At: "2026-11-23T14:00:00+08:00", Pending: true}
+	a.appendMsg(fp, pending)
+	tt.Frame()
+	if !tt.HasText("等待发送") {
+		t.Errorf("占位气泡应显示「等待发送」，实际 %q", tt.Texts())
+	}
+
+	// 传输进行中：气泡本身显示进度。
+	a.progress = &chat.Progress{FP: fp, ID: "folder-1", Name: "项目资料", Sent: 1500, Total: 3000, Dir: "out"}
+	tt.Frame()
+	if !tt.HasText("发送中 50%") {
+		t.Errorf("传输中应显示「发送中 50%%」，实际 %q", tt.Texts())
+	}
+
+	// 完成：原位替换成正式气泡，不重复、无进度字样。
+	final := pending
+	final.Pending = false
+	before := len(a.msgs)
+	a.appendMsg(fp, final)
+	tt.Frame()
+	if len(a.msgs) != before {
+		t.Errorf("完成消息应原位替换而非新增: %d -> %d", before, len(a.msgs))
+	}
+	if tt.HasText("发送中 50%") || tt.HasText("等待发送") {
+		t.Error("完成后不应再显示进度字样")
+	}
+	if !tt.HasText("打开所在文件夹") {
+		t.Error("完成的文件夹气泡内应有「打开所在文件夹」按钮")
+	}
+
+	// 失败：占位气泡换成「发送失败」样式。
+	fail := pending
+	fail.Failed = true
+	a.appendMsg(fp, fail)
+	tt.Frame()
+	if !tt.HasText("发送失败") {
+		t.Errorf("失败后应显示「发送失败」，实际 %q", tt.Texts())
+	}
+}

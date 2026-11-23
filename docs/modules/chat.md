@@ -66,6 +66,8 @@ BirdNet 的业务核心：`Hub` 管连接与会话，`Store` 管持久化。本�
 
 `prepareSend` 是两种发送共用的预检：收到 `probe`（对端已有同名）时比对 sha256——整文件一致就发 `file-skip` 复用；续传模式下前缀一致则发 `file-resume(offset)` 从断点补；都不一致则从头发。`reject` 直接返回错误，整包收手。
 
+**占位消息（传输中气泡）**：`SendFolder` / `sendPath` 在预检通过后立刻回调 `OnMsg` 一条 `Pending=true` 的占位消息（仅 UI，不落盘），完成时按同一 ID 回调正式消息并 `AppendMsg` 落盘，中途失败则回调 `Failed=true`（同样不落盘）并结束进度。界面层按消息 ID 原位替换，气泡即进度条。
+
 进度回调 `OnProgress(dir, name, sent, total)` 发送方/接收方都有，300ms 节流；复用与续传跳过的字节也计入，进度能走到 100%。
 
 ### 接收
