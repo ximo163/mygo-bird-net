@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -88,6 +89,11 @@ type Hub struct {
 	outMu       sync.Mutex
 	outConn     net.Conn
 	outCanceled bool
+
+	// 后台自动重连：对方下线再上线后恢复会话。
+	reconnectMu   sync.Mutex
+	reconnecting  map[string]bool // 正在重连中的指纹，防止同一联系人并发重连
+	reconnectStop chan struct{}   // 非 nil 表示重连循环在运行
 }
 
 // CancelConnect 取消正在进行中的出站连接（等待对方同意时用户点「取消」）。
@@ -141,9 +147,10 @@ func NewHub(dataDir string) (*Hub, error) {
 		store:      store,
 		name:       id.DeviceName,
 		platform:   runtime.GOOS,
-		sessions:   map[string]*session{},
-		pending:    map[string]*inbound{},
-		acceptDone: make(chan struct{}),
+		sessions:    map[string]*session{},
+		pending:     map[string]*inbound{},
+		reconnecting: map[string]bool{},
+		acceptDone:  make(chan struct{}),
 	}
 	// 清理历史上自连产生的「自己」联系人（指纹等于本机）。
 	for _, c := range store.ListContacts() {
@@ -315,8 +322,8 @@ func (h *Hub) Respond(id string, allow bool) error {
 	_ = req.tls.SetDeadline(time.Time{})
 	s := newSession(h, req.tls, req.hello.FP, req.hello.Name)
 	s.r = bufio.NewReaderSize(req.tls, 1<<16)
-	// 回发自己的 hello，完成双向握手。
-	me := &proto.Frame{Type: proto.TypeHello, Name: h.Name(), FP: h.id.Fingerprint, Platform: h.platform}
+	// 回发自己的 hello，完成双向握手（带上监听端口，方便对方日后重连）。
+	me := &proto.Frame{Type: proto.TypeHello, Name: h.Name(), FP: h.id.Fingerprint, Platform: h.platform, Port: h.Listening()}
 	if err := s.write(me); err != nil {
 		_ = req.tls.Close()
 		return err
@@ -326,10 +333,11 @@ func (h *Hub) Respond(id string, allow bool) error {
 	}
 	s.start()
 	// 同意方也保存联系人，否则对方不会出现在自己的好友列表里。
-	// 远端地址是对方的临时拨号端口，只保留 IP 部分。
+	// 远端的拨号端口是临时的，但对方在 hello 里报了真正的监听端口，
+	// 用它拼出可重连的 ip:port；老版本对端没报端口时退回只留 IP。
 	c := Contact{FP: req.hello.FP, Name: req.hello.Name}
 	if host, _, err := net.SplitHostPort(req.tls.RemoteAddr().String()); err == nil {
-		c.Addr = host
+		c.Addr = peerAddr(host, req.hello.Port)
 	}
 	for _, old := range h.store.ListContacts() {
 		if old.FP == c.FP {
@@ -344,9 +352,24 @@ func (h *Hub) Respond(id string, allow bool) error {
 
 // ---- 拨号 ----
 
+// peerAddr 用对端 IP 与它在 hello 里报告的监听端口拼出可重连地址。
+// port<=0（老版本对端没报端口）时退回只留 IP，兼容旧联系人数据。
+func peerAddr(host string, port int) string {
+	if port > 0 {
+		return net.JoinHostPort(host, strconv.Itoa(port))
+	}
+	return host
+}
+
 // Connect 主动连接 ip:port。expectFP 非空时校验对方指纹（扫码连接时用）。
-// 成功返回对端信息。
+// 成功返回对端信息。等待对方同意不设超时，由用户主动取消。
 func (h *Hub) Connect(addr string, expectFP string) (Contact, error) {
+	return h.connect(addr, expectFP, 0)
+}
+
+// connect 是 Connect 与后台重连共用的实现。consentTimeout>0 时限制
+// 「等待对方同意」的最长时间（后台重连用，避免永久挂起）；为 0 时不超时。
+func (h *Hub) connect(addr string, expectFP string, consentTimeout time.Duration) (Contact, error) {
 	if !strings.Contains(addr, ":") {
 		return Contact{}, errors.New("地址格式应为 ip:端口")
 	}
@@ -354,34 +377,44 @@ func (h *Hub) Connect(addr string, expectFP string) (Contact, error) {
 	if err != nil {
 		return Contact{}, fmt.Errorf("无法连接 %s: %w", addr, err)
 	}
-	h.beginOutbound(raw)
-	defer h.endOutbound()
+	// 只有手动连接才登记为可取消出站；后台重连不占用它，
+	// 否则会顶掉「等待对方同意」弹窗的取消目标。
+	manual := consentTimeout == 0
+	if manual {
+		h.beginOutbound(raw)
+		defer h.endOutbound()
+	}
+	canceled := func() bool { return manual && h.outboundCanceled() }
 	tlsConn := tls.Client(raw, h.id.TLSConfig(expectFP, false))
 	// TCP 已通，握手和发送 hello 限时 30 秒。
 	_ = tlsConn.SetDeadline(time.Now().Add(30 * time.Second))
 	if err := tlsConn.Handshake(); err != nil {
 		_ = raw.Close()
-		if h.outboundCanceled() {
+		if canceled() {
 			return Contact{}, errCanceled
 		}
 		return Contact{}, fmt.Errorf("加密握手失败: %w", err)
 	}
 	// 发送自己的 hello，再读对方的。
-	me := &proto.Frame{Type: proto.TypeHello, Name: h.Name(), FP: h.id.Fingerprint, Platform: h.platform}
+	me := &proto.Frame{Type: proto.TypeHello, Name: h.Name(), FP: h.id.Fingerprint, Platform: h.platform, Port: h.Listening()}
 	if err := proto.Write(tlsConn, me); err != nil {
 		_ = tlsConn.Close()
-		if h.outboundCanceled() {
+		if canceled() {
 			return Contact{}, errCanceled
 		}
 		return Contact{}, err
 	}
 	r := bufio.NewReaderSize(tlsConn, 1<<16)
-	// 等待对方同意：不设超时，由用户主动取消。
-	_ = tlsConn.SetDeadline(time.Time{})
+	// 等待对方同意：手动连接不设超时（由用户主动取消）；后台重连设短超时。
+	if consentTimeout > 0 {
+		_ = tlsConn.SetDeadline(time.Now().Add(consentTimeout))
+	} else {
+		_ = tlsConn.SetDeadline(time.Time{})
+	}
 	hello, err := proto.Read(r)
 	if err != nil {
 		_ = tlsConn.Close()
-		if h.outboundCanceled() {
+		if canceled() {
 			return Contact{}, errCanceled
 		}
 		return Contact{}, errors.New("对方没有完成握手")
@@ -403,6 +436,14 @@ func (h *Hub) Connect(addr string, expectFP string) (Contact, error) {
 	s.start()
 
 	c := Contact{FP: hello.FP, Name: hello.Name, Addr: addr}
+	// 拨号地址就是对方的监听地址（来自二维码），已是完整 ip:port；
+	// 若对方报了监听端口则以「实际连上的 IP + 该端口」为准，更可靠。
+	if host, _, err := net.SplitHostPort(tlsConn.RemoteAddr().String()); err == nil {
+		c.Addr = peerAddr(host, hello.Port)
+		if hello.Port <= 0 {
+			c.Addr = addr // 老版本对端没报端口，保留拨号时的完整地址
+		}
+	}
 	// 已有联系人则只更新地址。
 	found := false
 	for _, old := range h.store.ListContacts() {
@@ -431,14 +472,16 @@ func (h *Hub) registerSession(s *session) bool {
 	return true
 }
 
-// removeSession 仅当 map 里仍是这个会话时才移除。
+// removeSession 仅当 map 里仍是这个会话时才移除并上报离线。
+// 被新连接顶掉的旧会话清理时不能上报离线，否则界面会误显示离线。
 func (h *Hub) removeSession(s *session) {
 	h.mu.Lock()
-	if h.sessions[s.fp] == s {
+	current := h.sessions[s.fp] == s
+	if current {
 		delete(h.sessions, s.fp)
 	}
 	h.mu.Unlock()
-	if h.OnConnState != nil {
+	if current && h.OnConnState != nil {
 		h.OnConnState(ConnState{FP: s.fp, Name: s.name, Online: false})
 	}
 }
@@ -469,6 +512,83 @@ func (h *Hub) Disconnect(fp string) {
 	h.mu.Unlock()
 	if s != nil {
 		s.closeConn()
+	}
+}
+
+// ---- 自动重连 ----
+
+// DefaultReconnectInterval 是自动重连的默认重试间隔。
+const DefaultReconnectInterval = 4 * time.Second
+
+// reconnectConsentTimeout 是后台重连等待对方同意的超时。已是好友会秒同意，
+// 这个上限只用于对方把我们删了、迟迟不应答时避免 goroutine 永久挂起。
+const reconnectConsentTimeout = 8 * time.Second
+
+// StartAutoReconnect 启动后台自动重连：定时检查通讯录里离线的联系人，
+// 用保存的 ip:port 尝试重建会话。对方在线时（且已是好友会自动同意），
+// 会话恢复并触发 OnConnState(true)，界面随即显示在线、可发消息。
+// 重复调用无副作用。
+func (h *Hub) StartAutoReconnect(interval time.Duration) {
+	if interval <= 0 {
+		interval = DefaultReconnectInterval
+	}
+	h.reconnectMu.Lock()
+	if h.reconnectStop != nil {
+		h.reconnectMu.Unlock()
+		return
+	}
+	stop := make(chan struct{})
+	h.reconnectStop = stop
+	h.reconnectMu.Unlock()
+
+	go func() {
+		t := time.NewTicker(interval)
+		defer t.Stop()
+		h.tryReconnect() // 立即尝试一次，不必等第一个间隔
+		for {
+			select {
+			case <-stop:
+				return
+			case <-t.C:
+				h.tryReconnect()
+			}
+		}
+	}()
+}
+
+// StopAutoReconnect 停止后台自动重连。
+func (h *Hub) StopAutoReconnect() {
+	h.reconnectMu.Lock()
+	stop := h.reconnectStop
+	h.reconnectStop = nil
+	h.reconnectMu.Unlock()
+	if stop != nil {
+		close(stop)
+	}
+}
+
+// tryReconnect 对所有离线联系人各发起一次重连尝试，同一指纹同时只跑一个。
+func (h *Hub) tryReconnect() {
+	for _, ct := range h.store.ListContacts() {
+		if ct.Addr == "" || h.IsOnline(ct.FP) {
+			continue
+		}
+		h.reconnectMu.Lock()
+		if h.reconnecting[ct.FP] {
+			h.reconnectMu.Unlock()
+			continue
+		}
+		h.reconnecting[ct.FP] = true
+		h.reconnectMu.Unlock()
+
+		go func(fp, addr string) {
+			defer func() {
+				h.reconnectMu.Lock()
+				delete(h.reconnecting, fp)
+				h.reconnectMu.Unlock()
+			}()
+			_, _ = h.connect(addr, fp, reconnectConsentTimeout)
+		}(ct.FP, ct.Addr)
 	}
 }
 

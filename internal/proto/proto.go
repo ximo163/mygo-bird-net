@@ -36,6 +36,7 @@ type Frame struct {
 	Name     string `json:"name,omitempty"`     // hello：对方昵称
 	FP       string `json:"fp,omitempty"`       // hello：对方指纹
 	Platform string `json:"platform,omitempty"` // hello：windows / android / ...
+	Port     int    `json:"port,omitempty"`     // hello：对方的监听端口（断线重连用）
 	Text     string `json:"text,omitempty"`
 	FileName string `json:"fileName,omitempty"`
 	FileSize int64  `json:"fileSize,omitempty"`

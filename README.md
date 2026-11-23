@@ -102,7 +102,7 @@ mygo-bird-net/
 
 | Type | 方向 | 含义 |
 |---|---|---|
-| `hello` | 双向 | 握手自报：Name / FP / Platform |
+| `hello` | 双向 | 握手自报：Name / FP / Platform / Port（监听端口，供重连） |
 | `rename` | → 对端 | 本机改了设备名，对方更新联系人 Name（不动备注） |
 | `text` | → 对端 | 文本消息 |
 | `file-offer` | → 对端 | 文件预告：ID / FileName / FileSize |
@@ -121,6 +121,7 @@ mygo-bird-net/
 - **禁止自连**：入站发现对端指纹 == 本机 → 回 `bye`；出站收到 `bye` 或本机指纹 → 报「不能添加自己」；启动时清理历史自连联系人
 - 发送：`SendText`；`SendFile`（文件直接发）；`SendFolder`（打包 zip——`zipDir` 递归打包、跳过符号链接，复用文件帧协议）；发送方/接收方都有 300ms 节流的进度回调
 - 会话：每对端一个 `session`（读循环 + ping 循环 + 写锁），新连接替换旧连接
+- **断线自动重连**：hello 交换监听端口存成可重连 `ip:port`；`StartAutoReconnect` 后台每 4s 对离线好友重试，已是好友自动同意、无弹窗，恢复后即显示在线可发消息
 
 **Store**（`store.go`）：
 

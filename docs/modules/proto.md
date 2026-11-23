@@ -11,6 +11,7 @@ type Frame struct {
     Name     string `json:"name,omitempty"`      // hello: 设备名 / rename: 新名字 / file: 文件名
     FP       string `json:"fp,omitempty"`        // hello: 本机指纹
     Platform string `json:"platform,omitempty"`  // hello: GOOS
+    Port     int    `json:"port,omitempty"`      // hello: 本机监听端口（断线重连用）
     Text     string `json:"text,omitempty"`      // text: 消息内容
     FileName string `json:"fileName,omitempty"`  // file-offer: 文件名
     FileSize int64  `json:"fileSize,omitempty"`  // file-offer: 字节数
@@ -23,7 +24,7 @@ type Frame struct {
 
 | Type | 方向 | 含义 | 关键字段 |
 |---|---|---|---|
-| `hello` | 双向 | 握手自报家门（同意后双向各发一次） | Name / FP / Platform |
+| `hello` | 双向 | 握手自报家门（同意后双向各发一次） | Name / FP / Platform / Port |
 | `rename` | → 对端 | 本机改了设备名，对方更新联系人 Name（不动备注） | Name |
 | `text` | → 对端 | 文本消息 | Text |
 | `file-offer` | → 对端 | 文件预告，接收方据此预创建下载文件 | ID / FileName / FileSize |

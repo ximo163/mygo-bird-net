@@ -41,6 +41,13 @@ BirdNet 的业务核心：`Hub` 管连接与会话，`Store` 管持久化。本�
 - 在线判定：30s 保活 ping，90s 无帧判离线（`IsOnline` / `OnlineFPs`）
 - `Disconnect(fp)` 主动断开
 
+### 自动重连
+
+- 握手 hello 交换 `Port`（监听端口）；保存联系人时用「对端 IP + 该端口」得到可重连 `ip:port`，老版本对端退回只存 IP / 拨号地址
+- `StartAutoReconnect(interval)` / `StopAutoReconnect()`：后台定时（默认 4s）对离线联系人用保存地址重新拨号，已是好友自动同意、无弹窗
+- 同一指纹并发只跑一个重连；等待同意 8s 超时；后台重连不占用 `CancelConnect` 的目标，且传 `expectFP` 做指纹钉扎
+- 应用层在 `run()` 监听成功后调用 `StartAutoReconnect`
+
 ### 发送
 
 | API | 说明 |

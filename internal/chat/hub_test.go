@@ -7,9 +7,11 @@ import (
 	"crypto/rand"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -129,6 +131,46 @@ func TestFingerprintMismatch(t *testing.T) {
 	wrongBytes[0] ^= 0xff
 	if _, err := alice.Connect(fmt.Sprintf("127.0.0.1:%d", port), string(wrongBytes)); err == nil {
 		t.Fatal("指纹不匹配的连接竟然成功了")
+	}
+}
+
+// TestStaleSessionCleanupNoFalseOffline 旧会话被新连接顶掉后，其清理不应
+// 上报离线（否则交叉重连时界面会从在线误翻回离线）。
+func TestStaleSessionCleanupNoFalseOffline(t *testing.T) {
+	alice, _ := newTestHub(t)
+	bob, _ := newTestHub(t)
+	port, err := bob.Listen(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	offline := 0
+	bob.OnConnState = func(st ConnState) {
+		if !st.Online {
+			mu.Lock()
+			offline++
+			mu.Unlock()
+		}
+	}
+
+	if _, err := alice.Connect(fmt.Sprintf("127.0.0.1:%d", port), bob.Fingerprint()); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 5*time.Second, func() bool { return bob.IsOnline(alice.Fingerprint()) }, "首次上线")
+
+	// 用第二条连接顶掉旧会话；旧会话的 readLoop 退出时不应上报离线。
+	if _, err := alice.Connect(fmt.Sprintf("127.0.0.1:%d", port), bob.Fingerprint()); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 5*time.Second, func() bool { return bob.IsOnline(alice.Fingerprint()) }, "顶掉后仍应在线")
+	time.Sleep(400 * time.Millisecond) // 等旧会话清理跑完
+
+	mu.Lock()
+	got := offline
+	mu.Unlock()
+	if got != 0 {
+		t.Fatalf("旧会话清理不应上报离线，实际上报 %d 次", got)
 	}
 }
 
@@ -342,6 +384,79 @@ func TestKnownContactAutoAccept(t *testing.T) {
 	time.Sleep(200 * time.Millisecond) // 给可能误发的请求留时间
 	if prompts != 0 {
 		t.Fatalf("已是好友不应再弹同意请求，弹了 %d 次", prompts)
+	}
+}
+
+// TestAutoReconnectAfterPeerRestart 复现用户场景：对方下线（进程重启）后重新上线，
+// 本机应通过自动重连恢复会话、显示在线并能发消息，且不再弹同意请求。
+func TestAutoReconnectAfterPeerRestart(t *testing.T) {
+	alice, _ := newTestHub(t)
+	bob, bobDir := newTestHub(t)
+	bobPort, err := bob.Listen(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 首次配对：Alice 拨号 Bob，双方保存好友。
+	if _, err := alice.Connect(fmt.Sprintf("127.0.0.1:%d", bobPort), bob.Fingerprint()); err != nil {
+		t.Fatalf("首次连接失败: %v", err)
+	}
+	waitFor(t, 5*time.Second, func() bool { return alice.IsOnline(bob.Fingerprint()) }, "Alice 首次上线")
+
+	// 验证 hello 交换了监听端口：双方通讯录都保存了带端口的可重连地址。
+	for _, c := range alice.Store().ListContacts() {
+		if c.FP == bob.Fingerprint() && c.Addr != net.JoinHostPort("127.0.0.1", fmt.Sprint(bobPort)) {
+			t.Fatalf("Alice 保存的 Bob 地址应带监听端口，实际 %q", c.Addr)
+		}
+	}
+	for _, c := range bob.Store().ListContacts() {
+		if c.FP == alice.Fingerprint() && c.Addr == "" {
+			t.Fatal("Bob 未保存 Alice 地址")
+		}
+	}
+
+	// 模拟 Bob 进程退出：停监听 + 断开，Alice 侧应转为离线。
+	bob.StopListen()
+	bob.Disconnect(alice.Fingerprint())
+	waitFor(t, 5*time.Second, func() bool { return !alice.IsOnline(bob.Fingerprint()) }, "Alice 未见 Bob 离线")
+
+	// 模拟 Bob 用同一身份目录重启（指纹与好友关系都在），重新监听同一端口。
+	bob2, err := NewHub(bobDir)
+	if err != nil {
+		t.Fatalf("Bob 重启失败: %v", err)
+	}
+	bob2.ConsentHook = nil // 走真实流程：已是好友应自动同意
+	prompts := 0
+	bob2.OnPairRequest = func(req PairRequest) { prompts++ }
+	defer bob2.StopListen()
+	if _, err := bob2.Listen(bobPort); err != nil {
+		t.Fatalf("Bob 重启后监听失败: %v", err)
+	}
+
+	// Alice 开启自动重连（无需用户重新扫码输地址）。
+	alice.StartAutoReconnect(150 * time.Millisecond)
+	defer alice.StopAutoReconnect()
+
+	waitFor(t, 10*time.Second, func() bool {
+		return alice.IsOnline(bob.Fingerprint()) && bob2.IsOnline(alice.Fingerprint())
+	}, "自动重连后双方未恢复在线")
+
+	// 重连后能正常发消息。
+	if _, err := alice.SendText(bob.Fingerprint(), "重连后依然可达"); err != nil {
+		t.Fatalf("重连后 SendText 失败: %v", err)
+	}
+	waitFor(t, 5*time.Second, func() bool {
+		for _, m := range bob2.Store().History(alice.Fingerprint(), 10) {
+			if m.Dir == "in" && m.Text == "重连后依然可达" {
+				return true
+			}
+		}
+		return false
+	}, "Bob 重启后未收到重连消息")
+
+	time.Sleep(200 * time.Millisecond)
+	if prompts != 0 {
+		t.Fatalf("已是好友重连不应弹同意请求，弹了 %d 次", prompts)
 	}
 }
 

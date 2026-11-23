@@ -346,6 +346,8 @@ func run() {
 		if _, err := hub.Listen(DefaultPort); err != nil {
 			_, _ = hub.Listen(0)
 		}
+		// 开启自动重连：好友下线再上线后自动恢复会话，无需重新扫码输地址。
+		hub.StartAutoReconnect(chat.DefaultReconnectInterval)
 		// 本机 IP 缓存的后台定时刷新（视图每帧只读缓存，避免逐帧系统调用）。
 		a.refreshIPsInBackground()
 	})
