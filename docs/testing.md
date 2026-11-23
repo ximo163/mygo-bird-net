@@ -39,6 +39,8 @@
 | `TestFileRowReveal` | 文件气泡显示「打开所在文件夹」、发送文件夹入口存在、消息区可接收拖放 |
 | `TestDropWithoutContact` | 未选联系人时拖放不崩溃（`Tester.DropFiles` headless 模拟） |
 | `TestFocusAfterEnterSend` | 聚焦输入框 → 输入 → 回车发送 → 再输入，断言焦点仍在（输入元素不重建） |
+| `TestAnimatedModalsRender` | 全部弹窗能渲染、同名弹窗三个按钮点击能回话 |
+| `TestModalEntranceAnimation` | 弹窗入场动画**确实在播**：打开后 `Tester.Advance(60ms)` 前后比对 `Image().Pix` 像素必须变化，收敛后弹窗仍在（挡住「写了动画但被框架跳过」的假实现） |
 | QR 相关（main_qr_test.go） | `parseQR` 解析、`firewallCommand` 命令生成 |
 
 ## 冒烟测试（手动）

@@ -86,7 +86,9 @@ main 包是唯一的非 internal 包，承担**全部界面职责**：状态容�
 | 连接请求 | 入站同意弹窗（同意/拒绝）；出站等待同意弹窗（可取消） |
 | 同名询问 | 收到同名文件/文件夹时让用户选：覆盖复用 / 断点续传 / 新尾缀存放；关掉弹窗按另存处理 |
 
-所有弹窗统一走 `animatedModal`（`ui.DialogBase` + `ElementTransition`，缩放淡入/淡出），添加好友的两个 tab 切换也有横向滑入；`conflictMu` 串行化同名询问，避免多人同时传文件时弹窗互相顶掉。
+所有弹窗统一走 `animatedModal`（`ui.DialogBase`）：面板用 `ui.Local` + `AnimatePose` 一次性入场（缩放 0.94 + 上浮 8px + 淡入），遮罩用挂在 backdrop 上的 `ElementTransition` 整体淡入淡出（退场 ghost 连同面板一起播）；添加好友的两个 tab 切换用 `enterFromX` 横向滑入。`conflictMu` 串行化同名询问，避免多人同时传文件时弹窗互相顶掉。
+
+> ⚠️ 不要在 panel 上直接挂 `ElementTransition{Enter/Exit}` —— mygo v0.10 会因父节点同帧新建而跳过，实际硬切（详见[实现约定](../conventions.md)的 Transition 陷阱）。
 
 ## ui_kit.go —— 组件库与调色板
 
@@ -94,7 +96,10 @@ main 包是唯一的非 internal 包，承担**全部界面职责**：状态容�
 - `useAccent`：绿色强调色系统（基础色 + 悬停态 + 按压态，`AnimateColor` 120ms）
 - `iconButton`：图标按钮，悬停浮起 + 按压缩放动画
 - `pillButton`：胶囊按钮
-- `reveal`：共享的 `ElementTransition`（Collapse 语义），弹窗内容出现/消失过渡
+- `reveal`：共享的 `ElementTransition`（Collapse 语义），同帧新建子树里的内容出现/消失（连接中提示、错误条等）
+- `modalBackdrop`：弹窗遮罩的淡入淡出过渡，挂在 backdrop（overlay 直接子节点）上
+- `animatedModal`：带入场/退场动画的弹窗包装；面板用 `ui.Local` + `AnimatePose` 一次性入场
+- `enterFromX`：内容块横向滑入（tab 切换），同样用一次性姿态
 - `topBarHeight = 40`：自绘顶栏高度常量
 
 ## icons.go —— 图标集

@@ -38,7 +38,7 @@ func (a *application) modals(c *ui.Context) {
 			}
 		})
 		// tab 切换带一点横向位移，避免内容硬切。
-		ui.Box(c.Key("add-tab-" + strconv.FormatBool(a.addScan))).Transition(modalTabSwap).Children(func() {
+		enterFromX(c, ui.Box(c.Key("add-tab-"+strconv.FormatBool(a.addScan))), 12).Children(func() {
 			if a.addScan {
 				a.scanTab(c, p)
 			} else {

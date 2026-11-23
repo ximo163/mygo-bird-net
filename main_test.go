@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"strings"
 	"testing"
 	"time"
@@ -200,5 +201,43 @@ func TestAnimatedModalsRender(t *testing.T) {
 		}
 	default:
 		t.Error("点击后没有回话")
+	}
+}
+
+// TestModalEntranceAnimation 验证弹窗打开时确实在播动画，而不只是渲染出来。
+// 面板从 Y+8/缩放 0.94/半透明 起步，Snappy 弹簧把它拉回原位，因此推进时间
+// 前后画面像素必然不同；动画收敛后再推进，画面应稳定。这样能挡住「写了动画
+// 代码但框架判定跳过、实际硬切」的回归（mygo v0.10 的 Transition 有此坑）。
+func TestModalEntranceAnimation(t *testing.T) {
+	dir := t.TempDir()
+	hub, err := chat.NewHub(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(hub.StopListen)
+	a := &application{hub: hub}
+	a.showSettings = true
+	a.nick = hub.Name()
+	a.port = "27950"
+	tt := ui.NewTester(a.view, 900, 700)
+
+	if !tt.HasText("设置") {
+		t.Fatalf("设置弹窗未渲染，texts = %q", tt.Texts())
+	}
+	// 首帧画面（面板还在起始姿态）。
+	first := append([]byte(nil), tt.Image().Pix...)
+
+	// 推进到动画中途：位置/透明度在变，像素应不同。
+	tt.Advance(60 * time.Millisecond)
+
+	mid := append([]byte(nil), tt.Image().Pix...)
+	if bytes.Equal(first, mid) {
+		t.Error("面板打开后 60ms 画面像素未变化：入场动画没有播")
+	}
+
+	// 再推进到动画收敛，确认面板仍在（不因动画中途被移除）。
+	tt.Advance(500 * time.Millisecond)
+	if !tt.HasText("设置") {
+		t.Error("动画结束后设置弹窗不见了")
 	}
 }

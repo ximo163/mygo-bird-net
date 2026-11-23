@@ -75,27 +75,26 @@ var reveal = ui.ElementTransition{
 	Exit:      &ui.Motion{Collapse: true},
 }
 
-// modalTransition 是弹窗的缩放淡入过渡（参照 mygo-music 的 DialogBase +
-// ElementTransition 配方）；modalTabSwap 用于弹窗里切换 tab 的内容。
-var modalTransition = ui.ElementTransition{
+// modalBackdrop 让遮罩连同面板整体淡入淡出。backdrop 是 overlay 的直接
+// 子节点，享有框架对 overlay 的 Enter/Exit 特例：退场的 ghost 会连同子树
+// （面板）一起播放，不必延迟 open=false 也能有平滑退场。
+//
+// 注意 mygo v0.10 的 Transition 要求「元素本帧新生、且父节点上一帧就在」，
+// 而 DialogBase 的 panel 父节点（backdrop）与它同帧新建，挂在 panel 上的
+// Enter/Exit 会被跳过——这就是之前弹窗硬切的根因。
+var modalBackdrop = ui.ElementTransition{
 	Animation: &ui.Snappy,
-	Enter:     &ui.Motion{Scale: 0.94, Y: 8},
-	Exit:      &ui.Motion{Scale: 0.97, Y: 4},
+	Enter:     &ui.Motion{Opacity: 0},
+	Exit:      &ui.Motion{Opacity: 0, Scale: 0.98},
 }
 
-var modalTabSwap = ui.ElementTransition{
-	Animation: &ui.Snappy,
-	Enter:     &ui.Motion{X: 12},
-	Exit:      &ui.Motion{X: -12},
-}
-
-// animatedModal 与 ui.Modal 外观一致，但面板带入场/退场动画，解决
-// 「设置 / 二维码 / 添加好友」点开时硬切没有过渡的问题。
+// animatedModal 与 ui.Modal 外观一致，但打开时面板缩放上浮淡入、关闭时
+// 随遮罩整体淡出，解决「设置 / 二维码 / 添加好友」硬切没有过渡的问题。
 func (a *application) animatedModal(c *ui.Context, key string, open *bool, fn func()) {
 	t := c.Theme()
 	// 固定 key：弹窗按打开顺序切换时，过渡状态才不会串到别的弹窗上。
 	ui.DialogBase(c.Key(key), open, func(backdrop, panel ui.Element) {
-		backdrop.Background(ui.RGBA(0, 0, 0, 0.4))
+		backdrop.Background(ui.RGBA(0, 0, 0, 0.4)).Transition(modalBackdrop)
 		w, h := 1020, 700
 		if a.win != nil {
 			w, h = a.win.ContentSize()
@@ -103,10 +102,34 @@ func (a *application) animatedModal(c *ui.Context, key string, open *bool, fn fu
 		panel.Padding(t.Space(5)).Gap(t.Space(3)).Radius(t.Space(2.5)).
 			Background(t.Background).
 			MaxWidth(float32(w)-t.Space(10)).MaxHeight(float32(h)-t.Space(10)).
-			Shadow(0, 10, 30, 0, ui.RGBA(0, 0, 0, 0.3)).
-			Transition(modalTransition)
+			Shadow(0, 10, 30, 0, ui.RGBA(0, 0, 0, 0.3))
+
+		// 面板入场用 mygo 官方的 flyout 配方（AnimatePose 一次性姿态）：
+		// 首帧摆起始姿态并请求下一帧，次帧归位，弹簧从起始过渡到原位。
+		// ui.Local 绑在 panel 上；弹窗关闭后面板节点销毁，下次打开状态
+		// 自然重置，入场每次都会重播。
+		entered := ui.Local(panel, "modal-entered", func() bool { return false })
+		pose := ui.Pose{}
+		if !*entered {
+			pose, *entered = ui.Pose{Y: 8, Scale: 0.94, Fade: 0.5}, true
+			c.Invalidate()
+		}
+		panel.AnimatePose(pose, ui.Snappy)
+
 		fn()
 	})
+}
+
+// enterFromX 给弹窗里的新内容块做横向滑入（tab 切换）。元素换新 key 时
+// 状态自然重置，所以每次切换都会重播；同样用一次性姿态而非 Transition。
+func enterFromX(c *ui.Context, e ui.Element, x float32) ui.Element {
+	entered := ui.Local(e, "enter-from-x", func() bool { return false })
+	pose := ui.Pose{}
+	if !*entered {
+		pose, *entered = ui.Pose{X: x}, true
+		c.Invalidate()
+	}
+	return e.AnimatePose(pose, ui.Snappy)
 }
 
 // iconButton 是无边框图标按钮：悬停时浮出一圈软底色，按下微微缩一下
