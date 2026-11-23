@@ -311,6 +311,9 @@ func (a *application) saveSettings() {
 	if name := strings.TrimSpace(a.nick); name != "" {
 		a.hub.SetName(name)
 	}
+	if err := a.hub.SaveSettings(chat.Settings{ConflictPolicy: a.conflictPolicy}); err != nil {
+		a.toast = "保存同名处理设置失败：" + err.Error()
+	}
 	if port, err := strconv.Atoi(strings.TrimSpace(a.port)); err == nil && port > 0 && port != a.hub.Listening() {
 		a.hub.StopListen()
 		if _, err := a.hub.Listen(port); err != nil {

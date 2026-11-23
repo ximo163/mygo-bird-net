@@ -10,6 +10,13 @@
 |---|---|
 | 文本/文件收发 | `SendText` / `SendFile` 帧序列、双方聊天记录落盘 |
 | `TestSendFolder` | 文件夹按原结构发送：两层目录文件内容、空目录还原、符号链接跳过、同名加时间戳后缀 |
+| `TestDiskFullRejectsWholeFolder` | 空间不足整包拒绝：发送方收到「空间不足」，接收方不建任何目录/文件（替换 `diskFree` 模拟） |
+| `TestFileResume` | 半成品文件续传：只补缺口、复用原路径、不留副本 |
+| `TestResumeWrongPrefixFallsBackToFull` | 同名同长度但内容不同：前缀 hash 校验失败 → 全量覆盖为标准内容 |
+| `TestOverwriteReusesIdenticalFile` | 选覆盖且内容相同：直接复用原文件（mtime 不变），不另存 |
+| `TestAskNewSuffixKeepsOriginal` | 选新尾缀：原文件不动，另存新文件 |
+| `TestFolderOverwriteReuseKeepsExtraFiles` | 文件夹只问一次；相同文件复用、新文件送达、对端多余文件保留 |
+| `TestSettingsPersist` | 同名策略写入 settings.json，重开 Hub 仍在 |
 | 同意流程 | 入站弹请求 → Respond 同意 → 双方都保存联系人、双向 hello |
 | 同意方落盘 | `TestResponderSavesContact`：同意后联系人出现在通讯录 |
 | `TestCancelConnectWhileWaitingConsent` | 等待同意期间取消，Connect 返回取消错误 |

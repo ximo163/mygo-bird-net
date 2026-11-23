@@ -10,9 +10,13 @@
 | `rename` | → 对端 | 本机改名，对方更新联系人 Name |
 | `text` | → 对端 | 文本消息 |
 | `file-offer` | → 对端 | 文件预告：ID / FileName / FileSize |
+| `file-reply` | ← 接收方 | 预检应答：`send` / `probe`（同名，附已有长度+hash）/ `reject`（空间不足，附 Reason） |
+| `file-resume` | → 对端 | 前缀 hash 一致，从 Offset 续传 |
+| `file-skip` | → 对端 | 对端已有相同文件，跳过传输直接复用 |
 | `file-chunk` | → 对端 | 分块数据 + Seq（64 KiB） |
 | `file-end` | → 对端 | 传输完成 |
 | `folder` | → 对端 | 文件夹传输：begin / dir / end（带 RelPath 还原结构） |
+| `folder-reply` | ← 接收方 | 文件夹预检应答：`send` / `reject`（整包拒绝） |
 | `bye` | 双向 | 断开 / 拒绝 / 「对方是自己」 |
 | `ping` | → 对端 | 30s 保活（90s 无帧判离线） |
 
@@ -61,29 +65,43 @@ B 扫了 A 的码，而码就是 B 自己生成的（或填了自己的 IP）
 
 ## 文件传输
 
+每次传输都先**预检**再发数据：接收方检查磁盘空间与同名策略，回一帧后才开始分块。
+
 ```
 发送方                                接收方
 │ SendFile（单个文件）                │
-│ ─── file-offer (ID/name/size) ────▶ │ beginRecv：UniquePath 预创建
-│                                     │  downloads/<name>（重名加 " (1)"）
+│ ─── file-offer (ID/name/size) ────▶ │ beginRecv：空间检查 + 同名决策
+│                                     │ ── file-reply(send) ──▶ 创建目标文件
+│  ◀── file-reply(probe, offset/hash) ─│ 同名且选覆盖/续传：报已有长度+sha256
+│ ── file-skip / file-resume(offset) ▶ │ 复用相同文件 / 从断点续传
 │ ─── file-chunk ×N (64KiB) ────────▶ │ recvChunk：写入 + 进度（300ms 节流）
 │ ─── file-end ─────────────────────▶ │ endRecv：双方落盘聊天记录
 │                                     │  接收方记保存路径 Path
 │                                     │  发送方记原路径（供「打开所在文件夹」）
+│  ◀── file-reply(reject, reason) ────│ 空间不足：一个文件都不建，发送方整包收手
 ```
 
 **文件夹按原结构发送**（不打包 zip，跳过符号链接）：
 
 ```
 │ SendFolder（WalkDir 收集文件与目录） │
-│ ─── folder/begin (ID/name/total) ─▶ │ 建根目录：同名加 .YYYYMMDDHHMMSS 后缀
+│ ─── folder/begin (ID/name/total) ─▶ │ 空间预检 + 整个文件夹的同名决策
+│  ◀── folder-reply(send / reject) ───│ 不足则整包拒绝，不建根目录
 │ ─── folder/dir ×N (相对路径) ─────▶ │ 显式建子目录（含空目录）
-│ ─── file-offer + chunk×N + end ×N ▶ │ 按 RelPath 在根目录下还原层级
+│ ─── file-offer + reply + chunk×N + end ×N ▶ │ 按 RelPath 还原层级，逐文件可复用/续传
 │       （带 FolderID / RelPath）      │  单个文件不单独记消息
 │ ─── folder/end ───────────────────▶ │ 记一条 Kind=folder 消息（Path=根目录）
 ```
 
-RelPath 统一用 `/` 分隔并做 `..` 逃逸校验；进度按整个文件夹汇总。接收方同名文件夹落盘用 `.年月日时分秒` 后缀（`UniqueFolderPath`），普通文件仍用 ` (1)`。
+RelPath 统一用 `/` 分隔并做 `..` 逃逸校验；进度按整个文件夹汇总（复用/续传跳过的部分也计入）。
+
+### 空间预检与断点续传
+
+- `spaceEnough` 用 `availableBytes`（Windows `GetDiskFreeSpaceEx`，Unix `Statfs`）检查可用空间，预留 1 MiB；文件夹按**总字节数**一次性检查，不足回 `reject`，发送方中止，不留半成品
+- 连接中断时 `cleanupRecv` 只关闭句柄、**保留半成品文件**；下次传同一文件时接收方在 `file-reply(probe)` 里报出已有长度与 sha256
+- 发送方比对：整文件 hash 相同 → `file-skip` 直接复用；续传模式下前 N 字节 hash 相同 → `file-resume(offset)` 从断点补；否则从头发。**不清理对端目录里任何多余文件**
+- 同名策略在设置里选：默认「自动加尾缀」（文件夹 `.年月日时分秒`、普通文件 ` (1)`），或「每次询问」（整个文件夹只问一次；可选覆盖复用 / 断点续传 / 新尾缀）
+- 接收方 waiting 应答期间不阻塞其它会话；发送方最多等 5 分钟（给用户弹窗时间），连接断开立即返回
 
 ## 保活与离线
 

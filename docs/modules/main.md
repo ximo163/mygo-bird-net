@@ -53,7 +53,8 @@ main 包是唯一的非 internal 包，承担**全部界面职责**：状态容�
 | `sendDropped(paths)` | 拖放文件的发送入口（含防重） |
 | `sendPaths(fp, paths)` | 统一的批量发送：文件夹按原结构、文件直发 |
 | `revealPath(path)` | Windows `explorer /select,` 定位文件；文件消失退回打开原目录 |
-| `saveSettings` / `renameCurrent` | 保存设置（端口等）/ 给当前联系人改名 |
+| `saveSettings` / `renameCurrent` | 保存设置（端口、同名策略等）/ 给当前联系人改名 |
+| `answerConflict(action)` | 把同名弹窗里选的「覆盖复用 / 断点续传 / 新尾缀」送回等待中的接收 goroutine |
 | `firewallCommand(port)` | 生成 UAC 提权的防火墙放行命令 |
 
 **QR 格式**：`birdnet://ip1,ip2,...:port/<指纹64>/<设备名>`
@@ -80,9 +81,12 @@ main 包是唯一的非 internal 包，承担**全部界面职责**：状态容�
 |---|---|
 | 添加好友 | 「扫码添加 / IP 直连」两个 tab；直连含地址输入与防火墙提示（复制 `firewallCommand`） |
 | 我的二维码 | 两栏布局：左侧白底二维码卡片（172px），右侧本机地址勾选列表（多 IP 逐个勾选，重新生成） |
-| 设置 | 设备名、监听端口、数据目录展示 |
+| 设置 | 设备名、监听端口、**同名处理策略**（自动加尾缀 / 每次询问）、数据目录展示 |
 | 联系人选项 | 改备注、清空聊天记录、删除联系人 |
 | 连接请求 | 入站同意弹窗（同意/拒绝）；出站等待同意弹窗（可取消） |
+| 同名询问 | 收到同名文件/文件夹时让用户选：覆盖复用 / 断点续传 / 新尾缀存放；关掉弹窗按另存处理 |
+
+所有弹窗统一走 `animatedModal`（`ui.DialogBase` + `ElementTransition`，缩放淡入/淡出），添加好友的两个 tab 切换也有横向滑入；`conflictMu` 串行化同名询问，避免多人同时传文件时弹窗互相顶掉。
 
 ## ui_kit.go —— 组件库与调色板
 

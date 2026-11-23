@@ -53,14 +53,26 @@ BirdNet 的业务核心：`Hub` 管连接与会话，`Store` 管持久化。本�
 | API | 说明 |
 |---|---|
 | `SendText(fp, text)` | 文本消息；双方各自落盘聊天记录 |
-| `SendFile(fp, path)` | 发单个文件（`sendPath`：file-offer → 64KiB file-chunk × N → file-end） |
-| `SendFolder(fp, dir)` | **按原目录结构发送**（不再 zip）：`WalkDir` 收集普通文件与目录 → folder/begin → folder/dir（含空目录）→ 每个文件走 offer/chunk/end（带 FolderID+RelPath）→ folder/end；接收方按 RelPath 重建层级，同名加 `.YYYYMMDDHHMMSS` 后缀（`UniqueFolderPath`）|
+| `SendFile(fp, path)` | 发单个文件：`file-offer` → 等 `file-reply` → 视情况 `file-skip`/`file-resume` → 64KiB `file-chunk` × N → `file-end` |
+| `SendFolder(fp, dir)` | **按原目录结构发送**（不再 zip）：`WalkDir` 收集文件与目录 → `folder/begin` → 等 `folder-reply`（空间预检）→ `folder/dir`（含空目录）→ 每个文件走 offer/reply/chunk/end（带 FolderID+RelPath）→ `folder/end` |
 
-进度回调 `OnProgress(dir, name, sent, total)` 发送方/接收方都有，300ms 节流。
+`prepareSend` 是两种发送共用的预检：收到 `probe`（对端已有同名）时比对 sha256——整文件一致就发 `file-skip` 复用；续传模式下前缀一致则发 `file-resume(offset)` 从断点补；都不一致则从头发。`reject` 直接返回错误，整包收手。
+
+进度回调 `OnProgress(dir, name, sent, total)` 发送方/接收方都有，300ms 节流；复用与续传跳过的字节也计入，进度能走到 100%。
 
 ### 接收
 
-`readLoop` 分发各帧：`text` 落盘 + 回调；文件三帧由 `beginRecv`/`recvChunk`/`endRecv` 处理——offer 到达即创建下载文件（`Store.UniquePath` 重名加 ` (1)` 后缀），收完落盘记 `Path`。`folder` 帧由 `handleFolder` 处理：begin 建根目录（`UniqueFolderPath` 同名加时间戳）、dir 建子目录（含空目录）、end 记一条 `Kind=folder` 消息；文件夹内文件按 RelPath 落盘、不单独记消息，RelPath 做 `..` 逃逸校验。
+`readLoop` 分发各帧：`text` 落盘 + 回调；文件帧由 `beginRecv`/`recvChunk`/`endRecv`/`recvResume`/`recvSkip` 处理。`beginRecv` 先做空间预检（`spaceEnough`，Windows `GetDiskFreeSpaceEx` / Unix `Statfs`，预留 1 MiB）与同名决策，再回 `file-reply`，不足直接 `reject` 且不创建任何文件。`folder` 帧由 `handleFolder` 处理：begin 按**文件夹总字节数**一次性预检、决定整个文件夹的同名策略（只弹一次窗），dir 建子目录（含空目录），end 记一条 `Kind=folder` 消息；文件夹内文件按 RelPath 落盘、不单独记消息，RelPath 做 `..` 逃逸校验。
+
+`recvResume` 打开已有半成品并 `Seek` 到断点；`recvSkip` 保留原文件一个字节都不写；`cleanupRecv` 断开时只关句柄、**保留半成品**供下次续传，对端目录里多出来的文件一律不动。
+
+### 设置与回调
+
+| 项 | 说明 |
+|---|---|
+| `Settings` / `SaveSettings` | 同名策略持久化到 `settings.json`：`ConflictSuffix`（默认，自动加尾缀）/ `ConflictAsk`（每次询问） |
+| `OnConflict` | 接收方遇到同名且策略为 ask 时回调；UI 阻塞等用户点「覆盖复用 / 断点续传 / 新尾缀」，未接 UI 时兜底为另存 |
+| `OnNotice` | 把「磁盘空间不足，已拒绝」等提示回传 UI |
 
 ### 工具函数
 

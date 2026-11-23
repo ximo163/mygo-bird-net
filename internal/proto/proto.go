@@ -13,15 +13,19 @@ import (
 
 // 帧类型。
 const (
-	TypeHello     = "hello"      // 握手：自报身份
-	TypeRename    = "rename"     // 对端改了设备名
-	TypeText      = "text"       // 文本消息
-	TypeFileOffer = "file-offer" // 发送文件前的预告
-	TypeFileChunk = "file-chunk" // 文件分块
-	TypeFileEnd   = "file-end"   // 文件发送完毕
-	TypeFolder    = "folder"     // 文件夹传输：预告 / 各文件 / 结束（按 RelPath 还原结构）
-	TypeBye       = "bye"        // 对方断开
-	TypePing      = "ping"       // 保活
+	TypeHello       = "hello"        // 握手：自报身份
+	TypeRename      = "rename"       // 对端改了设备名
+	TypeText        = "text"         // 文本消息
+	TypeFileOffer   = "file-offer"   // 发送文件前的预告
+	TypeFileReply   = "file-reply"   // 接收方应答：send / probe / reject
+	TypeFileResume  = "file-resume"  // 发送方：从指定偏移续传
+	TypeFileSkip    = "file-skip"    // 发送方：对端已有相同文件，跳过传输直接复用
+	TypeFileChunk   = "file-chunk"   // 文件分块
+	TypeFileEnd     = "file-end"     // 文件发送完毕
+	TypeFolder      = "folder"       // 文件夹传输：预告 / 各文件 / 结束（按 RelPath 还原结构）
+	TypeFolderReply = "folder-reply" // 接收方对文件夹预告的应答（空间检查 / 同名策略）
+	TypeBye         = "bye"          // 对方断开
+	TypePing        = "ping"         // 保活
 )
 
 // MaxFrameSize 是一帧的最大字节数（约 4 MiB，对应 64 KiB 分块）。
@@ -50,6 +54,13 @@ type Frame struct {
 	FolderAction string `json:"folderAction,omitempty"` // "begin" / "dir" / "end"
 	RelPath      string `json:"relPath,omitempty"`      // 文件在文件夹内的相对路径（/ 分隔）
 	TotalSize    int64  `json:"totalSize,omitempty"`    // begin 帧：整个文件夹的总字节数
+
+	// 传输预检 / 断点续传：
+	Action string `json:"action,omitempty"` // reply: send / probe / reject
+	Mode   string `json:"mode,omitempty"`   // probe: overwrite / resume（接收方的同名策略）
+	Offset int64  `json:"offset,omitempty"` // probe: 对端已有文件长度；resume: 续传起点
+	Hash   string `json:"hash,omitempty"`   // probe: 对端已有文件的 sha256（hex）
+	Reason string `json:"reason,omitempty"` // reject: 原因（如空间不足）
 }
 
 // ErrTooLarge 表示收到了超大的帧，视为协议攻击或错乱。

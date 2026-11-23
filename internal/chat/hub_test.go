@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -598,5 +599,281 @@ func TestRandomDeviceName(t *testing.T) {
 	}
 	if h4.Name() != "信鸽工作站" {
 		t.Fatalf("改名未持久化: %q", h4.Name())
+	}
+}
+
+// connectedHubs 建一对已连接、自动同意的枢纽。
+func connectedHubs(t *testing.T) (*Hub, *Hub) {
+	t.Helper()
+	alice, _ := newTestHub(t)
+	bob, _ := newTestHub(t)
+	port, err := bob.Listen(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := alice.Connect(fmt.Sprintf("127.0.0.1:%d", port), bob.Fingerprint()); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	waitFor(t, 5*time.Second, func() bool { return bob.IsOnline(alice.Fingerprint()) }, "上线")
+	return alice, bob
+}
+
+// TestDiskFullRejectsWholeFolder 空间不足时接收方整包拒绝：发送方报错，
+// 接收方连根目录都不建，绝不留一半文件。
+func TestDiskFullRejectsWholeFolder(t *testing.T) {
+	alice, bob := connectedHubs(t)
+
+	dir := filepath.Join(t.TempDir(), "大资料")
+	if err := os.MkdirAll(filepath.Join(dir, "子目录"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "子目录", "a.bin"), bytes.Repeat([]byte{3}, 8192), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	old := diskFree
+	diskFree = func(string) int64 { return 1024 }
+	defer func() { diskFree = old }()
+
+	before, _ := os.ReadDir(bob.Store().DownloadsDir())
+	if err := alice.SendFolder(bob.Fingerprint(), dir); err == nil || !strings.Contains(err.Error(), "空间不足") {
+		t.Fatalf("空间不足时应整包拒绝，得到 err=%v", err)
+	}
+	time.Sleep(200 * time.Millisecond)
+	after, _ := os.ReadDir(bob.Store().DownloadsDir())
+	if len(after) != len(before) {
+		t.Fatalf("被拒绝后不应留下任何目录/文件：before=%d after=%d", len(before), len(after))
+	}
+}
+
+// TestFileResume 半成品文件保留下来后，重传只补缺口且覆盖原路径。
+func TestFileResume(t *testing.T) {
+	alice, bob := connectedHubs(t)
+
+	payload := bytes.Repeat([]byte("birdnet-resume-"), 20000) // ~280 KB，跨多个分块
+	src := filepath.Join(t.TempDir(), "续传.bin")
+	if err := os.WriteFile(src, payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(bob.Store().DownloadsDir(), "续传.bin")
+	half := len(payload) / 3
+	if err := os.WriteFile(target, payload[:half], 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := bob.SaveSettings(Settings{ConflictPolicy: ConflictAsk}); err != nil {
+		t.Fatal(err)
+	}
+	bob.OnConflict = func(req ConflictRequest) ConflictDecision {
+		return ConflictDecision{Action: "resume"}
+	}
+
+	if err := alice.SendFile(bob.Fingerprint(), src); err != nil {
+		t.Fatalf("续传失败: %v", err)
+	}
+	waitFor(t, 10*time.Second, func() bool {
+		got, err := os.ReadFile(target)
+		return err == nil && bytes.Equal(got, payload)
+	}, "续传后文件应完整")
+
+	// 不能另存成「续传 (1).bin」，必须复用原路径，也没有多余文件。
+	entries, _ := os.ReadDir(bob.Store().DownloadsDir())
+	if len(entries) != 1 || entries[0].Name() != "续传.bin" {
+		t.Fatalf("续传不应另存或改动其它文件: %+v", entries)
+	}
+}
+
+// TestResumeWrongPrefixFallsBackToFull 对端同名文件只是碰巧一样长、内容不同，
+// 前缀校验失败要退回全量发送，不能续出错内容。
+func TestResumeWrongPrefixFallsBackToFull(t *testing.T) {
+	alice, bob := connectedHubs(t)
+	payload := bytes.Repeat([]byte{9}, 200*1024)
+	src := filepath.Join(t.TempDir(), "校验.bin")
+	if err := os.WriteFile(src, payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(bob.Store().DownloadsDir(), "校验.bin")
+	if err := os.WriteFile(target, bytes.Repeat([]byte{1}, len(payload)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := bob.SaveSettings(Settings{ConflictPolicy: ConflictAsk}); err != nil {
+		t.Fatal(err)
+	}
+	bob.OnConflict = func(ConflictRequest) ConflictDecision { return ConflictDecision{Action: "resume"} }
+
+	if err := alice.SendFile(bob.Fingerprint(), src); err != nil {
+		t.Fatalf("发送失败: %v", err)
+	}
+	waitFor(t, 10*time.Second, func() bool {
+		got, err := os.ReadFile(target)
+		return err == nil && bytes.Equal(got, payload)
+	}, "前缀不一致应全量覆盖为标准内容")
+}
+
+// TestOverwriteReusesIdenticalFile 选「覆盖」时，同目录已有完全相同的文件
+// 直接复用：原文件不被改写（mtime 不变），也没有多出副本。
+func TestOverwriteReusesIdenticalFile(t *testing.T) {
+	alice, bob := connectedHubs(t)
+	payload := bytes.Repeat([]byte("same"), 4096)
+	src := filepath.Join(t.TempDir(), "相同.bin")
+	if err := os.WriteFile(src, payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(bob.Store().DownloadsDir(), "相同.bin")
+	if err := os.WriteFile(target, payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Stat(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := bob.SaveSettings(Settings{ConflictPolicy: ConflictAsk}); err != nil {
+		t.Fatal(err)
+	}
+	bob.OnConflict = func(ConflictRequest) ConflictDecision { return ConflictDecision{Action: "overwrite"} }
+
+	if err := alice.SendFile(bob.Fingerprint(), src); err != nil {
+		t.Fatalf("复用发送失败: %v", err)
+	}
+	waitFor(t, 10*time.Second, func() bool {
+		return len(bob.Store().History(alice.Fingerprint(), 10)) >= 1
+	}, "应有接收记录")
+	after, err := os.Stat(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !after.ModTime().Equal(before.ModTime()) {
+		t.Fatal("内容相同的文件被重写了，应该直接复用")
+	}
+	entries, _ := os.ReadDir(bob.Store().DownloadsDir())
+	if len(entries) != 1 || entries[0].Name() != "相同.bin" {
+		t.Fatalf("复用不应另存副本: %+v", entries)
+	}
+}
+
+// TestAskNewSuffixKeepsOriginal 选「新尾缀」时原文件保留，另存一份带后缀的。
+func TestAskNewSuffixKeepsOriginal(t *testing.T) {
+	alice, bob := connectedHubs(t)
+	payload := []byte("new suffix please")
+	src := filepath.Join(t.TempDir(), "另存.txt")
+	if err := os.WriteFile(src, payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(bob.Store().DownloadsDir(), "另存.txt")
+	if err := os.WriteFile(target, []byte("old content"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := bob.SaveSettings(Settings{ConflictPolicy: ConflictAsk}); err != nil {
+		t.Fatal(err)
+	}
+	bob.OnConflict = func(ConflictRequest) ConflictDecision { return ConflictDecision{Action: "suffix"} }
+
+	if err := alice.SendFile(bob.Fingerprint(), src); err != nil {
+		t.Fatalf("发送失败: %v", err)
+	}
+	var saved string
+	waitFor(t, 10*time.Second, func() bool {
+		for _, m := range bob.Store().History(alice.Fingerprint(), 10) {
+			if m.Dir == "in" && m.Kind == "file" && m.Path != target {
+				saved = m.Path
+				return true
+			}
+		}
+		return false
+	}, "应另存为新文件")
+	if got, err := os.ReadFile(saved); err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("另存内容不对: %q err=%v", got, err)
+	}
+	if got, err := os.ReadFile(target); err != nil || string(got) != "old content" {
+		t.Fatalf("原文件被改动: %q err=%v", got, err)
+	}
+}
+
+// TestFolderOverwriteReuseKeepsExtraFiles 文件夹选「覆盖」时：整个文件夹
+// 只问一次；同目录里内容相同的文件直接复用（mtime 不变），多余文件保留。
+func TestFolderOverwriteReuseKeepsExtraFiles(t *testing.T) {
+	alice, bob := connectedHubs(t)
+
+	root := filepath.Join(t.TempDir(), "项目资料")
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	same := []byte("this file is identical on both sides")
+	if err := os.WriteFile(filepath.Join(root, "相同.txt"), same, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "新文件.txt"), []byte("new one"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	existing := filepath.Join(bob.Store().DownloadsDir(), "项目资料")
+	if err := os.MkdirAll(existing, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	samePath := filepath.Join(existing, "相同.txt")
+	if err := os.WriteFile(samePath, same, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	extraPath := filepath.Join(existing, "多余.txt")
+	if err := os.WriteFile(extraPath, []byte("do not delete me"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := os.Stat(samePath)
+
+	if err := bob.SaveSettings(Settings{ConflictPolicy: ConflictAsk}); err != nil {
+		t.Fatal(err)
+	}
+	var asks atomic.Int32
+	bob.OnConflict = func(req ConflictRequest) ConflictDecision {
+		asks.Add(1)
+		if !req.Folder {
+			t.Error("文件夹传输不应逐文件弹窗")
+		}
+		return ConflictDecision{Action: "overwrite"}
+	}
+
+	if err := alice.SendFolder(bob.Fingerprint(), root); err != nil {
+		t.Fatalf("发送文件夹失败: %v", err)
+	}
+	waitFor(t, 10*time.Second, func() bool {
+		_, err := os.Stat(filepath.Join(existing, "新文件.txt"))
+		return err == nil
+	}, "新文件应送达原文件夹")
+
+	if asks.Load() != 1 {
+		t.Fatalf("整个文件夹应只问一次，实际 %d 次", asks.Load())
+	}
+	after, _ := os.Stat(samePath)
+	if !after.ModTime().Equal(before.ModTime()) {
+		t.Error("相同的文件应直接复用，不应重写")
+	}
+	if got, err := os.ReadFile(extraPath); err != nil || string(got) != "do not delete me" {
+		t.Errorf("对端多余文件被改动/清理: %q err=%v", got, err)
+	}
+	entries, _ := os.ReadDir(bob.Store().DownloadsDir())
+	if len(entries) != 1 || entries[0].Name() != "项目资料" {
+		t.Fatalf("覆盖不应新建带后缀的文件夹: %+v", entries)
+	}
+}
+
+// TestSettingsPersist 同名策略写入 settings.json 后重开仍在。
+func TestSettingsPersist(t *testing.T) {
+	dir := t.TempDir()
+	h, err := NewHub(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h.Settings().ConflictPolicy != ConflictSuffix {
+		t.Fatalf("默认应为自动加尾缀: %+v", h.Settings())
+	}
+	if err := h.SaveSettings(Settings{ConflictPolicy: ConflictAsk}); err != nil {
+		t.Fatal(err)
+	}
+	h2, err := NewHub(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h2.Settings().ConflictPolicy != ConflictAsk {
+		t.Fatalf("设置未持久化: %+v", h2.Settings())
 	}
 }

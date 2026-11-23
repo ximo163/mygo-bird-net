@@ -23,6 +23,12 @@ type Frame struct {
     FolderAction string `json:"folderAction,omitempty"` // begin / dir / end
     RelPath      string `json:"relPath,omitempty"`      // 文件/目录在文件夹内的相对路径
     TotalSize    int64  `json:"totalSize,omitempty"`    // begin 帧：总字节数
+    // 预检 / 同名策略 / 断点续传：
+    Action     string `json:"action,omitempty"`     // reply: send / probe / reject
+    Mode       string `json:"mode,omitempty"`       // probe: overwrite / resume
+    Offset     int64  `json:"offset,omitempty"`     // probe: 对端已有长度；resume: 续传起点
+    Hash       string `json:"hash,omitempty"`       // probe: 对端文件 sha256（hex）
+    Reason     string `json:"reason,omitempty"`     // reject: 原因
 }
 ```
 
@@ -33,10 +39,14 @@ type Frame struct {
 | `hello` | 双向 | 握手自报家门（同意后双向各发一次） | Name / FP / Platform / Port |
 | `rename` | → 对端 | 本机改了设备名，对方更新联系人 Name（不动备注） | Name |
 | `text` | → 对端 | 文本消息 | Text |
-| `file-offer` | → 对端 | 文件预告，接收方据此预创建下载文件 | ID / FileName / FileSize |
+| `file-offer` | → 对端 | 文件预告，接收方据此做空间/同名预检 | ID / FileName / FileSize |
+| `file-reply` | ← 接收方 | 预检应答：send / probe（附 Offset+Hash）/ reject（附 Reason） | ID / Action / Mode / Offset / Hash / Reason |
+| `file-resume` | → 对端 | 前缀校验通过，从 Offset 续传 | ID / Offset |
+| `file-skip` | → 对端 | 对端已有相同文件，直接复用免传 | ID |
 | `file-chunk` | → 对端 | 分块数据 | ID / Seq / Data |
 | `file-end` | → 对端 | 传输完成，双方落盘聊天记录 | ID |
 | `folder` | → 对端 | 文件夹传输控制：begin / dir / end，按 RelPath 还原目录结构 | ID / FolderName / FolderAction / RelPath / TotalSize |
+| `folder-reply` | ← 接收方 | 文件夹预检应答：send / reject（空间不足整包拒绝） | ID / Action / Reason |
 | `bye` | 双向 | 断开 / 拒绝同意 / 「对方是自己」信号 | — |
 | `ping` | → 对端 | 30s 保活（90s 无帧判离线） | — |
 

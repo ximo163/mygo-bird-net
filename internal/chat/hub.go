@@ -3,6 +3,7 @@ package chat
 import (
 	"bufio"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"encoding/hex"
 	"errors"
@@ -75,6 +76,12 @@ type Hub struct {
 	OnConnState   func(st ConnState)
 	OnMsg         func(ev MsgEvent)
 	OnProgress    func(p Progress)
+
+	// OnConflict 在接收方遇到同名文件/文件夹且设置为「每次询问」时调用。
+	// 在 goroutine 上触发；UI 实现应阻塞等待用户点击后返回。
+	OnConflict func(req ConflictRequest) ConflictDecision
+	// OnNotice 用于把传输被拒等提示送回 UI（在 goroutine 上触发）。
+	OnNotice func(text string)
 
 	listenMu   sync.Mutex
 	listener   net.Listener
@@ -189,6 +196,27 @@ func (h *Hub) SetName(name string) {
 
 // Store 返回存储（联系人与聊天记录）。
 func (h *Hub) Store() *Store { return h.store }
+
+// Settings 返回本机设置。
+func (h *Hub) Settings() Settings { return h.store.Settings() }
+
+// SaveSettings 保存本机设置。
+func (h *Hub) SaveSettings(v Settings) error { return h.store.SaveSettings(v) }
+
+// askConflict 询问用户如何处理同名。没接 UI（测试/自动化）时按策略兜底。
+func (h *Hub) askConflict(req ConflictRequest) ConflictDecision {
+	if h.OnConflict != nil {
+		return h.OnConflict(req).Valid()
+	}
+	return ConflictDecision{Action: "suffix"}
+}
+
+// notice 把一条提示送到 UI。
+func (h *Hub) notice(text string) {
+	if text != "" && h.OnNotice != nil {
+		h.OnNotice(text)
+	}
+}
 
 // ---- 监听 ----
 
@@ -688,6 +716,19 @@ func (h *Hub) SendFolder(fp, dir string) error {
 	if err := s.write(begin); err != nil {
 		return err
 	}
+	// 等接收方预检（磁盘空间 / 同名策略）。空间不足时对方整包拒绝，
+	// 这里直接收手，一个目录和文件都不会建，避免传输一半。
+	reply, err := s.awaitReply(folderID)
+	if err != nil {
+		return err
+	}
+	if reply.Action == "reject" {
+		reason := reply.Reason
+		if reason == "" {
+			reason = "对方拒绝了这次文件夹传输"
+		}
+		return errors.New(reason)
+	}
 	// 先建目录：空目录里没有文件，必须显式声明才能还原。
 	for _, rel := range dirs {
 		if err := s.write(&proto.Frame{Type: proto.TypeFolder, ID: folderID, FolderAction: "dir", RelPath: rel}); err != nil {
@@ -718,20 +759,76 @@ func (h *Hub) SendFolder(fp, dir string) error {
 	return nil
 }
 
+// prepareSend 发出文件预告并等待接收方预检结果。
+// 返回 offset>0 表示从该字节续传；skip=true 表示对端已有完全相同的文件，
+// 无需再传（接收方会直接复用）。空间不足等拒绝会返回错误，调用方整包收手。
+func (h *Hub) prepareSend(s *session, offer *proto.Frame, localPath string) (int64, bool, error) {
+	id := offer.ID
+	if err := s.write(offer); err != nil {
+		return 0, false, err
+	}
+	reply, err := s.awaitReply(id)
+	if err != nil {
+		return 0, false, err
+	}
+	switch reply.Action {
+	case "reject":
+		reason := reply.Reason
+		if reason == "" {
+			reason = "对方拒绝了这次传输"
+		}
+		return 0, false, errors.New(reason)
+	case "probe":
+		// 对端已有同名文件：比对内容。相同就复用；续传模式下比前缀，
+		// 前缀不一致说明不是同一个文件，退回从头发，不清理对端任何东西。
+		local := hashFile(localPath)
+		if local != "" && local == reply.Hash {
+			if err := s.write(&proto.Frame{Type: proto.TypeFileSkip, ID: id}); err != nil {
+				return 0, false, err
+			}
+			return 0, true, nil
+		}
+		if reply.Mode == "resume" && reply.Offset > 0 {
+			if prefix := hashFilePrefix(localPath, reply.Offset); prefix != "" && prefix == reply.Hash {
+				if err := s.write(&proto.Frame{Type: proto.TypeFileResume, ID: id, Offset: reply.Offset}); err != nil {
+					return 0, false, err
+				}
+				return reply.Offset, false, nil
+			}
+		}
+	}
+	return 0, false, nil
+}
+
 // sendFolderFile 发送文件夹里的一个普通文件，沿用文件分块协议，
 // 但在 offer/end 帧上带 FolderID 与相对路径，接收方据此还原结构。
-// progress 为整个文件夹已发送字节（含本次），用于统一进度条。
+// progress 为整个文件夹已完成字节（含复用与续传跳过的部分），用于统一进度条。
 func (h *Hub) sendFolderFile(s *session, fp, folderID, folderName, full, rel string, size int64, progress *int64, total int64) error {
+	fileID := newID()
+	name := filepathBase(rel)
+	offer := &proto.Frame{Type: proto.TypeFileOffer, ID: fileID, FileName: name, FileSize: size, FolderID: folderID, RelPath: rel}
+	offset, skip, err := h.prepareSend(s, offer, full)
+	if err != nil {
+		return err
+	}
+	if skip {
+		// 对端复用了已有文件，这部分也算完成，进度条才能走到 100%。
+		*progress += size
+		if h.OnProgress != nil {
+			h.OnProgress(Progress{FP: fp, ID: folderID, Name: folderName, Sent: *progress, Total: total, Dir: "out"})
+		}
+		return nil
+	}
 	f, err := os.Open(full)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	fileID := newID()
-	name := filepathBase(rel)
-	offer := &proto.Frame{Type: proto.TypeFileOffer, ID: fileID, FileName: name, FileSize: size, FolderID: folderID, RelPath: rel}
-	if err := s.write(offer); err != nil {
-		return err
+	if offset > 0 {
+		if _, err := f.Seek(offset, io.SeekStart); err != nil {
+			return err
+		}
+		*progress += offset
 	}
 	buf := make([]byte, proto.ChunkSize)
 	seq := 0
@@ -769,21 +866,32 @@ func (h *Hub) sendFolderFile(s *session, fp, folderID, folderName, full, rel str
 
 // sendPath 实际发送一个本地文件给 fp（SendFile/SendFolder 的公共实现）。
 func (h *Hub) sendPath(fp, path, name string, st os.FileInfo) error {
-	f, err := os.Open(path)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
 	s := h.sessionOf(fp)
 	if s == nil {
 		return errors.New("对方不在线，请先连接")
 	}
 	id := newID()
-	if err := s.write(&proto.Frame{Type: proto.TypeFileOffer, ID: id, FileName: name, FileSize: st.Size()}); err != nil {
+	offer := &proto.Frame{Type: proto.TypeFileOffer, ID: id, FileName: name, FileSize: st.Size()}
+	offset, skip, err := h.prepareSend(s, offer, path)
+	if err != nil {
 		return err
 	}
+	if skip {
+		recordSentFile(h, fp, id, name, path, st.Size())
+		return nil
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if offset > 0 {
+		if _, err := f.Seek(offset, io.SeekStart); err != nil {
+			return err
+		}
+	}
 	buf := make([]byte, proto.ChunkSize)
-	var sent int64
+	sent := offset
 	seq := 0
 	lastEvent := time.Now()
 	for {
@@ -813,15 +921,20 @@ func (h *Hub) sendPath(fp, path, name string, st os.FileInfo) error {
 	if err := s.write(&proto.Frame{Type: proto.TypeFileEnd, ID: id, FileName: name}); err != nil {
 		return err
 	}
-	m := Msg{Dir: "out", Kind: "file", Name: name, Path: path, Size: st.Size(), At: time.Now().Format(time.RFC3339)}
+	recordSentFile(h, fp, id, name, path, st.Size())
+	return nil
+}
+
+// recordSentFile 给发出（或复用）的文件落一条聊天记录与完成进度。
+func recordSentFile(h *Hub, fp, id, name, path string, size int64) {
+	m := Msg{Dir: "out", Kind: "file", Name: name, Path: path, Size: size, At: time.Now().Format(time.RFC3339)}
 	h.store.AppendMsg(fp, m)
 	if h.OnMsg != nil {
 		h.OnMsg(MsgEvent{FP: fp, Msg: m})
 	}
 	if h.OnProgress != nil {
-		h.OnProgress(Progress{FP: fp, ID: id, Name: name, Sent: st.Size(), Total: st.Size(), Dir: "out", Done: true})
+		h.OnProgress(Progress{FP: fp, ID: id, Name: name, Sent: size, Total: size, Dir: "out", Done: true})
 	}
-	return nil
 }
 
 func (h *Hub) sessionOf(fp string) *session {
@@ -841,9 +954,14 @@ type session struct {
 	wmu  sync.Mutex
 
 	closed    bool
+	done      chan struct{} // 连接关闭时关闭，唤醒等待应答的发送方
 	recvMu    sync.Mutex
 	recvFiles map[string]*recvFile
 	recvDirs  map[string]*recvDir // key: FolderID，正在接收的文件夹
+
+	// 发送方等待接收方应答：readLoop 是唯一的读者，收到 reply 后按 ID 分发到这里。
+	replyMu sync.Mutex
+	replies map[string]chan *proto.Frame
 }
 
 // recvFile 记录一个正在接收的文件。
@@ -856,6 +974,7 @@ type recvFile struct {
 	last     time.Time
 	event    Progress
 	folderID string // 非空表示这是某个文件夹里的文件
+	mode     string // overwrite / resume：同名策略（file=nil 时等待发送方决定）
 }
 
 // recvDir 记录一个正在接收的文件夹（按 RelPath 还原结构）。
@@ -865,6 +984,7 @@ type recvDir struct {
 	root     string // 落盘根目录绝对路径
 	total    int64  // 文件夹总字节数
 	received int64  // 已收字节（用于统一进度）
+	mode     string // overwrite / resume：文件夹级同名策略
 }
 
 func newSession(h *Hub, conn *tls.Conn, fp, name string) *session {
@@ -872,6 +992,8 @@ func newSession(h *Hub, conn *tls.Conn, fp, name string) *session {
 		hub: h, tls: conn, fp: fp, name: name,
 		recvFiles: map[string]*recvFile{},
 		recvDirs:  map[string]*recvDir{},
+		replies:   map[string]chan *proto.Frame{},
+		done:      make(chan struct{}),
 	}
 }
 
@@ -896,7 +1018,45 @@ func (s *session) closeConn() {
 		return
 	}
 	s.closed = true
+	close(s.done)
 	_ = s.tls.Close()
+}
+
+// awaitReply 等待接收方对某个传输 ID 的应答。弹窗询问最长等 5 分钟；
+// 连接断开立即返回，避免发送方一直挂着。
+func (s *session) awaitReply(id string) (*proto.Frame, error) {
+	ch := make(chan *proto.Frame, 1)
+	s.replyMu.Lock()
+	s.replies[id] = ch
+	s.replyMu.Unlock()
+	defer func() {
+		s.replyMu.Lock()
+		delete(s.replies, id)
+		s.replyMu.Unlock()
+	}()
+	t := time.NewTimer(5 * time.Minute)
+	defer t.Stop()
+	select {
+	case f := <-ch:
+		return f, nil
+	case <-s.done:
+		return nil, errors.New("连接已断开")
+	case <-t.C:
+		return nil, errors.New("等待对方响应超时")
+	}
+}
+
+// dispatchReply 把 readLoop 读到的应答交给等待中的发送方。
+func (s *session) dispatchReply(f *proto.Frame) {
+	s.replyMu.Lock()
+	ch := s.replies[f.ID]
+	s.replyMu.Unlock()
+	if ch != nil {
+		select {
+		case ch <- f:
+		default:
+		}
+	}
 }
 
 func (s *session) readLoop() {
@@ -920,6 +1080,12 @@ func (s *session) readLoop() {
 			}
 		case proto.TypeFileOffer:
 			s.beginRecv(frame)
+		case proto.TypeFileReply, proto.TypeFolderReply:
+			s.dispatchReply(frame)
+		case proto.TypeFileResume:
+			s.recvResume(frame)
+		case proto.TypeFileSkip:
+			s.recvSkip(frame)
 		case proto.TypeFileChunk:
 			s.recvChunk(frame)
 		case proto.TypeFileEnd:
@@ -976,17 +1142,44 @@ func (s *session) handleFolder(f *proto.Frame) {
 		if f.ID == "" {
 			return
 		}
-		name := f.FolderName
-		if name == "" || name == "." || name == ".." {
-			name = "folder"
+		name := safeFileName(f.FolderName, "文件夹")
+		total := f.TotalSize
+
+		// 预检：空间不够就整包拒绝，一个目录都不建，避免传一半。
+		dir := s.hub.store.DownloadsDir()
+		if !spaceEnough(dir, total) {
+			reason := fmt.Sprintf("磁盘空间不足：需要 %s，可用 %s，已拒绝整个文件夹", humanSize(total), humanSize(max(0, diskFree(dir))))
+			_ = s.write(&proto.Frame{Type: proto.TypeFolderReply, ID: f.ID, Action: "reject", Reason: reason})
+			s.hub.notice(reason)
+			return
 		}
-		// 同名时加 .年月日时分秒 后缀，避免覆盖上次的接收。
-		root := s.hub.store.UniqueFolderPath(name)
+
+		root := filepath.Join(dir, name)
+		mode := ""
+		if st, err := os.Stat(root); err == nil && st.IsDir() {
+			if s.hub.Settings().ConflictPolicy == ConflictAsk {
+				d := s.hub.askConflict(ConflictRequest{Name: name, Size: total, Path: root, Folder: true})
+				switch d.Action {
+				case "overwrite":
+					mode = "overwrite" // 同目录里相同文件直接复用，多余文件不动
+				case "resume":
+					mode = "resume" // 只续传我们自己的文件，不清理多余文件
+				default:
+					root = s.hub.store.UniqueFolderPath(name)
+				}
+			} else {
+				// 默认策略：同名加 .年月日时分秒 后缀另存。
+				root = s.hub.store.UniqueFolderPath(name)
+			}
+		}
+		if err := s.write(&proto.Frame{Type: proto.TypeFolderReply, ID: f.ID, Action: "send"}); err != nil {
+			return
+		}
 		if err := os.MkdirAll(root, 0o755); err != nil {
 			return
 		}
 		s.recvMu.Lock()
-		s.recvDirs[f.ID] = &recvDir{id: f.ID, name: filepathBase(root), root: root, total: f.TotalSize}
+		s.recvDirs[f.ID] = &recvDir{id: f.ID, name: filepathBase(root), root: root, total: total, mode: mode}
 		s.recvMu.Unlock()
 	case "dir":
 		// 子目录（含空目录）：在根目录下创建对应层级。
@@ -1020,23 +1213,12 @@ func (s *session) handleFolder(f *proto.Frame) {
 	}
 }
 
-// recvPath 计算一个待接收文件的落盘路径：
-// 文件夹内文件按 RelPath 在根目录里还原层级，普通文件用 UniquePath 防重名。
-// 校验 RelPath 防止 "../" 逃逸出下载目录。
-func (s *session) recvPath(f *proto.Frame) (string, bool) {
-	if f.FolderID == "" {
-		if f.FileName == "" {
-			return "", false
-		}
-		return s.hub.store.UniquePath(f.FileName), true
-	}
-	s.recvMu.Lock()
-	rd := s.recvDirs[f.FolderID]
-	s.recvMu.Unlock()
-	if rd == nil || f.RelPath == "" {
+// folderRecvPath 按 RelPath 在文件夹根目录里还原层级，并校验 "../" 逃逸。
+func folderRecvPath(rd *recvDir, relPath string) (string, bool) {
+	if rd == nil || relPath == "" {
 		return "", false
 	}
-	rel := filepath.FromSlash(path.Clean(filepath.ToSlash(f.RelPath)))
+	rel := filepath.FromSlash(path.Clean(filepath.ToSlash(relPath)))
 	if rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
 		return "", false
 	}
@@ -1047,30 +1229,160 @@ func (s *session) recvPath(f *proto.Frame) (string, bool) {
 	return target, true
 }
 
-// beginRecv 收到文件预告：创建下载文件。
+// beginRecv 收到文件预告：先做空间预检与同名决策，再回复发送方。
+// 有名策略为 probe 时不立即创建文件，等发送方比对完 hash 再决定
+// 「复用 / 续传 / 从头发」。
 func (s *session) beginRecv(f *proto.Frame) {
-	if f.ID == "" {
-		return
-	}
-	target, ok := s.recvPath(f)
-	if !ok {
-		return
-	}
-	file, err := os.Create(target)
-	if err != nil {
+	if f.ID == "" || f.FileSize < 0 {
 		return
 	}
 	name := f.FileName
 	if f.FolderID != "" {
 		name = filepathBase(f.RelPath)
 	}
-	s.recvMu.Lock()
-	s.recvFiles[f.ID] = &recvFile{
-		file: file, path: target, name: name, size: f.FileSize, folderID: f.FolderID,
+	name = safeFileName(name, "未命名文件")
+
+	// 空间不足：整包拒绝，不创建任何文件。
+	dir := s.hub.store.DownloadsDir()
+	if !spaceEnough(dir, f.FileSize) {
+		reason := fmt.Sprintf("磁盘空间不足：无法接收 %s（需要 %s）", name, humanSize(f.FileSize))
+		_ = s.write(&proto.Frame{Type: proto.TypeFileReply, ID: f.ID, Action: "reject", Reason: reason})
+		s.hub.notice(reason)
+		return
+	}
+
+	var target, mode string
+	probe := false
+	var existingSize int64
+	var existingHash string
+
+	if f.FolderID != "" {
+		s.recvMu.Lock()
+		rd := s.recvDirs[f.FolderID]
+		s.recvMu.Unlock()
+		if rd == nil {
+			return
+		}
+		var ok bool
+		target, ok = folderRecvPath(rd, f.RelPath)
+		if !ok {
+			return
+		}
+		mode = rd.mode // 文件夹级策略，不再逐文件弹窗
+		if mode != "" {
+			if st, err := os.Stat(target); err == nil && st.Mode().IsRegular() {
+				probe, existingSize = true, st.Size()
+				existingHash = hashFile(target)
+			}
+		}
+	} else {
+		target = filepath.Join(dir, name)
+		if st, err := os.Stat(target); err == nil && st.Mode().IsRegular() {
+			if s.hub.Settings().ConflictPolicy == ConflictAsk {
+				d := s.hub.askConflict(ConflictRequest{Name: name, Size: f.FileSize, Path: target})
+				switch d.Action {
+				case "overwrite", "resume":
+					mode = d.Action
+					probe = true
+				default:
+					target = s.hub.store.UniquePath(name)
+				}
+			} else {
+				target = s.hub.store.UniquePath(name)
+			}
+			if probe {
+				existingSize, existingHash = st.Size(), hashFile(target)
+			}
+		}
+	}
+
+	rf := &recvFile{
+		path: target, name: name, size: f.FileSize, folderID: f.FolderID, mode: mode,
 		event: Progress{FP: s.fp, ID: f.ID, Name: name, Total: f.FileSize, Dir: "in"},
 		last:  time.Now(),
 	}
+	s.recvMu.Lock()
+	s.recvFiles[f.ID] = rf
 	s.recvMu.Unlock()
+
+	if probe {
+		_ = s.write(&proto.Frame{Type: proto.TypeFileReply, ID: f.ID, Action: "probe", Mode: mode, Offset: existingSize, Hash: existingHash})
+		return
+	}
+	file, err := os.Create(target)
+	if err != nil {
+		s.recvMu.Lock()
+		delete(s.recvFiles, f.ID)
+		s.recvMu.Unlock()
+		return
+	}
+	s.recvMu.Lock()
+	rf.file = file
+	s.recvMu.Unlock()
+	_ = s.write(&proto.Frame{Type: proto.TypeFileReply, ID: f.ID, Action: "send"})
+}
+
+// recvResume 发送方确认前缀一致，从 offset 续传：打开半成品定位到断点。
+// 目录里的其它文件一律不动。
+func (s *session) recvResume(f *proto.Frame) {
+	s.recvMu.Lock()
+	defer s.recvMu.Unlock()
+	rf := s.recvFiles[f.ID]
+	if rf == nil || f.Offset < 0 || f.Offset > rf.size {
+		return
+	}
+	file, err := os.OpenFile(rf.path, os.O_WRONLY, 0o644)
+	if err != nil {
+		// 打不开半成品就别接后续分块：否则 recvChunk 会新建空文件、
+		// 把从 offset 开始的数据写到开头，拼出损坏的文件。
+		delete(s.recvFiles, f.ID)
+		return
+	}
+	if _, err := file.Seek(f.Offset, io.SeekStart); err != nil {
+		_ = file.Close()
+		delete(s.recvFiles, f.ID)
+		return
+	}
+	rf.file = file
+	rf.got = f.Offset
+	if rf.folderID != "" {
+		if rd := s.recvDirs[rf.folderID]; rd != nil {
+			rd.received += f.Offset
+		}
+	}
+}
+
+// recvSkip 对端已有内容完全相同的文件：保留原文件直接复用，一个字节都不写。
+func (s *session) recvSkip(f *proto.Frame) {
+	s.recvMu.Lock()
+	rf := s.recvFiles[f.ID]
+	if rf != nil {
+		delete(s.recvFiles, f.ID)
+		if rf.file != nil {
+			_ = rf.file.Close()
+			rf.file = nil
+		}
+		rf.got = rf.size
+		if rf.folderID != "" {
+			if rd := s.recvDirs[rf.folderID]; rd != nil {
+				rd.received += rf.size
+			}
+		}
+	}
+	s.recvMu.Unlock()
+	if rf == nil || rf.folderID != "" {
+		return // 文件夹内的文件由 folder/end 统一记一条消息
+	}
+	m := Msg{Dir: "in", Kind: "file", Name: rf.name, Path: rf.path, Size: rf.got, At: time.Now().Format(time.RFC3339)}
+	s.hub.store.AppendMsg(s.fp, m)
+	if s.hub.OnMsg != nil {
+		s.hub.OnMsg(MsgEvent{FP: s.fp, Msg: m})
+	}
+	p := rf.event
+	p.Sent, p.Done = rf.got, true
+	if s.hub.OnProgress != nil {
+		s.hub.OnProgress(p)
+	}
 }
 
 // recvChunk 写入一个文件分块。
@@ -1082,6 +1394,17 @@ func (s *session) recvChunk(f *proto.Frame) {
 		return
 	}
 	if len(f.Data) > 0 {
+		// probe 之后发送方决定从头发：这时才创建/截断文件。
+		if rf.file == nil {
+			file, err := os.OpenFile(rf.path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+			if err != nil {
+				delete(s.recvFiles, f.ID)
+				s.recvMu.Unlock()
+				return
+			}
+			rf.file = file
+			rf.got = 0
+		}
 		if _, err := rf.file.Write(f.Data); err != nil {
 			_ = rf.file.Close()
 			_ = os.Remove(rf.path)
@@ -1122,7 +1445,10 @@ func (s *session) endRecv(f *proto.Frame) {
 		return
 	}
 	delete(s.recvFiles, f.ID)
-	_ = rf.file.Close()
+	if rf.file != nil {
+		_ = rf.file.Close()
+		rf.file = nil
+	}
 	s.recvMu.Unlock()
 
 	// 文件夹内的单个文件不单独产生聊天消息/进度，等 folder/end 统一记一条。
@@ -1142,12 +1468,17 @@ func (s *session) endRecv(f *proto.Frame) {
 	}
 }
 
+// cleanupRecv 连接断开时只关闭句柄，**保留半成品文件**：下次传输同一文件
+// 时接收方报出已有长度和 hash，发送方校验前缀后从断点续传。目录里对端
+// 自己多出来的文件也一律不清理。
 func (s *session) cleanupRecv() {
 	s.recvMu.Lock()
 	defer s.recvMu.Unlock()
 	for id, rf := range s.recvFiles {
-		_ = rf.file.Close()
-		_ = os.Remove(rf.path)
+		if rf.file != nil {
+			_ = rf.file.Close()
+			rf.file = nil
+		}
 		delete(s.recvFiles, id)
 	}
 	s.recvDirs = map[string]*recvDir{}
@@ -1159,6 +1490,72 @@ func newID() string {
 	b := make([]byte, 12)
 	_, _ = rand.Read(b)
 	return hex.EncodeToString(b)
+}
+
+// hashFile 计算文件完整内容的 sha256（hex）。空串表示读不出来。
+func hashFile(p string) string {
+	f, err := os.Open(p)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return ""
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// hashFilePrefix 计算文件前 n 个字节的 sha256（hex），用于校验续传的半成品。
+func hashFilePrefix(p string, n int64) string {
+	if n <= 0 {
+		return hex.EncodeToString(sha256.New().Sum(nil))
+	}
+	f, err := os.Open(p)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.CopyN(h, f, n); err != nil {
+		return ""
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// diskFree 可在测试里替换，模拟磁盘空间不足；正常运行时就是系统调用。
+var diskFree = availableBytes
+
+// spaceEnough 判断目标目录剩余空间是否够放 need 字节。预留 1 MiB 给
+// 文件系统元数据，避免刚好卡在边界上写失败。取不到空间信息时放行（不误拒）。
+func spaceEnough(dir string, need int64) bool {
+	free := diskFree(dir)
+	if free < 0 {
+		return true
+	}
+	return free >= need+(1<<20)
+}
+
+// humanSize 给提示文案用的简短体积描述。
+func humanSize(n int64) string {
+	switch {
+	case n < 1<<20:
+		return fmt.Sprintf("%d KB", max(int64(1), n/1024))
+	case n < 1<<30:
+		return fmt.Sprintf("%.1f MB", float64(n)/(1<<20))
+	default:
+		return fmt.Sprintf("%.2f GB", float64(n)/(1<<30))
+	}
+}
+
+// safeFileName 取路径最后一段做文件名，挡住空名、点与隐藏名（避免
+// 接收方用这些名字在下载目录里做出意外条目）。
+func safeFileName(name, fallback string) string {
+	name = filepath.Base(filepath.ToSlash(name))
+	if name == "" || name == "." || name == ".." || strings.HasPrefix(name, ".") {
+		return fallback
+	}
+	return name
 }
 
 func filepathBase(p string) string {

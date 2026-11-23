@@ -75,6 +75,40 @@ var reveal = ui.ElementTransition{
 	Exit:      &ui.Motion{Collapse: true},
 }
 
+// modalTransition 是弹窗的缩放淡入过渡（参照 mygo-music 的 DialogBase +
+// ElementTransition 配方）；modalTabSwap 用于弹窗里切换 tab 的内容。
+var modalTransition = ui.ElementTransition{
+	Animation: &ui.Snappy,
+	Enter:     &ui.Motion{Scale: 0.94, Y: 8},
+	Exit:      &ui.Motion{Scale: 0.97, Y: 4},
+}
+
+var modalTabSwap = ui.ElementTransition{
+	Animation: &ui.Snappy,
+	Enter:     &ui.Motion{X: 12},
+	Exit:      &ui.Motion{X: -12},
+}
+
+// animatedModal 与 ui.Modal 外观一致，但面板带入场/退场动画，解决
+// 「设置 / 二维码 / 添加好友」点开时硬切没有过渡的问题。
+func (a *application) animatedModal(c *ui.Context, key string, open *bool, fn func()) {
+	t := c.Theme()
+	// 固定 key：弹窗按打开顺序切换时，过渡状态才不会串到别的弹窗上。
+	ui.DialogBase(c.Key(key), open, func(backdrop, panel ui.Element) {
+		backdrop.Background(ui.RGBA(0, 0, 0, 0.4))
+		w, h := 1020, 700
+		if a.win != nil {
+			w, h = a.win.ContentSize()
+		}
+		panel.Padding(t.Space(5)).Gap(t.Space(3)).Radius(t.Space(2.5)).
+			Background(t.Background).
+			MaxWidth(float32(w)-t.Space(10)).MaxHeight(float32(h)-t.Space(10)).
+			Shadow(0, 10, 30, 0, ui.RGBA(0, 0, 0, 0.3)).
+			Transition(modalTransition)
+		fn()
+	})
+}
+
 // iconButton 是无边框图标按钮：悬停时浮出一圈软底色，按下微微缩一下
 // （官方实践 ui_kit 的做法）。
 func iconButton(c *ui.Context, icon *ui.SVG, size float32, color ui.Color, label string) ui.Element {

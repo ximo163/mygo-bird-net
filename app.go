@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"birdnet/internal/chat"
@@ -61,6 +62,13 @@ type application struct {
 	showSettings bool
 	nick         string
 	port         string
+	// conflictPolicy 是设置里的同名策略：suffix（自动尾缀）/ ask（每次询问）。
+	conflictPolicy string
+	// conflictMu 串行化同名询问，避免两个联系人同时传文件时弹窗互相顶掉。
+	conflictMu   sync.Mutex
+	showConflict bool
+	conflictReq  *chat.ConflictRequest
+	conflictCh   chan chat.ConflictDecision
 
 	showPeer  bool
 	peerAlias string
@@ -363,8 +371,20 @@ func run() {
 func (a *application) attachHub(hub *chat.Hub) {
 	a.hub = hub
 	a.isMobile = runtime.GOOS == "android"
+	a.conflictPolicy = hub.Settings().ConflictPolicy
 	a.refreshContacts()
 	wireHub(a)
+}
+
+// answerConflict 把用户在弹窗里的选择送回等待中的接收 goroutine。
+func (a *application) answerConflict(action string) {
+	a.showConflict = false
+	a.conflictReq = nil
+	if a.conflictCh != nil {
+		ch := a.conflictCh
+		a.conflictCh = nil
+		ch <- chat.ConflictDecision{Action: action}
+	}
 }
 
 // wireHub 把聊天事件接到窗口更新上。
@@ -405,6 +425,29 @@ func wireHub(a *application) {
 				}
 			}
 		})
+	}
+	// 同名策略为「每次询问」时，接收 goroutine 在这里等 UI 的选择。
+	hub.OnConflict = func(req chat.ConflictRequest) chat.ConflictDecision {
+		a.conflictMu.Lock()
+		defer a.conflictMu.Unlock()
+		ch := make(chan chat.ConflictDecision, 1)
+		a.update(func() {
+			r := req
+			a.conflictReq = &r
+			a.conflictCh = ch
+			a.showConflict = true
+		})
+		select {
+		case d := <-ch:
+			return d
+		case <-time.After(4 * time.Minute):
+			// 用户没理（或把弹窗关了）：按最安全的另存处理。
+			a.update(func() { a.answerConflict("suffix") })
+			return chat.ConflictDecision{Action: "suffix"}
+		}
+	}
+	hub.OnNotice = func(text string) {
+		a.update(func() { a.toast = text })
 	}
 }
 

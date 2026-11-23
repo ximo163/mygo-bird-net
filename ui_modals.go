@@ -12,8 +12,13 @@ import (
 func (a *application) modals(c *ui.Context) {
 	p := palOf(c)
 
+	// 用户点背景 / Esc 关掉同名询问：按「另存」回话，不让发送方干等超时。
+	if !a.showConflict && a.conflictCh != nil {
+		a.answerConflict("suffix")
+	}
+
 	// 添加好友
-	ui.Modal(c, &a.showAdd, func() {
+	a.animatedModal(c, "modal-add", &a.showAdd, func() {
 		ui.Text(c, "添加好友").FontSize(17).FontWeight(600)
 		ui.Row(c).Gap(8).Padding(10, 0).Children(func() {
 			for _, name := range []string{"扫码添加", "IP 直连"} {
@@ -32,15 +37,18 @@ func (a *application) modals(c *ui.Context) {
 				}
 			}
 		})
-		if a.addScan {
-			a.scanTab(c, p)
-		} else {
-			a.manualTab(c, p)
-		}
+		// tab 切换带一点横向位移，避免内容硬切。
+		ui.Box(c.Key("add-tab-" + strconv.FormatBool(a.addScan))).Transition(modalTabSwap).Children(func() {
+			if a.addScan {
+				a.scanTab(c, p)
+			} else {
+				a.manualTab(c, p)
+			}
+		})
 	})
 
 	// 我的二维码
-	ui.Modal(c, &a.showQR, func() {
+	a.animatedModal(c, "modal-qr", &a.showQR, func() {
 		ui.Text(c, "我的二维码").FontSize(17).FontWeight(600)
 		if a.isMobile {
 			ui.Column(c).Gap(10).Padding(8, 0).Children(func() {
@@ -70,13 +78,37 @@ func (a *application) modals(c *ui.Context) {
 	})
 
 	// 设置
-	ui.Modal(c, &a.showSettings, func() {
+	a.animatedModal(c, "modal-settings", &a.showSettings, func() {
 		ui.Text(c, "设置").FontSize(17).FontWeight(600)
 		ui.Column(c).Gap(8).Padding(10, 0).Children(func() {
 			ui.Text(c, "我的昵称（对方看到的就是它）").TextColor(p.muted)
 			ui.TextInput(c, &a.nick)
 			ui.Text(c, "监听端口").TextColor(p.muted)
 			ui.TextInput(c, &a.port)
+			ui.Text(c, "收到同名文件 / 文件夹时").TextColor(p.muted)
+			ui.Row(c).Gap(8).Children(func() {
+				for _, o := range []struct{ label, code string }{
+					{"自动加尾缀（默认）", "suffix"},
+					{"每次询问", "ask"},
+				} {
+					code := o.code
+					on := a.conflictPolicy == code
+					b := ui.Button(c.Key("policy-"+code), o.label).Grow(1).Radius(8)
+					bg := ui.Transparent
+					switch {
+					case on:
+						bg = p.press
+					case b.Hovered():
+						bg = p.hover
+					}
+					b.Background(b.AnimateColor("bg", bg, tabAnim)).TextColor(t_or(c, on, p))
+					if b.Clicked() {
+						a.conflictPolicy = code
+					}
+				}
+			})
+			ui.Text(c, "自动加尾缀：直接另存，不打扰你；每次询问：可选覆盖复用 / 断点续传 / 新尾缀存放。").
+				FontSize(11).TextColor(p.faint)
 			if ui.PrimaryButton(c.Key("save"), "保存").Clicked() {
 				a.saveSettings()
 				a.showSettings = false
@@ -87,7 +119,7 @@ func (a *application) modals(c *ui.Context) {
 	})
 
 	// 联系人选项
-	ui.Modal(c, &a.showPeer, func() {
+	a.animatedModal(c, "modal-peer", &a.showPeer, func() {
 		ui.Text(c, a.contactName(a.current)).FontSize(17).FontWeight(600)
 		ui.Column(c).Gap(8).Padding(10, 0).Children(func() {
 			if dn := a.contactDeviceName(a.current); dn != "" {
@@ -118,7 +150,7 @@ func (a *application) modals(c *ui.Context) {
 	})
 
 	// 连接请求（需同意）
-	ui.Modal(c, &a.showReq, func() {
+	a.animatedModal(c, "modal-req", &a.showReq, func() {
 		ui.Text(c, "连接请求").FontSize(17).FontWeight(600)
 		ui.Column(c).Gap(8).Padding(10).Children(func() {
 			if a.req != nil {
@@ -133,6 +165,35 @@ func (a *application) modals(c *ui.Context) {
 					a.respond(true)
 				}
 			})
+		})
+	})
+
+	// 同名文件/文件夹：接收方在 goroutine 上等这里的选择。
+	a.animatedModal(c, "modal-conflict", &a.showConflict, func() {
+		ui.Text(c, "收到同名文件").FontSize(17).FontWeight(600)
+		if a.conflictReq != nil {
+			r := a.conflictReq
+			kind := "文件"
+			if r.Folder {
+				kind = "文件夹"
+			}
+			ui.Column(c).Gap(6).Padding(4, 0).Children(func() {
+				ui.Textf(c, "「%s」与本机已有的%s同名（%s）", r.Name, kind, fmtSize(r.Size))
+				ui.Text(c, r.Path).FontSize(11).TextColor(p.faint).SingleLine().Shrink(1).MinWidth(0)
+			})
+		}
+		ui.Text(c, "覆盖：同目录已有完全相同的文件则直接复用；断点续传：只补齐缺少的部分；新尾缀：另存一份。").
+			FontSize(11.5).TextColor(p.muted)
+		ui.Column(c).Gap(8).Padding(6, 0).Children(func() {
+			if pillButton(c.Key("conflict-overwrite"), iconCopy, "覆盖 / 复用").Clicked() {
+				a.answerConflict("overwrite")
+			}
+			if pillButton(c.Key("conflict-resume"), iconLink, "断点续传").Clicked() {
+				a.answerConflict("resume")
+			}
+			if pillButton(c.Key("conflict-suffix"), iconFolderOpen, "新尾缀存放").Clicked() {
+				a.answerConflict("suffix")
+			}
 		})
 	})
 }

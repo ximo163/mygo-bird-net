@@ -155,3 +155,50 @@ func TestDropWithoutContact(t *testing.T) {
 		t.Error("未打开聊天时不应有投放目标")
 	}
 }
+
+// TestAnimatedModalsRender 设置与同名弹窗改用 DialogBase + 过渡后仍能正常
+// 渲染（headless 下不会 panic，且关键文案都在）。
+func TestAnimatedModalsRender(t *testing.T) {
+	dir := t.TempDir()
+	hub, err := chat.NewHub(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(hub.StopListen)
+	a := &application{hub: hub, conflictPolicy: chat.ConflictAsk}
+
+	a.showSettings = true
+	tt := ui.NewTester(a.view, 800, 600)
+	for _, want := range []string{"设置", "收到同名文件 / 文件夹时", "自动加尾缀（默认）", "每次询问"} {
+		if !tt.HasText(want) {
+			t.Errorf("设置弹窗缺少 %q，实际 %q", want, tt.Texts())
+		}
+	}
+	a.showSettings = false
+
+	req := chat.ConflictRequest{Name: "资料.zip", Size: 4096, Path: `D:\downloads\资料.zip`}
+	a.conflictReq = &req
+	a.conflictCh = make(chan chat.ConflictDecision, 1)
+	a.showConflict = true
+	tt2 := ui.NewTester(a.view, 800, 600)
+	for _, want := range []string{"收到同名文件", "覆盖 / 复用", "断点续传", "新尾缀存放"} {
+		if !tt2.HasText(want) {
+			t.Errorf("同名弹窗缺少 %q，实际 %q", want, tt2.Texts())
+		}
+	}
+	// 点「覆盖 / 复用」应把选择送回等待中的接收 goroutine。
+	// 先把 channel 存下来：answerConflict 会把 a.conflictCh 清空。
+	ch := a.conflictCh
+	if err := tt2.Click("覆盖 / 复用"); err != nil {
+		t.Errorf("点击覆盖按钮失败: %v", err)
+	}
+	tt2.Frame()
+	select {
+	case d := <-ch:
+		if d.Action != "overwrite" {
+			t.Errorf("点了覆盖却回了 %q", d.Action)
+		}
+	default:
+		t.Error("点击后没有回话")
+	}
+}
