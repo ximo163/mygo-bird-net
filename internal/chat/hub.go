@@ -239,6 +239,35 @@ func (h *Hub) Listen(port int) (int, error) {
 	return h.port, nil
 }
 
+// Relisten 更换监听端口：先在新端口上监听成功，再关闭旧 listener。
+// 这样即使新端口被占用，旧连接与旧监听也不受影响（避免"改端口改到没服务"）。
+// newPort<=0 表示随机端口。返回实际监听端口。
+func (h *Hub) Relisten(newPort int) (int, error) {
+	ln, err := net.Listen("tcp", fmt.Sprintf(":%d", newPort))
+	if err != nil {
+		return 0, fmt.Errorf("监听端口 %d 失败: %w", newPort, err)
+	}
+	got := ln.Addr().(*net.TCPAddr).Port
+	done := make(chan struct{})
+
+	h.listenMu.Lock()
+	old := h.listener
+	oldDone := h.acceptDone
+	h.listener = ln
+	h.port = got
+	h.acceptDone = done
+	h.listenMu.Unlock()
+
+	go h.acceptLoop(ln, done)
+	if old != nil {
+		_ = old.Close()
+		if oldDone != nil {
+			close(oldDone)
+		}
+	}
+	return got, nil
+}
+
 // StopListen 停止监听，不影响已建立的会话。
 func (h *Hub) StopListen() {
 	h.listenMu.Lock()
@@ -531,6 +560,52 @@ func (h *Hub) OnlineFPs() []string {
 		out = append(out, fp)
 	}
 	return out
+}
+
+// AnnouncePort 在本机监听端口确定或变化后调用，把新地址同步给所有好友：
+//   - 在线会话：直接发 addr 帧，对方立即更新通讯录里的本机 ip:port；
+//   - 离线好友：主动拨号重连（hello 帧携带新端口，对方据此更新地址），
+//     因为已是好友会自动同意，不需要用户介入。
+//
+// 老版本好友不认识 addr 帧会忽略它，但重连握手仍能更新地址，向后兼容。
+func (h *Hub) AnnouncePort() {
+	port := h.Listening()
+	if port <= 0 {
+		return
+	}
+	frame := &proto.Frame{Type: proto.TypeAddr, Port: port}
+	h.mu.Lock()
+	sessions := make([]*session, 0, len(h.sessions))
+	online := make(map[string]bool, len(h.sessions))
+	for fp, s := range h.sessions {
+		sessions = append(sessions, s)
+		online[fp] = true
+	}
+	h.mu.Unlock()
+	for _, s := range sessions {
+		_ = s.write(frame)
+	}
+	// 离线好友：主动重连，hello 带新端口。与自动重连共用去重表避免并发重复。
+	for _, ct := range h.store.ListContacts() {
+		if ct.Addr == "" || online[ct.FP] {
+			continue
+		}
+		h.reconnectMu.Lock()
+		if h.reconnecting[ct.FP] {
+			h.reconnectMu.Unlock()
+			continue
+		}
+		h.reconnecting[ct.FP] = true
+		h.reconnectMu.Unlock()
+		go func(fp, addr string) {
+			defer func() {
+				h.reconnectMu.Lock()
+				delete(h.reconnecting, fp)
+				h.reconnectMu.Unlock()
+			}()
+			_, _ = h.connect(addr, fp, reconnectConsentTimeout)
+		}(ct.FP, ct.Addr)
+	}
 }
 
 // Disconnect 主动断开与某联系人的会话。
@@ -1059,6 +1134,42 @@ func (s *session) dispatchReply(f *proto.Frame) {
 	}
 }
 
+// updatePeerAddr 处理对端发来的地址变更（TypeAddr）：用 TLS 连接里看到的
+// 对端 IP，配上对端新报的监听端口，更新通讯录里的可重连地址。
+// 只更新已是好友的记录（能建立会话本身就说明指纹已被信任），保留备注与设备名。
+func (s *session) updatePeerAddr(port int) {
+	if port <= 0 || port > 65535 {
+		return
+	}
+	host, _, err := net.SplitHostPort(s.tls.RemoteAddr().String())
+	if err != nil {
+		return
+	}
+	addr := peerAddr(host, port)
+	for _, c := range s.hub.store.ListContacts() {
+		if c.FP == s.fp {
+			if c.Addr == addr {
+				return // 没变化，不必写盘
+			}
+			c.Addr = addr
+			_ = s.hub.store.SaveContact(c)
+			s.hub.notice("好友 " + displayNameFor(c) + " 的联系方式已更新")
+			return
+		}
+	}
+}
+
+// displayNameFor 返回联系人的显示名（备注优先，其次设备名），供 Hub 层提示用。
+func displayNameFor(c Contact) string {
+	if c.Alias != "" {
+		return c.Alias
+	}
+	if c.Name != "" {
+		return c.Name
+	}
+	return "好友"
+}
+
 func (s *session) readLoop() {
 	defer func() {
 		s.hub.removeSession(s)
@@ -1108,6 +1219,10 @@ func (s *session) readLoop() {
 					s.hub.OnConnState(ConnState{FP: s.fp, Name: frame.Name, Online: true})
 				}
 			}
+		case proto.TypeAddr:
+			// 对端换了监听端口：用「连接里的对端 IP + 新端口」更新通讯录地址。
+			// 只有已是好友（当前会话存在即已建立信任）才接受，且保留备注/设备名。
+			s.updatePeerAddr(frame.Port)
 		case proto.TypePing, proto.TypeHello:
 			// 忽略
 		case proto.TypeBye:

@@ -53,7 +53,9 @@ main 包是唯一的非 internal 包，承担**全部界面职责**：状态容�
 | `sendDropped(paths)` | 拖放文件的发送入口（含防重） |
 | `sendPaths(fp, paths)` | 统一的批量发送：文件夹按原结构、文件直发 |
 | `revealPath(path)` | Windows `explorer /select,` 定位文件；文件消失退回打开原目录 |
-| `saveSettings` / `renameCurrent` | 保存设置（端口、同名策略等）/ 给当前联系人改名 |
+| `saveSettings` / `renameCurrent` | 保存设置（端口、同名策略等）/ 给当前联系人改名；改端口走 `changePort`（占用则弹框协商） |
+| `startListening(hub)` | 后台端口协商：固定端口→占用弹框→成功持久化并启动重连/地址广播 |
+| `changePort(port)` / `answerPort(port)` | 改端口（失败弹框重选，≤0 表示换随机）/ 把端口弹窗的选择送回协商 goroutine |
 | `answerConflict(action)` | 把同名弹窗里选的「覆盖复用 / 断点续传 / 新尾缀」送回等待中的接收 goroutine |
 | `firewallCommand(port)` | 生成 UAC 提权的防火墙放行命令 |
 
@@ -85,6 +87,7 @@ main 包是唯一的非 internal 包，承担**全部界面职责**：状态容�
 | 联系人选项 | 改备注、清空聊天记录、删除联系人 |
 | 连接请求 | 入站同意弹窗（同意/拒绝）；出站等待同意弹窗（可取消） |
 | 同名询问 | 收到同名文件/文件夹时让用户选：覆盖复用 / 断点续传 / 新尾缀存放；关掉弹窗按另存处理 |
+| 端口占用 | 启动/改端口时端口被占用，输入空闲端口（1-65535）或换随机端口；关掉弹窗按换随机端口处理（不让协商 goroutine 卡死） |
 
 所有弹窗统一走 `animatedModal`（`ui.DialogBase`）：面板用 `ui.Local` + `AnimatePose` 一次性入场（缩放 0.94 + 上浮 8px + 淡入），遮罩用挂在 backdrop 上的 `ElementTransition` 整体淡入淡出（退场 ghost 连同面板一起播）；添加好友的两个 tab 切换用 `enterFromX` 横向滑入。`conflictMu` 串行化同名询问，避免多人同时传文件时弹窗互相顶掉。
 

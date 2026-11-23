@@ -17,6 +17,8 @@
 | `TestAskNewSuffixKeepsOriginal` | 选新尾缀：原文件不动，另存新文件 |
 | `TestFolderOverwriteReuseKeepsExtraFiles` | 文件夹只问一次；相同文件复用、新文件送达、对端多余文件保留 |
 | `TestSettingsPersist` | 同名策略写入 settings.json，重开 Hub 仍在 |
+| `TestAddrUpdateOnPortChange` | 本机换端口后 `AnnouncePort` 通过 addr 帧让好友通讯录更新为新 `ip:port` |
+| `TestRelistenKeepsOldOnFailure` | 换端口失败（占用）时旧监听与旧会话不受影响，仍可拨号 |
 | 同意流程 | 入站弹请求 → Respond 同意 → 双方都保存联系人、双向 hello |
 | 同意方落盘 | `TestResponderSavesContact`：同意后联系人出现在通讯录 |
 | `TestCancelConnectWhileWaitingConsent` | 等待同意期间取消，Connect 返回取消错误 |
@@ -41,6 +43,8 @@
 | `TestFocusAfterEnterSend` | 聚焦输入框 → 输入 → 回车发送 → 再输入，断言焦点仍在（输入元素不重建） |
 | `TestAnimatedModalsRender` | 全部弹窗能渲染、同名弹窗三个按钮点击能回话 |
 | `TestModalEntranceAnimation` | 弹窗入场动画**确实在播**：打开后 `Tester.Advance(60ms)` 前后比对 `Image().Pix` 像素必须变化，收敛后弹窗仍在（挡住「写了动画但被框架跳过」的假实现） |
+| `TestPortOccupiedDialog` | 端口占用弹窗渲染、点「使用此端口」回传输入值、关掉弹窗回传 0（不卡协商 goroutine） |
+| `TestListenPortPersist` | 固定监听端口写入 settings.json，重开 Hub 仍在 |
 | QR 相关（main_qr_test.go） | `parseQR` 解析、`firewallCommand` 命令生成 |
 
 ## 冒烟测试（手动）

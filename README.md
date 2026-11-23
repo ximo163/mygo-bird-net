@@ -17,6 +17,7 @@ UI 标准遵循官方 [mygo-music](https://github.com/egoist/mygo) 示例实践�
 - **同名可选策略**：默认自动加尾缀；也可在设置里改为每次询问（覆盖复用 / 断点续传 / 新尾缀）
 - **文件定位**：聊天里收到的/发出的文件旁有「打开所在文件夹」按钮（Windows 资源管理器定位）
 - **二维码配对**：二维码内含本机全部局域网 IP，扫码端逐个尝试可达地址
+- **固定端口 + 自动重连**：监听端口持久化，占用时弹框让你指定、不再静默换随机；换端口会主动通知好友更新地址（好友自动信任）。好友下线再上线自动恢复会话，无需重新扫码
 - **聊天记录本地留存**：PC 存 exe 所在文件夹，Android 存应用专属目录
 - **随机默认设备名**：首次运行生成 LocalSend 风格名字（如 `Swift-Falcon-37`），开箱即互相区分；改名自动同步给好友，本机还可给好友设备注
 
@@ -105,6 +106,7 @@ mygo-bird-net/
 | Type | 方向 | 含义 |
 |---|---|---|
 | `hello` | 双向 | 握手自报：Name / FP / Platform / Port（监听端口，供重连） |
+| `addr` | → 对端 | 本机端口变了：对方用连接 IP + Port 更新通讯录地址（好友直接信任） |
 | `rename` | → 对端 | 本机改了设备名，对方更新联系人 Name（不动备注） |
 | `text` | → 对端 | 文本消息 |
 | `file-offer` | → 对端 | 文件预告：ID / FileName / FileSize |
@@ -122,13 +124,14 @@ mygo-bird-net/
 
 **Hub**（`hub.go`）：
 
-- `Listen(port)` 监听；`Connect(addr, expectFP)` 拨号（TCP 10s 超时；握手/发 hello 30s；**等待对方同意无超时**，用户可 `CancelConnect` 取消）
+- `Listen(port)` 监听（占用返回错误，由应用层弹框协商）、`Relisten(port)` 换端口（先在新端口监听成功再关旧的，失败不影响旧服务）；`Connect(addr, expectFP)` 拨号（TCP 10s 超时；握手/发 hello 30s；**等待对方同意无超时**，用户可 `CancelConnect` 取消）
 - 同意流程：入站先注册 pending 再回调 `OnPairRequest` 等界面答复；`Respond(id, allow)` 同意路径回发 hello + 保存联系人，保证双方列表一致
 - **已是好友自动同意**：通讯录里已有对端指纹则跳过询问（对方重连即自动上线）
 - **禁止自连**：入站发现对端指纹 == 本机 → 回 `bye`；出站收到 `bye` 或本机指纹 → 报「不能添加自己」；启动时清理历史自连联系人
 - 发送：`SendText`；`SendFile` / `SendFolder`（先经 `file-reply`/`folder-reply` 做空间与同名预检，再发分块；文件夹按原结构、空目录也还原、跳过符号链接）；相同文件直接复用、半成品可断点续传；300ms 节流的进度回调（文件夹按整体汇总）
 - 会话：每对端一个 `session`（读循环 + ping 循环 + 写锁），新连接替换旧连接
 - **断线自动重连**：hello 交换监听端口存成可重连 `ip:port`；`StartAutoReconnect` 后台每 4s 对离线好友重试，已是好友自动同意、无弹窗，恢复后即显示在线可发消息
+- **固定端口 + 地址同步**：监听端口写入 `settings.json`（`listenPort`），占用时弹框让你指定而非静默换随机；换端口后 `AnnouncePort` 通过 `addr` 帧通知在线好友、主动重连离线好友，通讯录地址始终是当前 `ip:port`。监听就绪后才启动重连，确保握手端口正确
 
 **Store**（`store.go`）：
 

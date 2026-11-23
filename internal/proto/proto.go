@@ -14,6 +14,7 @@ import (
 // 帧类型。
 const (
 	TypeHello       = "hello"        // 握手：自报身份
+	TypeAddr        = "addr"         // 对端监听地址变更（主动通知好友更新 ip:port）
 	TypeRename      = "rename"       // 对端改了设备名
 	TypeText        = "text"         // 文本消息
 	TypeFileOffer   = "file-offer"   // 发送文件前的预告

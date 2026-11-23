@@ -311,18 +311,15 @@ func (a *application) saveSettings() {
 	if name := strings.TrimSpace(a.nick); name != "" {
 		a.hub.SetName(name)
 	}
-	if err := a.hub.SaveSettings(chat.Settings{ConflictPolicy: a.conflictPolicy}); err != nil {
+	// 保留已持久化的监听端口，避免覆盖掉端口协商写入的值。
+	s := a.hub.Settings()
+	s.ConflictPolicy = a.conflictPolicy
+	if err := a.hub.SaveSettings(s); err != nil {
 		a.toast = "保存同名处理设置失败：" + err.Error()
 	}
 	if port, err := strconv.Atoi(strings.TrimSpace(a.port)); err == nil && port > 0 && port != a.hub.Listening() {
-		a.hub.StopListen()
-		if _, err := a.hub.Listen(port); err != nil {
-			if _, err2 := a.hub.Listen(0); err2 != nil {
-				a.toast = "开启服务失败：" + err2.Error()
-			} else {
-				a.toast = "端口被占用，已改用随机端口"
-			}
-		}
+		// changePort 内部可能弹框等待用户输入，放到 goroutine 执行，避免阻塞主线程。
+		go a.changePort(port)
 	}
 	a.refreshContacts()
 }

@@ -877,3 +877,74 @@ func TestSettingsPersist(t *testing.T) {
 		t.Fatalf("设置未持久化: %+v", h2.Settings())
 	}
 }
+
+// TestAddrUpdateOnPortChange 验证：本机换端口后主动通知在线好友，好友通讯录
+// 里保存的本机地址更新为新端口（无需重新握手/重新加好友）。
+func TestAddrUpdateOnPortChange(t *testing.T) {
+	alice, _ := newTestHub(t)
+	bob, _ := newTestHub(t)
+	bobPort, err := bob.Listen(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 首次配对。
+	if _, err := alice.Connect(fmt.Sprintf("127.0.0.1:%d", bobPort), bob.Fingerprint()); err != nil {
+		t.Fatalf("首次连接失败: %v", err)
+	}
+	waitFor(t, 5*time.Second, func() bool { return alice.IsOnline(bob.Fingerprint()) }, "Alice 首次上线")
+
+	// Alice 换到新端口（旧会话不受影响，仍是活动的）。
+	aliceOldPort := alice.Listening()
+	newPort, err := alice.Relisten(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if newPort == aliceOldPort {
+		t.Fatal("换端口后端口没变（随机端口撞车，重试即可）")
+	}
+
+	// 换端口后主动通知好友（应用层 changePort 会做这一步）。
+	alice.AnnouncePort()
+
+	// Bob 通讯录里 Alice 的地址应更新为新端口。
+	want := net.JoinHostPort("127.0.0.1", fmt.Sprint(newPort))
+	waitFor(t, 5*time.Second, func() bool {
+		for _, c := range bob.Store().ListContacts() {
+			if c.FP == alice.Fingerprint() && c.Addr == want {
+				return true
+			}
+		}
+		return false
+	}, "Bob 通讯录里 Alice 的地址未更新为新端口")
+}
+
+// TestRelistenKeepsOldOnFailure 验证：新端口被占用时 Relisten 失败，且旧的
+// 监听与旧会话都不受影响（避免"改端口改到没服务"）。
+func TestRelistenKeepsOldOnFailure(t *testing.T) {
+	alice, _ := newTestHub(t)
+	bob, _ := newTestHub(t)
+
+	occupied, err := bob.Listen(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldPort, err := alice.Listen(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 尝试把 Alice 换到被 Bob 占用的端口：应失败。
+	if _, err := alice.Relisten(occupied); err == nil {
+		t.Fatal("换到被占用端口应失败")
+	}
+	// 旧监听仍在：地址没变。
+	if alice.Listening() != oldPort {
+		t.Fatalf("失败后端口应保持 %d，实际 %d", oldPort, alice.Listening())
+	}
+	// 旧监听确实还能接受连接：用第三方 hub 拨号应能握手成功。
+	carol, _ := newTestHub(t)
+	if _, err := carol.Connect(fmt.Sprintf("127.0.0.1:%d", oldPort), alice.Fingerprint()); err != nil {
+		t.Fatalf("失败换端口后旧监听应仍可用: %v", err)
+	}
+}

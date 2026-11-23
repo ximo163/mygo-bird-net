@@ -15,7 +15,8 @@ const (
 
 // Settings 是本机的用户偏好，保存在数据目录的 settings.json。
 type Settings struct {
-	ConflictPolicy string `json:"conflictPolicy"` // suffix / ask
+	ConflictPolicy string `json:"conflictPolicy"`       // suffix / ask
+	ListenPort     int    `json:"listenPort,omitempty"` // 固定监听端口；0=尚未确定（首次用默认端口，占用则协商）
 }
 
 // DefaultSettings 返回默认设置。
@@ -25,6 +26,9 @@ func DefaultSettings() Settings { return Settings{ConflictPolicy: ConflictSuffix
 func (s Settings) Normalize() Settings {
 	if s.ConflictPolicy != ConflictSuffix && s.ConflictPolicy != ConflictAsk {
 		s.ConflictPolicy = ConflictSuffix
+	}
+	if s.ListenPort < 0 || s.ListenPort > 65535 {
+		s.ListenPort = 0
 	}
 	return s
 }

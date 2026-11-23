@@ -72,10 +72,11 @@ BirdNet 把身份、联系人、聊天记录与收到的文件都存在**数据�
 ### settings.json
 
 ```json
-{ "conflictPolicy": "suffix" }
+{ "conflictPolicy": "suffix", "listenPort": 27950 }
 ```
 
-`suffix`（默认）= 同名自动加尾缀另存；`ask` = 每次同名弹窗让用户选覆盖复用 / 断点续传 / 新尾缀。文件不存在或损坏时按默认值处理。
+- `conflictPolicy`：`suffix`（默认）= 同名自动加尾缀另存；`ask` = 每次同名弹窗让用户选覆盖复用 / 断点续传 / 新尾缀
+- `listenPort`：固定的监听端口（`0` 或缺失 = 尚未确定，首次用默认 27950）。端口被占用时应用弹框让用户改端口，选定后写回这里，之后每次启动都用该端口——这样好友保存的 `ip:port` 不会因重启漂移。文件不存在或损坏时按默认值处理。
 
 ### history/&lt;fp&gt;.jsonl
 

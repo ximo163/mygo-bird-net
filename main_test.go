@@ -241,3 +241,81 @@ func TestModalEntranceAnimation(t *testing.T) {
 		t.Error("动画结束后设置弹窗不见了")
 	}
 }
+
+// TestPortOccupiedDialog 验证端口占用弹窗：渲染提示、点「使用此端口」回传
+// 用户输入的端口、关掉弹窗回传 0（换随机端口，避免协商 goroutine 死锁）。
+func TestPortOccupiedDialog(t *testing.T) {
+	dir := t.TempDir()
+	hub, err := chat.NewHub(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(hub.StopListen)
+	a := &application{hub: hub}
+
+	a.portMsg = "端口 27950 已被占用，请换一个端口"
+	a.portInput = "28000"
+	ch := make(chan int, 1)
+	a.portCh = ch
+	a.showPort = true
+
+	tt := ui.NewTester(a.view, 800, 600)
+	for _, want := range []string{"监听端口被占用", "27950 已被占用", "使用此端口", "换一个随机端口"} {
+		if !tt.HasText(want) {
+			t.Errorf("端口弹窗缺少 %q，实际 %q", want, tt.Texts())
+		}
+	}
+	// 点「使用此端口」应把输入框里的端口送回协商 goroutine。
+	if err := tt.Click("使用此端口"); err != nil {
+		t.Fatalf("点击使用此端口失败: %v", err)
+	}
+	tt.Frame()
+	select {
+	case p := <-ch:
+		if p != 28000 {
+			t.Errorf("点了使用此端口却回了 %d", p)
+		}
+	default:
+		t.Error("点击后没有回话")
+	}
+	if a.showPort {
+		t.Error("点确认后弹窗应关闭")
+	}
+
+	// 再测关掉弹窗：应回传 0。
+	ch2 := make(chan int, 1)
+	a.portCh = ch2
+	a.showPort = true
+	tt2 := ui.NewTester(a.view, 800, 600)
+	a.showPort = false // 模拟点背景/Esc 关掉
+	tt2.Frame()
+	select {
+	case p := <-ch2:
+		if p != 0 {
+			t.Errorf("关掉弹窗应回 0（随机端口），实际 %d", p)
+		}
+	default:
+		t.Error("关掉弹窗后没有回话")
+	}
+}
+
+// TestListenPortPersist 验证固定监听端口写入 settings.json 后重启仍在。
+func TestListenPortPersist(t *testing.T) {
+	dir := t.TempDir()
+	h, err := chat.NewHub(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := h.Settings()
+	s.ListenPort = 28050
+	if err := h.SaveSettings(s); err != nil {
+		t.Fatal(err)
+	}
+	h2, err := chat.NewHub(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h2.Settings().ListenPort != 28050 {
+		t.Fatalf("监听端口未持久化: %+v", h2.Settings())
+	}
+}

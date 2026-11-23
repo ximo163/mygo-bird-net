@@ -16,7 +16,8 @@ BirdNet 的业务核心：`Hub` 管连接与会话，`Store` 管持久化。本�
 
 | API | 说明 |
 |---|---|
-| `Listen(port)` | 监听；端口被占用自动换随机端口（返回实际端口） |
+| `Listen(port)` | 监听并返回实际端口；`port=0` 为随机端口。占用时返回错误（由应用层弹框协商，不静默换随机） |
+| `Relisten(port)` | 换端口：先在**新端口监听成功**再关旧监听；失败时旧监听不变。返回实际端口 |
 | `StopListen()` / `Listening()` | 停止监听 / 当前监听端口 |
 | `Connect(addr, expectFP)` | 出站连接：TCP 拨号 10s 超时 → TLS 握手（`expectFP` 非空时钉扎校验指纹）→ 发 hello → 等对方同意（**无超时**）→ 建会话 |
 | `CancelConnect()` | 取消进行中的出站连接（关闭拨号连接，Connect 返回 `errCanceled`） |
@@ -46,7 +47,13 @@ BirdNet 的业务核心：`Hub` 管连接与会话，`Store` 管持久化。本�
 - 握手 hello 交换 `Port`（监听端口）；保存联系人时用「对端 IP + 该端口」得到可重连 `ip:port`，老版本对端退回只存 IP / 拨号地址
 - `StartAutoReconnect(interval)` / `StopAutoReconnect()`：后台定时（默认 4s）对离线联系人用保存地址重新拨号，已是好友自动同意、无弹窗
 - 同一指纹并发只跑一个重连；等待同意 8s 超时；后台重连不占用 `CancelConnect` 的目标，且传 `expectFP` 做指纹钉扎
-- 应用层在 `run()` 监听成功后调用 `StartAutoReconnect`
+- 应用层在端口协商（`startListening`）成功后才调用 `StartAutoReconnect`，确保握手 `hello.Port` 是实际端口
+
+### 端口固定与地址同步
+
+- 监听端口持久化在 `settings.json` 的 `listenPort`；启动时固定用它，占用则弹框让用户输入空闲端口（`1-65535`），循环直到成功
+- `AnnouncePort()`：端口确定/变化后调用——在线会话发 `addr` 帧即时更新；离线好友主动拨号重连，握手 `hello.Port` 带新端口。好友关系自动信任，保留备注/设备名；老版本好友忽略 `addr` 帧但重连仍能更新地址
+- `readLoop` 收到 `addr` 帧由 `updatePeerAddr` 处理：用 TLS 连接的对端 IP + 帧里的 Port 更新通讯录地址
 
 ### 发送
 
@@ -70,7 +77,7 @@ BirdNet 的业务核心：`Hub` 管连接与会话，`Store` 管持久化。本�
 
 | 项 | 说明 |
 |---|---|
-| `Settings` / `SaveSettings` | 同名策略持久化到 `settings.json`：`ConflictSuffix`（默认，自动加尾缀）/ `ConflictAsk`（每次询问） |
+| `Settings` / `SaveSettings` | 持久化到 `settings.json`：`ConflictPolicy`（`ConflictSuffix` 默认自动加尾缀 / `ConflictAsk` 每次询问）+ `ListenPort`（固定监听端口，0=未确定） |
 | `OnConflict` | 接收方遇到同名且策略为 ask 时回调；UI 阻塞等用户点「覆盖复用 / 断点续传 / 新尾缀」，未接 UI 时兜底为另存 |
 | `OnNotice` | 把「磁盘空间不足，已拒绝」等提示回传 UI |
 

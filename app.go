@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -62,6 +63,13 @@ type application struct {
 	showSettings bool
 	nick         string
 	port         string
+
+	// 端口协商：启动时若选定/默认端口被占用，弹框让用户输入端口。
+	showPort  bool
+	portMsg   string // 占用提示，如「端口 27950 已被占用」
+	portUsed  int    // 本次尝试失败的端口（弹框预填）
+	portInput string // 端口弹窗输入框的稳定绑定值
+	portCh    chan int
 	// conflictPolicy 是设置里的同名策略：suffix（自动尾缀）/ ask（每次询问）。
 	conflictPolicy string
 	// conflictMu 串行化同名询问，避免两个联系人同时传文件时弹窗互相顶掉。
@@ -94,6 +102,86 @@ func (a *application) update(fn func()) {
 	if a.win != nil {
 		a.win.Update(fn)
 	}
+}
+
+// startListening 在后台完成监听端口协商：优先用设置里持久化的端口（首次为
+// DefaultPort），被占用时弹框让用户输入新端口，循环直到成功。成功后把实际
+// 端口写回设置持久化，并通知好友更新地址。
+// 运行在 goroutine 上，UI 交互经 a.update + channel 完成。
+func (a *application) startListening(hub *chat.Hub) {
+	port := hub.Settings().ListenPort
+	if port <= 0 {
+		port = DefaultPort
+	}
+	for {
+		got, err := hub.Listen(port)
+		if err == nil {
+			// 持久化端口：之后每次启动都固定用这个端口，不会因占用与否漂移。
+			s := hub.Settings()
+			if s.ListenPort != got {
+				s.ListenPort = got
+				_ = hub.SaveSettings(s)
+			}
+			a.update(func() { a.port = strconv.Itoa(got) })
+			// 监听就绪后：先把本机新地址主动同步给好友，再启动自动重连。
+			// 这样离线好友会由 AnnouncePort 立即拨号，hello 帧带上的是实际端口。
+			hub.AnnouncePort()
+			hub.StartAutoReconnect(chat.DefaultReconnectInterval)
+			return
+		}
+		// 端口被占用：弹框让用户输入。用一次性 channel 把结果送回本 goroutine。
+		ch := make(chan int, 1)
+		a.update(func() {
+			a.portUsed = port
+			a.portMsg = fmt.Sprintf("端口 %d 已被占用，请换一个端口", port)
+			a.portInput = strconv.Itoa(port + 1) // 预填一个相邻端口，用户可直接改
+			a.portCh = ch
+			a.showPort = true
+		})
+		picked := <-ch
+		// picked>0 用用户指定端口；<=0 用随机端口。无论哪种，
+		// 只要仍被占用，下一轮 Listen 会再次失败并再次弹框，直到成功。
+		port = picked
+	}
+}
+
+// answerPort 把用户在端口弹窗里的选择送回等待中的 startListening goroutine。
+// port<=0 表示换一个（随机端口）。
+func (a *application) answerPort(port int) {
+	a.showPort = false
+	if a.portCh != nil {
+		ch := a.portCh
+		a.portCh = nil
+		ch <- port
+	}
+}
+
+// changePort 处理设置里手动改端口：新端口可用则切换并持久化、通知好友；
+// 被占用则弹框让用户重新指定（复用启动时的协商弹窗），保持旧监听不中断。
+func (a *application) changePort(port int) {
+	got, err := a.hub.Relisten(port)
+	if err != nil {
+		ch := make(chan int, 1)
+		a.update(func() {
+			a.portUsed = port
+			a.portMsg = fmt.Sprintf("端口 %d 已被占用或未授权，请换一个端口", port)
+			a.portInput = strconv.Itoa(port + 1)
+			a.portCh = ch
+			a.showPort = true
+		})
+		picked := <-ch
+		a.update(func() { a.port = strconv.Itoa(a.hub.Listening()) })
+		if picked > 0 {
+			go a.changePort(picked)
+		}
+		return
+	}
+	s := a.hub.Settings()
+	s.ListenPort = got
+	_ = a.hub.SaveSettings(s)
+	a.update(func() { a.port = strconv.Itoa(got) })
+	a.hub.AnnouncePort()
+	a.update(func() { a.toast = fmt.Sprintf("监听端口已改为 %d，已通知好友", got) })
 }
 
 // localIPs 返回缓存的本机局域网 IP。视图每帧调用，
@@ -350,12 +438,9 @@ func run() {
 		}
 		a.win = mygo.NewWindow(opts)
 
-		// 默认开始监听：固定端口被占用时退回随机端口。
-		if _, err := hub.Listen(DefaultPort); err != nil {
-			_, _ = hub.Listen(0)
-		}
-		// 开启自动重连：好友下线再上线后自动恢复会话，无需重新扫码输地址。
-		hub.StartAutoReconnect(chat.DefaultReconnectInterval)
+		// 端口协商：用持久化的固定端口，被占用则弹框让用户输入，直到成功。
+		// 监听成功后才启动自动重连与地址广播（握手时 hello.Port 必须是实际端口）。
+		go a.startListening(hub)
 		// 本机 IP 缓存的后台定时刷新（视图每帧只读缓存，避免逐帧系统调用）。
 		a.refreshIPsInBackground()
 	})

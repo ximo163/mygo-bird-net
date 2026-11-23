@@ -16,6 +16,11 @@ func (a *application) modals(c *ui.Context) {
 	if !a.showConflict && a.conflictCh != nil {
 		a.answerConflict("suffix")
 	}
+	// 端口弹窗被关掉（背景 / Esc）：按「换随机端口」回话，不让端口协商
+	// goroutine 永久阻塞在 channel 上（否则整个应用起不来）。
+	if !a.showPort && a.portCh != nil {
+		a.answerPort(0)
+	}
 
 	// 添加好友
 	a.animatedModal(c, "modal-add", &a.showAdd, func() {
@@ -163,6 +168,33 @@ func (a *application) modals(c *ui.Context) {
 				}
 				if ui.PrimaryButton(c.Key("allow"), "同意").Clicked() {
 					a.respond(true)
+				}
+			})
+		})
+	})
+
+	// 端口占用：启动时 / 改端口时占用，等待用户输入一个空闲端口。
+	a.animatedModal(c, "modal-port", &a.showPort, func() {
+		ui.Text(c, "监听端口被占用").FontSize(17).FontWeight(600)
+		ui.Column(c).Gap(8).Padding(10, 0).Children(func() {
+			if a.portMsg != "" {
+				ui.Text(c, a.portMsg).TextColor(p.danger)
+			}
+			ui.Text(c, "请输入一个未被占用的端口（1-65535）。其他设备靠它连接你。").
+				FontSize(11.5).TextColor(p.muted)
+			ui.TextInput(c, &a.portInput).Placeholder("例如 27951").AutoFocus()
+			ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
+				if ui.Button(c.Key("port-random"), "换一个随机端口").Clicked() {
+					a.answerPort(0)
+				}
+				if ui.PrimaryButton(c.Key("port-ok"), "使用此端口").Clicked() {
+					port, err := strconv.Atoi(strings.TrimSpace(a.portInput))
+					if err != nil || port < 1 || port > 65535 {
+						// 输入非法：留在弹窗，给出提示（端口协商 goroutine 仍在等 channel）。
+						a.portMsg = "请输入 1-65535 之间的端口"
+					} else {
+						a.answerPort(port)
+					}
 				}
 			})
 		})
