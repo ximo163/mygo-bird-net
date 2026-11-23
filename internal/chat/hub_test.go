@@ -1158,6 +1158,68 @@ func TestHiddenFolderNameKept(t *testing.T) {
 	}
 }
 
+// TestHiddenFolderRepeatKeepsName 同名再发一次隐藏文件夹（.cargo）时，
+// 落盘名应仍是 `.cargo.年月日时分秒`（隐藏名合法、原样保留），
+// 而不是回退成「文件夹」；隐藏文件（.gitignore）同理，尾缀为 ` (1)`。
+func TestHiddenFolderRepeatKeepsName(t *testing.T) {
+	alice, bob := connectedHubs(t)
+
+	root := filepath.Join(t.TempDir(), ".cargo")
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, ".gitignore"), []byte("target\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for i := 0; i < 2; i++ {
+		if err := alice.SendFolder(bob.Fingerprint(), root); err != nil {
+			t.Fatalf("第 %d 次 SendFolder: %v", i+1, err)
+		}
+	}
+	var names []string
+	waitFor(t, 10*time.Second, func() bool {
+		names = nil
+		for _, m := range bob.Store().History(alice.Fingerprint(), 20) {
+			if m.Dir == "in" && m.Kind == "folder" && !m.Pending && m.Path != "" {
+				names = append(names, m.Name)
+			}
+		}
+		return len(names) == 2
+	}, "Bob 未收到两次文件夹消息")
+	for _, n := range names {
+		if n != ".cargo" && !strings.HasPrefix(n, ".cargo.") {
+			t.Errorf("同名重发后文件夹名应保留 .cargo（可加时间戳尾缀），实际 %q", n)
+		}
+	}
+
+	// 隐藏文件重发：应变成 `.gitignore (1)`，不是「未命名文件」。
+	src := filepath.Join(t.TempDir(), ".gitignore")
+	if err := os.WriteFile(src, []byte("target\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		if err := alice.SendFile(bob.Fingerprint(), src); err != nil {
+			t.Fatalf("第 %d 次 SendFile: %v", i+1, err)
+		}
+	}
+	var fileNames []string
+	waitFor(t, 10*time.Second, func() bool {
+		fileNames = nil
+		for _, m := range bob.Store().History(alice.Fingerprint(), 30) {
+			if m.Dir == "in" && m.Kind == "file" && !m.Pending && m.Path != "" {
+				fileNames = append(fileNames, m.Name)
+			}
+		}
+		return len(fileNames) == 2
+	}, "Bob 未收到两次文件")
+	for _, n := range fileNames {
+		if n != ".gitignore" && !strings.HasPrefix(n, ".gitignore ") {
+			t.Errorf("同名重发后文件名应保留 .gitignore（可加 (n) 尾缀），实际 %q", n)
+		}
+	}
+}
+
 // TestFolderProgressEvents 很多小文件组成的文件夹也要有持续进度：
 // 节流按整个传输共享，发送方与接收方都会收到多次进度事件；
 // 接收方还会先收到 Pending 占位消息、完成时按同一 ID 收到正式消息。

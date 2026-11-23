@@ -1143,11 +1143,11 @@ type recvFile struct {
 // recvDir 记录一个正在接收的文件夹（按 RelPath 还原结构）。
 type recvDir struct {
 	id       string
-	name     string // 根文件夹名（最终落盘名，可能带时间戳后缀）
-	root     string // 落盘根目录绝对路径
-	total    int64  // 文件夹总字节数
-	received int64  // 已收字节（用于统一进度）
-	mode     string // overwrite / resume：文件夹级同名策略
+	name     string    // 根文件夹名（最终落盘名，可能带时间戳后缀）
+	root     string    // 落盘根目录绝对路径
+	total    int64     // 文件夹总字节数
+	received int64     // 已收字节（用于统一进度）
+	mode     string    // overwrite / resume：文件夹级同名策略
 	last     time.Time // 文件夹级进度节流（大量小文件时按文件节流会一个事件都发不出）
 }
 
@@ -1512,6 +1512,9 @@ func (s *session) beginRecv(f *proto.Frame) {
 				existingSize, existingHash = st.Size(), hashFile(target)
 			}
 		}
+		// 消息里显示实际落盘名：重名另存后（`a (1).txt`）与线上名不同，
+		// 与文件夹气泡一致，避免「气泡名」与「已保存到 …」对不上。
+		name = filepathBase(target)
 	}
 
 	// 单独文件（非文件夹内）也先给一条「传输中」占位气泡（仅 UI，不落

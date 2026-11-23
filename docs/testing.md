@@ -10,6 +10,8 @@
 |---|---|
 | 文本/文件收发 | `SendText` / `SendFile` 帧序列、双方聊天记录落盘 |
 | `TestSendFolder` | 文件夹按原结构发送：两层目录文件内容、空目录还原、符号链接跳过、同名加时间戳后缀 |
+| `TestHiddenFolderNameKept` | 隐藏名原样保留：`.cargo` 与其中的 `.gitignore` 首次传输不改名（不回退成「文件夹」/「未命名文件」） |
+| `TestHiddenFolderRepeatKeepsName` | 隐藏名同名重发：第二次落盘为 `.cargo.年月日时分秒`、文件为 `.gitignore (1)`，不出现「文件夹」目录 |
 | `TestDiskFullRejectsWholeFolder` | 空间不足整包拒绝：发送方收到「空间不足」，接收方不建任何目录/文件（替换 `diskFree` 模拟） |
 | `TestFileResume` | 半成品文件续传：只补缺口、复用原路径、不留副本 |
 | `TestResumeWrongPrefixFallsBackToFull` | 同名同长度但内容不同：前缀 hash 校验失败 → 全量覆盖为标准内容 |

@@ -70,3 +70,4 @@ Hub 的四个回调（`OnPairRequest` / `OnConnState` / `OnMsg` / `OnProgress`�
 - **自连/异常信号**：需要对方给出准确错误提示时显式发协议帧（如自连回 `bye`），不要只关闭连接——对端只会读到「握手失败」
 - **后台进程清理**（开发冒烟测试）：Git Bash 后台启动的进程在命令结束会被终止——启动/检查/清理必须在同一条命令内完成
 - **引号**：代码/配置里只用 ASCII 直引号
+- **文件名兜底逻辑只有一处口径**：空名 / `.` / `..` 才回退兜底名，点开头的隐藏名（`.cargo`、`.gitignore`）一律原样保留。目前实现在 `chat.safeFileName`，`Store.UniquePath` / `UniqueFolderPath` 复用它——**不要在新代码里另写 `strings.HasPrefix(name, ".")` 判断**（曾经 `safeFileName` 修好了、两个 Unique* 漏改，导致第二次发送 `.cargo` 变成「文件夹」）。改这类逻辑后全仓 grep 兜底字面量（「文件夹」/「未命名文件」）确认无遗漏。

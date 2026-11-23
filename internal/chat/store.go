@@ -300,11 +300,10 @@ func (s *Store) ClearHistory(fp string) {
 // UniqueFolderPath 在下载目录里为文件夹找一个落盘路径。
 // 若同名文件夹已存在，则在名字后追加 ".年月日时分秒" 后缀；
 // 极端情况下同一秒重复，再加序号。
+// 点名开头（.cargo、.git）是合法的隐藏目录名，原样保留——先前把它们
+// 回退成「文件夹」，导致同名重发时原名丢失（第一次正常、第二次变「文件夹」）。
 func (s *Store) UniqueFolderPath(name string) string {
-	clean := filepath.Base(name)
-	if clean == "" || clean == "." || clean == ".." || strings.HasPrefix(clean, ".") {
-		clean = "文件夹"
-	}
+	clean := safeFileName(name, "文件夹")
 	dir := s.DownloadsDir()
 	p := filepath.Join(dir, clean)
 	if _, err := os.Stat(p); os.IsNotExist(err) {
@@ -324,11 +323,10 @@ func (s *Store) UniqueFolderPath(name string) string {
 }
 
 // UniquePath 在 dir 里为 name 找一个不重名的路径，如 "a (1).txt"。
+// 点开头的隐藏文件（.gitignore）同样保留原名，尾缀追加在整名之后
+// （`.gitignore (1)`）——它的 `Ext` 是整个名字，主名会是空的，单独处理。
 func (s *Store) UniquePath(name string) string {
-	clean := filepath.Base(name)
-	if clean == "" || clean == "." || clean == ".." || strings.HasPrefix(clean, ".") {
-		clean = "未命名文件"
-	}
+	clean := safeFileName(name, "未命名文件")
 	dir := s.DownloadsDir()
 	p := filepath.Join(dir, clean)
 	if _, err := os.Stat(p); os.IsNotExist(err) {
@@ -336,6 +334,9 @@ func (s *Store) UniquePath(name string) string {
 	}
 	ext := filepath.Ext(clean)
 	stem := strings.TrimSuffix(clean, ext)
+	if stem == "" {
+		stem, ext = clean, ""
+	}
 	for i := 1; ; i++ {
 		p = filepath.Join(dir, fmt.Sprintf("%s (%d)%s", stem, i, ext))
 		if _, err := os.Stat(p); os.IsNotExist(err) {

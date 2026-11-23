@@ -124,7 +124,7 @@ Msg{ ID, Dir("in"/"out"), Kind("text"/"file"/"folder"), Text, Name, Size, Path, 
 | `MarkMsgsRead(fp, ids)` | 按 ID 把消息标成已读（重写 jsonl，返回实际标记数） |
 | `Unread(fp)` / `BumpUnread(fp)` / `ClearUnread(fp)` | 未读计数（`unread.json` 持久化；删除联系人时一并清掉） |
 | `ClearHistory(fp)` | 清空并删除记录文件 |
-| `UniquePath(name)` | downloads 下唯一文件名 |
+| `UniquePath(name)` / `UniqueFolderPath(name)` | downloads 下唯一文件名 / 文件夹名（空名或 `.`/`..` 才回退兜底名，点开头的隐藏名如 `.cargo` 原样保留）；`beginRecv` / `handleFolder` 落盘后按实际路径名记消息，气泡名与「已保存到 …」始终一致 |
 | `DownloadsDir` / `BaseDir` | 目录路径 |
 
 ## 并发模型
