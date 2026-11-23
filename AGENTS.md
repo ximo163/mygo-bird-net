@@ -18,7 +18,7 @@
 
 | 任务范围 | 必读文档 |
 |---|---|
-| UI / 视图 / 交互 / 动画 | `docs/conventions.md`（immediate-mode 五条纪律）+ `docs/modules/main.md` |
+| UI / 视图 / 交互 / 动画 | `docs/conventions.md`（六条纪律：immediate-mode 五条 + 存储层一条）+ `docs/modules/main.md` |
 | 协议 / 连接 / 收发 / 传输 | `docs/protocol.md` + `docs/modules/proto.md` + `docs/modules/chat.md` |
 | 身份 / 加密 / 设备名 | `docs/modules/identity.md` |
 | 存储 / 数据目录 / 持久化 | `docs/storage.md` |
@@ -89,7 +89,7 @@
 
 1. `gofmt -l .` 无输出；`go test ./...` 全绿；`go vet ./...` 无输出（**纯文档改动可跳过**这三项，但需确认没有夹带代码变更）。
 2. 文档同步已完成（规则二）——不允许“先提交代码、文档下次补”。
-3. `git status --short` 里没有不该入库的东西（`build/` 产物、`identity.json`、`contacts.json`、`history/`、`downloads/`、`transfers.json` 等用户数据）。
+3. `git status --short` 里没有不该入库的东西（`build/` 产物、`identity.json`、`birdnet.db*`、`instance.lock`、`downloads/`、`legacy-backup/` 等用户数据；旧版 `contacts.json` / `history/` / `transfers.json` 同理）。
 
 **提交要求：**
 
@@ -118,4 +118,4 @@
 - [ ] 已按规则三自动提交，`git status --short` 为空，回复中给出提交哈希
 - [ ] 需要发布时，用 `go tool mygo build`（或 `build.cmd`）重建 `build/windows-amd64/` 产物并校验 GUI 子系统
 
-> 测试阶段约定：直接在 `build/windows-amd64/` 里使用 exe，不复制到代码根目录；重建会清空该目录，聊天数据丢失可接受。
+> 测试阶段约定：直接在 `build/windows-amd64/` 里使用 exe，不复制到代码根目录；重建会清空该目录，但聊天数据已存放在 `%APPDATA%\BirdNet`，**不会丢失**。同一数据目录有单实例锁，别同时启动两个实例。

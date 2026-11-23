@@ -3,6 +3,7 @@
 ## 依赖
 
 - **Go 1.27+**——mygo 通过 go tool 机制自带构建器（`go tool mygo`）
+- **modernc.org/sqlite v1.63.0**——纯 Go SQLite 驱动（无 cgo）。`CGO_ENABLED=0` 下 Windows 与 `GOOS=android GOARCH=arm64` 均已验证该包可编译；不要换成 `mattn/go-sqlite3`（需要 cgo 与目标平台 C 工具链）
 - Android 构建：Android Studio / NDK（本机未装则跳过）
 
 ## 日常开发
@@ -34,13 +35,13 @@ build.cmd
 !!! note "测试阶段的约定（当前）"
 
     项目处于测试阶段：**直接在 `build\windows-amd64\` 里使用 exe，不复制到代码根目录**。
-    数据目录跟着 exe 走（即 `build\windows-amd64\` 里的 identity/contacts/history/downloads）。
+    数据目录已固定为 `%APPDATA%\BirdNet`（Windows）/ 应用专属目录（Android），
+    **不再跟 exe 走**。
 
-    `go tool mygo build` 每次重建会**清空**该目录——联系人、聊天记录、身份随之丢失。
-    测试阶段接受这个代价；将来转正式使用时，把数据迁到不被构建清空的目录即可
-    （例如发布版的 exe 所在目录，代码无需改动——数据目录逻辑是「exe 所在文件夹」）。
+    `go tool mygo build` 每次重建仍会清空 `build\windows-amd64\`，但那里只剩 exe，
+    聊天数据与身份不会再丢。首次运行新版会把旧目录里的数据搬过去（见[数据存储](storage.md)）。
 
-产物校验方法（可选）：解析 PE 头确认 `Subsystem = 2`（GUI），文件约 14 MB（含图标资源）：
+产物校验方法（可选）：解析 PE 头确认 `Subsystem = 2`（GUI）。引入纯 Go SQLite 驱动后体积比原先大数 MB（含图标资源，原先约 14 MB）：
 
 ```python
 import struct
@@ -68,9 +69,10 @@ go test ./...                # 全部测试
 
 !!! warning "构建会清空 build/ 输出目录"
 
-    `go tool mygo build` 重建时清空 `build/<平台>/`——exe 与其旁边的数据
-    （identity/contacts/history/downloads）都会被删掉重建。测试阶段接受此代价
-    （见上节约定）；正式使用时再迁到不被构建清空的目录。
+    `go tool mygo build` 重建时清空 `build/<平台>/`，该目录里只有 exe 与安装包，
+    **聊天数据已迁到 `%APPDATA%\BirdNet`，不会再被清掉**（见[数据存储](storage.md)）。
+    另外不要把数据目录放进网盘同步盘或网络共享盘：WAL 依赖本地文件锁与共享内存，
+    同步客户端可能只复制 `.db` 而忽略 `-wal`，导致库损坏。
 
 ## Android
 
@@ -105,4 +107,4 @@ go tool mygo build android   # 产物在 build/ 下
 
 1. `gofmt -l .` 无输出、`go vet` / `mygo vet` / `go test ./...` 全绿
 2. 根目录 exe 冒烟：启动 6–8s，`tasklist` 确认进程存在，`taskkill //F //IM BirdNet.exe` 清理
-3. 确认数据落在 exe 所在文件夹（identity.json / contacts.json / history / downloads）
+3. 确认数据落在 `%APPDATA%\BirdNet`（`identity.json` / `birdnet.db` / `downloads/`），并且 `build/` 里没有产生用户数据

@@ -1,46 +1,96 @@
 # 数据存储
 
-BirdNet 把身份、联系人、聊天记录与收到的文件都存在**数据目录**里，没有服务端、没有云端。
+BirdNet 把身份、联系人、聊天记录、传输任务与收到的文件都存在**本地**，没有服务端、没有云端。
+
+从本版起，**结构化数据统一放在单个 SQLite 数据库 `birdnet.db`**（WAL 模式），文件本体仍留在 `downloads/`。旧版散落的 `contacts.json` / `unread.json` / `transfers.json` / `history/*.jsonl` 在首次启动时一次性导入，然后归档到 `legacy-backup/`（保留不删，便于回退）。
 
 ## 目录布局
 
 ```
 <数据目录>/
-├── identity.json        # 本机身份（私钥 + 设备名）——设备唯一凭证
-├── contacts.json        # 联系人列表
-├── settings.json        # 用户设置（同名处理策略 / 监听端口）
-├── unread.json          # 每个联系人的未读消息数
-├── transfers.json       # 未完成的传输任务（断点续传的锚点，见下）
-├── history/
-│   └── <指纹>.jsonl     # 每个联系人一个 JSONL 聊天记录
-└── downloads/           # 收到的文件 / 文件夹（按原目录结构落盘）
+├── identity.json        # 本机身份（私钥 + 设备名）——仍由 internal/identity 直接管理
+├── birdnet.db           # 主数据库（WAL 模式）
+├── birdnet.db-wal       # WAL 日志（运行时出现，最后一个连接关闭时 checkpoint）
+├── birdnet.db-shm       # WAL 共享内存索引（运行时出现）
+├── instance.lock        # 单实例锁（写有 PID，退出时删除）
+├── downloads/           # 收到的文件 / 文件夹（按原目录结构落盘）
+└── legacy-backup/       # 导入成功后归档的旧 JSON 数据（可选，旧版升级才有）
+    ├── contacts.json
+    ├── settings.json
+    ├── unread.json
+    ├── transfers.json
+    └── history/
 ```
+
+> **不要把数据目录放进网盘同步盘（OneDrive / 坚果云）或网络共享盘**：WAL 依赖本地文件锁与 `-shm` 共享内存，同步客户端可能在写入中途复制 `.db` 而忽略 `-wal`，导致库损坏。备份请用 SQLite 的 `.backup` / `VACUUM INTO`，不要直接复制运行中的库文件。
 
 ## 双端位置
 
 | 平台 | 数据目录 | 说明 |
 |---|---|---|
-| **Windows** | **exe 所在文件夹** | 聊天记录跟着应用走；`dataDir()`（app.go）返回 exe 目录 |
+| **Windows** | `%APPDATA%\BirdNet`（`os.UserConfigDir()`） | 不再跟 exe 走，重建 `build/` 不会丢数据 |
 | **Android** | 应用专属目录 | `mygo.App.Path(PathDocuments)` 映射到 `getExternalFilesDir`，卸载即清除 |
 
-## 迁移逻辑
+历史上数据目录换过三个位置，当前版本保留自动迁移：
 
-历史上数据目录换过两个位置，当前版本保留了自动迁移：
+1. **`%APPDATA%\BirdNet` → exe 所在文件夹**（历史版本，旧代码 `migrateAppDataData`）
+2. **exe 所在文件夹 / 工作目录 → `%APPDATA%\BirdNet`**（本版 `migrateLegacyData`，`data_dir.go`）：只按白名单复制 `identity.json` / `contacts.json` / `settings.json` / `unread.json` / `transfers.json` / `history/` / `downloads/`，**不复制 exe 等构建产物**；目标已有 `birdnet.db` 或 `identity.json` 时视为已稳定，不再搬迁；原目录保留不删
+3. **旧 JSON → `birdnet.db`**（`internal/chat/legacy.go`）：`NewStore` 在单个事务里导入，成功才写 `meta.legacy_migrated=1` 并归档旧文件；导入失败回滚，下次启动重试
 
-1. **`%APPDATA%\BirdNet` → exe 所在文件夹**：`migrateAppDataData`（app.go）在稳定目录还没有 `identity.json` 时，把 APPDATA 里的身份/联系人/记录/下载整体 `copyTree` 迁回 exe 目录
-2. 迁移只做一次（以目标目录已有 identity 为准），旧目录保留不删（便于回退）
+迁移顺序：先由 `dataDir()` 搬目录，再由 `NewStore()` 导数据。两处都幂等。
 
-## ⚠️ 注意：数据在 build/ 输出目录里会被重建清空
+!!! note "转正式使用"
+    本版起数据目录已脱离 `build/`，`go tool mygo build` 重建**不再清空聊天数据**。
+    首次运行新版会做一次目录搬迁（若 `downloads/` 很大会耗时且占用双份空间），
+    确认无误后可手动删除旧目录。
 
-当前处于**测试阶段**，约定：直接在 `build\windows-amd64\` 里使用 exe，数据随 exe 落在该目录。
+## 数据库设计
 
-`go tool mygo build` 每次重建都会**清空** `build/` 下的输出目录——**重建一次 = 联系人、聊天记录、身份全部丢失**（项目真实踩过的坑）。测试阶段接受此代价（见[构建与部署](build.md)）。
+驱动为 **`modernc.org/sqlite v1.63.0`**：SQLite C 源码转译成纯 Go，**无 cgo**，`CGO_ENABLED=0` 可直接交叉编译（Windows / android-arm64 均已验证该包可编译）。`mattn/go-sqlite3` 需要 cgo 与目标平台 C 工具链，与「双端共用一份 Go 代码」冲突，故不采用。
 
-!!! note "转正式使用时"
+连接配置（`NewStore`，`internal/chat/store.go`）：
 
-    把数据迁到不被构建清空的目录（例如发布版 exe 的安装目录）即可，代码无需改动——
-    数据目录逻辑是「exe 所在文件夹」，exe 放哪数据就跟到哪。历史上
-    `%APPDATA%\BirdNet` 与项目根目录两种位置都验证过。
+| 项 | 值 | 说明 |
+|---|---|---|
+| `journal_mode` | `WAL` | 库级持久设置：读写不互斥，多读并行 |
+| `busy_timeout` | `5000` | 连接级：多进程偶发锁竞争时重试 5s |
+| `foreign_keys` | `ON` | 连接级 |
+| `synchronous` | `NORMAL` | 连接级：WAL 下应用崩溃不损坏，整机断电更保守可用 `FULL` |
+| `MaxOpenConns` | `4` | 读并发；写事务由 `Store.mu` 串行，SQLite 保证单写者 |
+
+用**普通文件路径**而不是 `file:` URI 打开：Windows 路径里的盘符、空格与中文在 URI 里容易踩转义坑。`journal_mode=WAL` 是库级持久设置，对所有连接生效；`busy_timeout` / `foreign_keys` / `synchronous` 是**连接级**，这里在初始化时对池里的第一条连接显式执行。写事务已由 `Store.mu` 串行，读不互相持锁，因此不依赖 `busy_timeout` 兜底；若将来放开并发写，应把这几条 PRAGMA 放进每条新连接的初始化钩子（或用 DSN 参数），不要只在启动时执行一次。
+
+### 表
+
+| 表 | 内容 |
+|---|---|
+| `meta` | `legacy_migrated` / `schema_version` 标记 |
+| `contacts` | 联系人（`fp` 主键；`alias` 备注与 `name` 设备名独立字段） |
+| `conversations` | 会话：`id`（**单聊 = 对端指纹**）、`kind`（`direct`，群聊预留 `group`）、`title` |
+| `messages` | 消息：`seq` 自增主键、`conv_id`、`msg_id`、`dir`、`kind`、`text/name/path/size`、`at`、`read/pending/failed` |
+| `conv_state` | 每会话的 `unread`、`last_read_seq`、`pinned` |
+| `settings` | 单行（`id=1`）：`conflict_policy` / `listen_port` |
+| `transfers` | 未完成的传输任务（断点续传锚点） |
+| `conversation_members` | **预留**：群成员与各自的已读位点 |
+| `read_receipts` | **预留**：群聊按成员的已读回执（当前单聊用 `messages.read`） |
+| `files` | **预留**：文件元数据（`sha256` / `size` / `rel_path` / `ref_count`），大 Blob 不入库 |
+| `transfer_pieces` | **预留**：BT 分片的 per-peer 状态 |
+
+预留表在本次一并建好，是为了后续群聊 / BT 不再做二次迁移；当前版本不写入。
+
+索引：`(conv_id, seq DESC)` 让 `History` 的分页变成 `WHERE conv_id=? ORDER BY seq DESC LIMIT ?`，只取需要的行，不再读整个历史文件；`(conv_id, msg_id)` 支撑已读回执的 `UPDATE ... WHERE msg_id IN (...)`。
+
+### 关键行为变化（对外 API 不变）
+
+| 操作 | 旧版 JSON | 现在 |
+|---|---|---|
+| `History(fp, limit)` | 整文件 `ReadFile` + 全行解析后切尾部 | 索引分页查询，O(limit) |
+| `MarkMsgsRead` | 读全文件 + **重写整个 jsonl** | 一条带索引的 `UPDATE`，返回实际变更数 |
+| `SaveContact` / `BumpUnread` / `SaveSettings` | 全量重写各自 JSON 文件 | 单条 UPSERT / UPDATE |
+| `SaveXfer` / `DropXfer` | 原子替换整个 `transfers.json` | 单条 UPSERT / DELETE |
+| 崩溃一致性 | 追加半行可能损坏；`os.WriteFile` 非原子 | 事务 + WAL，半截写入不会破坏库 |
+
+`Store` 的全部对外方法签名保持不变（`History` / `AppendMsg` / `MarkMsgsRead` / `Unread` / `ClearHistory` / `UniquePath` / `Xfers` 等），所以 Hub 与界面层零改动。
 
 ## 各文件内容
 
@@ -53,68 +103,53 @@ BirdNet 把身份、联系人、聊天记录与收到的文件都存在**数据�
 }
 ```
 
-见 [internal/identity](modules/identity.md)。**丢失 = 身份重建**：指纹变化，对端会视为新设备，需重新同意或扫码。
+见 [internal/identity](modules/identity.md)。**丢失 = 身份重建**：指纹变化，对端会视为新设备，需重新同意或扫码。它不进数据库，仍由 `internal/identity` 直接读写。
 
-### contacts.json
+### 联系人 / 设置 / 未读（原 JSON 文件）
 
-```json
-[
-  {
-    "fp": "64位十六进制指纹",
-    "alias": "本机备注（可空）",
-    "name": "对方设备名（rename 同步）",
-    "addr": "192.168.1.5:27950（最近地址）",
-    "addedAt": "2026-11-23T09:00:00+08:00"
-  }
-]
-```
-
-显示优先级：`alias`（备注）> `name`（设备名）。备注与设备名是独立字段，互不覆盖。
-
-### settings.json
+字段含义不变，只是搬进了表：
 
 ```json
+// contacts.json（旧）→ contacts 表
+[{ "fp": "64位十六进制指纹", "alias": "本机备注（可空）", "name": "对方设备名（rename 同步）",
+   "addr": "192.168.1.5:27950（最近地址）", "addedAt": "2026-11-23T09:00:00+08:00" }]
+
+// settings.json（旧）→ settings 表
 { "conflictPolicy": "suffix", "listenPort": 27950 }
+
+// unread.json（旧）→ conv_state.unread
+{ "<指纹>": 3 }
 ```
 
-- `conflictPolicy`：`suffix`（默认）= 同名自动加尾缀另存；`ask` = 每次同名弹窗让用户选覆盖复用 / 断点续传 / 新尾缀
-- `listenPort`：固定的监听端口（`0` 或缺失 = 尚未确定，首次用默认 27950）。端口被占用时应用弹框让用户改端口，选定后写回这里，之后每次启动都用该端口——这样好友保存的 `ip:port` 不会因重启漂移。文件不存在或损坏时按默认值处理。
+- 显示优先级：`alias`（备注）> `name`（设备名），两者互不覆盖
+- `conflictPolicy`：`suffix`（默认）= 同名自动加尾缀另存；`ask` = 每次同名弹窗
+- `listenPort`：固定的监听端口（`0` 或缺失 = 尚未确定，首次用默认 27950）；端口占用时应用弹框让用户改端口，选定后写回。换端口会主动通知好友更新地址
+- 未读计数：用户不在某会话时收到消息 +1，打开清零，删除联系人时清掉
 
-### history/&lt;fp&gt;.jsonl
+### history/&lt;fp&gt;.jsonl（旧）→ messages 表
 
-每行一条消息（JSONL，追加写）：
+旧格式每行一条消息（JSONL，追加写）：
 
 ```json
 {"id":"...","dir":"in","kind":"text","text":"你好","at":"..."}
 {"id":"...","dir":"out","kind":"file","name":"报表.xlsx","size":12345,"path":"D:\\原路径","at":"..."}
 ```
 
-- 接收的文件消息 `path` = 保存位置（downloads 下）；发送的 = 原文件路径——「打开所在文件夹」按钮依赖它
-- 每条消息都有 `id`（双方一致，已读回执对账键）；发出的消息被对方回执已读后 `read` 变 true（气泡单对钩→双对钩）
-- `History(fp, limit)` 读最近 limit 条后反转为正序
-
-### unread.json
-
-```json
-{ "<指纹>": 3 }
-```
-
-- 用户当前**不在**某联系人的会话里时收到消息，计数 +1；打开会话清零
-- 侧栏未读徽章从这里读；删除联系人时对应条目一并删除；文件损坏当空表处理
+导入时按文件行序插入，`seq` 递增，与旧版 `History` 的返回顺序一致。接收的文件消息 `path` = 保存位置（downloads 下）；发送的 = 原文件路径——「打开所在文件夹」按钮依赖它。每条消息都有 `id`（双方一致，已读回执对账键）。
 
 ### downloads/
 
-收到的文件统一落在这里；普通文件重名自动加 ` (1)` 后缀（`UniquePath`）；文件夹按原目录结构落盘，同名文件夹加 `.年月日时分秒` 后缀（`UniqueFolderPath`），不覆盖前一次接收。**点开头的隐藏名（`.cargo`、`.gitignore`）是合法名字，原样保留**——这两个函数只在名字为空或 `.` / `..` 时才回退成「未命名文件」/「文件夹」，否则同名重发隐藏文件夹会得到 `文件夹` 目录、原名丢失。
+收到的文件统一落在这里；普通文件重名自动加 ` (1)` 后缀（`UniquePath`）；文件夹按原目录结构落盘，同名文件夹加 `.年月日时分秒` 后缀（`UniqueFolderPath`），不覆盖前一次接收。**点开头的隐藏名（`.cargo`、`.gitignore`）是合法名字，原样保留**。同名策略为「每次询问」时由用户决定覆盖复用 / 断点续传 / 新尾缀存放；连接中断时半成品保留供续传，应用不主动清理。接收前按总大小预检磁盘空间，不足整包拒绝。
 
-若设置里选了「每次询问」，同名时由用户决定：覆盖（内容完全相同则直接复用，其余覆盖）、断点续传（保留半成品，下次只补缺口）、新尾缀存放。**连接中断时半成品文件会保留在 downloads 里**（供续传），应用不会主动清理目录里对端多出来的文件。接收前会按总大小预检磁盘空间，不足则整包拒绝、不落任何文件。
+文件本体**不入库**：库里只存 `path` 与 `size`，避免大 Blob 撑大数据库、拖慢备份。
 
-### transfers.json
+### transfers.json（旧）→ transfers 表
 
-断点续传的任务表：每开始一次传输就写一条，正常完成时删除；中断/退出留下记录，重连握手后双方交换任务表（`xfer` 帧）自动续传。
+断点续传的任务表：每开始一次传输写一条，正常完成删除；中断/退出留下记录，重连握手后双方交换任务 ID（`xfer` 帧）自动续传。
 
 | 字段 | 说明 |
 |---|---|
-| `id` | 传输 ID（文件夹为 FolderID，单文件为文件 ID）——续传**沿用**它，接收方靠它认领上次的落盘目录 |
+| `id` | 传输 ID（文件夹为 FolderID，单文件为文件 ID）——续传**沿用** |
 | `dir` | `in` 本机在收 / `out` 本机在发 |
 | `kind` | `file` / `folder` |
 | `peer` | 对端指纹 |
@@ -123,6 +158,13 @@ BirdNet 把身份、联系人、聊天记录与收到的文件都存在**数据�
 | `size` | 总字节数 |
 | `at` | 创建时间（RFC3339）；超过 7 天（`xferTTL`）在启动时清理 |
 
-- 续传时接收方**直接认领 `path`**，不再走同名策略（否则会另存成 `.cargo.年月日时分秒`，已收的字节白费）
-- 发送方只续传「对方仍列为未完成」的任务；对方没列的视为已完成，删掉任务不重发
-- 删掉本文件不会丢已收到的数据，只是失去自动续传能力（下次同名会按策略另存）
+续传认领、对端列表权威、空列表也要发等规则见 [协议与流程](protocol.md)。
+
+## 并发与稳定性约定
+
+详细纪律见 [实现约定](conventions.md)，这里列与存储直接相关的：
+
+- **写事务必须短**：事务里只放几条 SQL，禁止文件 IO、网络等待、`a.update`、等用户弹窗（`OnConflict` 阻塞等待是 UI 层的事，绝不包在事务里）
+- **视图禁止查库**：DB 查询也是系统调用，`view()` 每帧重建，只能读 `application` 缓存；后台查好经 `a.update` 写回
+- **单实例**：`instance.lock`（`instance.go`）用 PID 锁保证同一数据目录只有一个进程；崩溃残留的陈旧锁会自动清理
+- **关闭**：`Hub.Close()` 停重连与监听后调用 `Store.Close()`，让 WAL 完成 checkpoint；测试用 `t.Cleanup(h.Close)` 释放临时目录句柄

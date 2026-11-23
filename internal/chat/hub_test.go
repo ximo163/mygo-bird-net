@@ -27,7 +27,7 @@ func newTestHub(t *testing.T) (*Hub, string) {
 		t.Fatalf("NewHub: %v", err)
 	}
 	h.ConsentHook = func(req PairRequest) bool { return true }
-	t.Cleanup(h.StopListen)
+	t.Cleanup(h.Close)
 	return h, dir
 }
 
@@ -180,7 +180,7 @@ func TestRefuseConnection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(bob.StopListen)
+	t.Cleanup(bob.Close)
 	bob.ConsentHook = func(req PairRequest) bool { return false }
 	port, err := bob.Listen(0)
 	if err != nil {
@@ -204,7 +204,7 @@ func TestContactPersistence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(h2.StopListen)
+	t.Cleanup(h2.Close)
 	list := h2.Store().ListContacts()
 	if len(list) != 1 || list[0].Name != "老王" {
 		t.Fatalf("联系人未持久化: %+v", list)
@@ -218,7 +218,7 @@ func newHubStore(t *testing.T, dir string) *Hub {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(h.StopListen)
+	t.Cleanup(h.Close)
 	return h
 }
 
@@ -293,7 +293,7 @@ func TestCancelConnectWhileWaitingConsent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(bob.StopListen)
+	t.Cleanup(bob.Close)
 	release := make(chan struct{})
 	bob.ConsentHook = func(req PairRequest) bool {
 		<-release // 挂起同意流程，模拟用户一直不答复
@@ -415,7 +415,7 @@ func TestAutoReconnectAfterPeerRestart(t *testing.T) {
 	}
 
 	// 模拟 Bob 进程退出：停监听 + 断开，Alice 侧应转为离线。
-	bob.StopListen()
+	bob.Close()
 	bob.Disconnect(alice.Fingerprint())
 	waitFor(t, 5*time.Second, func() bool { return !alice.IsOnline(bob.Fingerprint()) }, "Alice 未见 Bob 离线")
 
@@ -427,7 +427,7 @@ func TestAutoReconnectAfterPeerRestart(t *testing.T) {
 	bob2.ConsentHook = nil // 走真实流程：已是好友应自动同意
 	prompts := 0
 	bob2.OnPairRequest = func(req PairRequest) { prompts++ }
-	defer bob2.StopListen()
+	defer bob2.Close()
 	if _, err := bob2.Listen(bobPort); err != nil {
 		t.Fatalf("Bob 重启后监听失败: %v", err)
 	}
@@ -573,10 +573,12 @@ func TestRandomDeviceName(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer h1.Close()
 	h2, err := NewHub(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer h2.Close()
 	if h1.Name() == "" || h1.Name() == "我的设备" || h2.Name() == "我的设备" {
 		t.Fatalf("设备名应为随机生成: %q / %q", h1.Name(), h2.Name())
 	}
@@ -588,6 +590,7 @@ func TestRandomDeviceName(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer h3.Close()
 	if h3.Name() != h1.Name() {
 		t.Fatalf("重开目录后设备名变了: %q -> %q", h1.Name(), h3.Name())
 	}
@@ -597,6 +600,7 @@ func TestRandomDeviceName(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer h4.Close()
 	if h4.Name() != "信鸽工作站" {
 		t.Fatalf("改名未持久化: %q", h4.Name())
 	}
@@ -863,6 +867,7 @@ func TestSettingsPersist(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer h.Close()
 	if h.Settings().ConflictPolicy != ConflictSuffix {
 		t.Fatalf("默认应为自动加尾缀: %+v", h.Settings())
 	}
@@ -873,6 +878,7 @@ func TestSettingsPersist(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer h2.Close()
 	if h2.Settings().ConflictPolicy != ConflictAsk {
 		t.Fatalf("设置未持久化: %+v", h2.Settings())
 	}
@@ -997,6 +1003,7 @@ func TestReadReceipt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer alice2.Close()
 	found := false
 	for _, mm := range alice2.History(bob.Fingerprint(), 10) {
 		if mm.ID == m.ID {
@@ -1015,6 +1022,7 @@ func TestUnreadCounter(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer s.Close()
 	fp := "abc123"
 	s.BumpUnread(fp)
 	s.BumpUnread(fp)
@@ -1026,6 +1034,7 @@ func TestUnreadCounter(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer s2.Close()
 	if s2.Unread(fp) != 2 {
 		t.Fatalf("重启后未读计数丢失: %d", s2.Unread(fp))
 	}
@@ -1035,6 +1044,7 @@ func TestUnreadCounter(t *testing.T) {
 	}
 	// 再重开确认清零也持久化。
 	s3, _ := NewStore(dir)
+	defer s3.Close()
 	if s3.Unread(fp) != 0 {
 		t.Fatal("清零未持久化")
 	}
@@ -1468,6 +1478,11 @@ func TestFileResumeAfterRestart(t *testing.T) {
 		t.Errorf("续传不应另存副本，实际 downloads=%v", names)
 	}
 	waitFor(t, 5*time.Second, func() bool { return len(alice.Store().Xfers()) == 0 }, "陈旧任务应被清掉")
+	// 文件内容写完与聊天记录落盘是两个回调，SQLite 下可能差几毫秒；
+	// 先等消息出现再断言条数，避免全量并发跑时偶发读到空列表。
+	waitFor(t, 5*time.Second, func() bool {
+		return len(bob.Store().History(alice.Fingerprint(), 20)) == 1
+	}, "接收方应记下一条文件消息")
 	if msgs := bob.Store().History(alice.Fingerprint(), 20); len(msgs) != 1 || msgs[0].Name != "报告.bin" {
 		t.Errorf("应收敛成一条消息，实际 %+v", msgs)
 	}

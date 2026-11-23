@@ -2,14 +2,10 @@ package main
 
 import (
 	"fmt"
-	"io"
 	"log"
-	"os"
-	"path/filepath"
 	"runtime"
 	"sort"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -95,6 +91,8 @@ type application struct {
 	lastDropAt  time.Time // 最近一次拖放的处理时间
 
 	toast string
+
+	startupErr string // 启动失败原因（实例锁冲突 / 初始化失败）：全屏显示
 }
 
 // update 在主线程上运行 fn 并重绘（win 尚未创建时忽略）。
@@ -359,118 +357,19 @@ func fmtSize(n int64) string {
 	}
 }
 
-// dataDir 返回数据目录：PC 是 exe 所在文件夹（聊天记录跟着应用走）；
-// go run / mygo dev / 冒烟测试的 exe 在临时目录里，退回工作目录。
-// Android 是应用专属目录。
-//
-// 注意：`go tool mygo build` 重建时会清空 build/ 下的输出目录——
-// 长期使用请把 exe 放在固定文件夹（项目根目录已放一份），否则重建
-// 会连同旁边的聊天数据一起删掉。
-func dataDir() string {
-	if runtime.GOOS == "android" {
-		// PathDocuments 在 Android 上由宿主映射为 getExternalFilesDir（应用专属目录）。
-		if d, err := mygo.App.Path(mygo.PathDocuments); err == nil {
-			return d
-		}
-		return os.TempDir()
-	}
-	exe, err := os.Executable()
-	if err == nil {
-		if real, err := filepath.EvalSymlinks(exe); err == nil {
-			exe = real
-		}
-		dir := filepath.Dir(exe)
-		if !strings.Contains(dir, os.TempDir()) &&
-			!strings.Contains(filepath.Base(filepath.Dir(dir)), "go-build") &&
-			!strings.Contains(filepath.Base(dir), ".staging-") {
-			migrateAppDataData(dir)
-			return dir
-		}
-	}
-	if wd, err := os.Getwd(); err == nil {
-		migrateAppDataData(wd)
-		return wd
-	}
-	return "."
-}
-
-// migrateAppDataData 把此前临时存放在 %APPDATA%\BirdNet 的数据
-// （身份/联系人/聊天记录/下载）搬回 exe 所在文件夹。只在 exe 目录
-// 还没有身份文件时做一次，搬完原目录保持原样。
-func migrateAppDataData(dst string) {
-	if _, err := os.Stat(filepath.Join(dst, "identity.json")); err == nil {
-		return
-	}
-	if runtime.GOOS != "windows" {
-		return
-	}
-	src := filepath.Join(os.Getenv("APPDATA"), "BirdNet")
-	if src == "" {
-		return
-	}
-	if _, err := os.Stat(filepath.Join(src, "identity.json")); err != nil {
-		return
-	}
-	if err := copyTree(src, dst); err != nil {
-		log.Printf("迁移数据失败（从 %s 到 %s）: %v", src, dst, err)
-		return
-	}
-	log.Printf("已把数据从 %s 迁移回 %s", src, dst)
-}
-
-// copyTree 递归复制 src 下的普通文件与目录到 dst（不跟随符号链接）。
-func copyTree(src, dst string) error {
-	st, err := os.Lstat(src)
-	if err != nil {
-		return err
-	}
-	if st.Mode()&os.ModeSymlink != 0 {
-		return nil
-	}
-	if !st.IsDir() {
-		in, err := os.Open(src)
-		if err != nil {
-			return err
-		}
-		defer in.Close()
-		out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, st.Mode().Perm())
-		if err != nil {
-			return err
-		}
-		_, err = io.Copy(out, in)
-		if cerr := out.Close(); err == nil {
-			err = cerr
-		}
-		return err
-	}
-	if err := os.MkdirAll(dst, st.Mode().Perm()); err != nil {
-		return err
-	}
-	entries, err := os.ReadDir(src)
-	if err != nil {
-		return err
-	}
-	for _, e := range entries {
-		if err := copyTree(filepath.Join(src, e.Name()), filepath.Join(dst, e.Name())); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 // run 启动应用：初始化枢纽、开窗口、默认开始监听。
 func run() {
 	app := mygo.App
 	app.SetName("BirdNet")
 
-	a := &application{}
-	app.WhenReady(func() {
-		hub, err := chat.NewHub(dataDir())
-		if err != nil {
-			log.Fatal(err)
-		}
-		a.attachHub(hub)
+	a := &application{isMobile: runtime.GOOS == "android"}
+	dir := dataDir()
+	release, lockErr := acquireInstanceLock(dir)
+	if lockErr == nil {
+		defer release()
+	}
 
+	app.WhenReady(func() {
 		opts := mygo.WindowOptions{
 			Title:           "BirdNet",
 			Width:           1020,
@@ -486,6 +385,21 @@ func run() {
 			opts.TitleBarStyle = mygo.TitleBarHidden
 			opts.TitleBarHeight = topBarHeight
 		}
+
+		// 启动失败也要开窗口：GUI 子系统没有控制台，错误必须画在界面上。
+		if lockErr != nil {
+			a.startupErr = lockErr.Error()
+			a.win = mygo.NewWindow(opts)
+			return
+		}
+		hub, err := chat.NewHub(dir)
+		if err != nil {
+			a.startupErr = fmt.Sprintf("初始化失败：%v", err)
+			log.Printf("初始化失败: %v", err)
+			a.win = mygo.NewWindow(opts)
+			return
+		}
+		a.attachHub(hub)
 		a.win = mygo.NewWindow(opts)
 
 		// 端口协商：用持久化的固定端口，被占用则弹框让用户输入，直到成功。

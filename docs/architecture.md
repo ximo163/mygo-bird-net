@@ -13,13 +13,13 @@ BirdNet 是单项目双端应用（Windows + Android 共用同一份 Go 代码�
                │ hub 回调 OnMsg / OnConnState / OnPairRequest / OnProgress
 ┌──────────────▼──────────── internal/chat（核心层） ──────────────┐
 │  Hub：监听 / 拨号 / 同意流程 / 会话管理 / 收发与进度              │
-│  Store：联系人 + 聊天记录（JSONL）+ 收件目录                    │
+│  Store：联系人 + 聊天记录 + 传输状态（SQLite）+ 收件目录         │
 └──────┬──────────────────────┬────────────────────────────────────┘
        │                      │
 ┌──────▼─────────┐   ┌────────▼─────────┐   ┌────────────────────┐
 │ internal/      │   │ internal/proto   │   │ identity.json /    │
-│ identity       │   │ TLS 上的 JSON 行 │   │ contacts.json /    │
-│ ed25519+证书   │   │ 帧编解码          │   │ history/*.jsonl    │
+│ identity       │   │ TLS 上的 JSON 行 │   │ birdnet.db (WAL) / │
+│ ed25519+证书   │   │ 帧编解码          │   │ downloads/         │
 └────────────────┘   └──────────────────┘   └────────────────────┘
 ```
 
@@ -49,7 +49,9 @@ goroutine（网络）                     主线程（UI 帧循环）
 | 窗口、draft、聊天滚动、弹窗开关、二维码勾选、IP 缓存、toast、传输进度 | `application`（main 包） | 进程内 |
 | 会话、pending 同意请求、监听端口 | `Hub`（chat 包） | 进程内 |
 | 身份、设备名 | `Identity`（identity 包） | 持久化 `identity.json` |
-| 联系人、聊天记录 | `Store`（chat 包） | 持久化 JSON 文件 |
+| 联系人、聊天记录、设置、传输任务 | `Store`（chat 包） | 持久化 `birdnet.db`（WAL） |
+| 收到的文件 | `downloads/`（文件系统） | 持久化；库里只存路径与大小 |
+| 实例锁 | `instance.lock`（main 包） | 进程内持有，退出删除 |
 
 ## 关键事件流
 

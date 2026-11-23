@@ -1,11 +1,6 @@
 package chat
 
-import (
-	"encoding/json"
-	"errors"
-	"os"
-	"path/filepath"
-)
+import "errors"
 
 // 同名文件/文件夹的处理策略。
 const (
@@ -13,7 +8,7 @@ const (
 	ConflictAsk    = "ask"    // 每次同名都弹窗让用户选
 )
 
-// Settings 是本机的用户偏好，保存在数据目录的 settings.json。
+// Settings 是本机的用户偏好，保存在 birdnet.db 的 settings 表（单行）。
 type Settings struct {
 	ConflictPolicy string `json:"conflictPolicy"`       // suffix / ask
 	ListenPort     int    `json:"listenPort,omitempty"` // 固定监听端口；0=尚未确定（首次用默认端口，占用则协商）
@@ -33,33 +28,24 @@ func (s Settings) Normalize() Settings {
 	return s
 }
 
-func (s *Store) settingsPath() string { return filepath.Join(s.base, "settings.json") }
-
-// Settings 读取本机设置；文件不存在或坏了都用默认值。
+// Settings 读取本机设置（存在 settings 表的单行里）；读不到用默认值。
 func (s *Store) Settings() Settings {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	data, err := os.ReadFile(s.settingsPath())
-	if err != nil {
-		return DefaultSettings()
-	}
 	var v Settings
-	if err := json.Unmarshal(data, &v); err != nil {
+	if err := s.db.QueryRow(`SELECT conflict_policy, listen_port FROM settings WHERE id = 1`).
+		Scan(&v.ConflictPolicy, &v.ListenPort); err != nil {
 		return DefaultSettings()
 	}
 	return v.Normalize()
 }
 
-// SaveSettings 写入本机设置。
+// SaveSettings 写入本机设置（事务由单条 UPDATE 完成，不需要重写整个文件）。
 func (s *Store) SaveSettings(v Settings) error {
 	v = v.Normalize()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	data, err := json.MarshalIndent(v, "", "  ")
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(s.settingsPath(), data, 0o600)
+	_, err := s.db.Exec(`UPDATE settings SET conflict_policy = ?, listen_port = ? WHERE id = 1`,
+		v.ConflictPolicy, v.ListenPort)
+	return err
 }
 
 // ConflictRequest 是接收方遇到同名文件/文件夹时发给 UI 的询问。

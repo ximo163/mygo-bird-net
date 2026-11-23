@@ -1,15 +1,17 @@
 package chat
 
 import (
-	"encoding/json"
+	"database/sql"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"sync"
 	"time"
+
+	_ "modernc.org/sqlite"
 )
 
 // Contact 是通讯录里的一个联系人。
@@ -42,26 +44,191 @@ type Msg struct {
 	Failed  bool   `json:"failed,omitempty"`  // 仅 UI：这次传输失败了（不落盘）
 }
 
-// Store 管理本地留存：联系人、聊天记录（每个联系人一个 JSONL 文件）、
-// 收到的文件目录、未完成的传输任务（transfers.json，见 xfer.go）。
+// Store 管理本地留存：联系人、聊天记录、传输任务与收到的文件。
+//
+// 数据全部落在单个 SQLite 文件 birdnet.db（WAL 模式），文件本体仍放在
+// downloads/ 里，库里只存路径与大小。对外 API 与旧版 JSON 存储完全一致，
+// 调用方（Hub / 界面层）无需改动。
+//
+// 并发模型：SQLite 是单写者，s.mu 只用来把写事务串行化；读操作不加锁，
+// 靠 WAL 快照与写事务并发执行。事务里只放几条 SQL，绝不做文件/网络 IO。
 type Store struct {
-	mu       sync.Mutex
-	base     string // 数据目录
-	contacts []Contact
-	unread   map[string]int // 每个联系人的未读消息数（持久化到 unread.json）
-	xfers    []Xfer         // 未完成的传输任务（持久化到 transfers.json）
+	mu     sync.Mutex // 串行化写事务（读不受影响）
+	base   string
+	db     *sql.DB
+	closed bool
 }
 
-// NewStore 打开 base 下的数据目录。
+const dbFileName = "birdnet.db"
+
+// dbSchema 一次把当前功能与后续群聊 / BT 需要的表都建好，避免二次迁移。
+// 单聊的 conv_id 就是对端指纹；conversation_members / read_receipts /
+// files / transfer_pieces 是群聊与 BT 阶段的预留结构，当前不写入。
+const dbSchema = `
+CREATE TABLE IF NOT EXISTS meta (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS contacts (
+  fp TEXT PRIMARY KEY,
+  alias TEXT NOT NULL DEFAULT '',
+  name TEXT NOT NULL DEFAULT '',
+  addr TEXT NOT NULL DEFAULT '',
+  added_at TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS conversations (
+  id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL DEFAULT 'direct',
+  title TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS messages (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  conv_id TEXT NOT NULL,
+  msg_id TEXT NOT NULL DEFAULT '',
+  dir TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  text TEXT NOT NULL DEFAULT '',
+  name TEXT NOT NULL DEFAULT '',
+  path TEXT NOT NULL DEFAULT '',
+  size INTEGER NOT NULL DEFAULT 0,
+  at TEXT NOT NULL,
+  read INTEGER NOT NULL DEFAULT 0,
+  pending INTEGER NOT NULL DEFAULT 0,
+  failed INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_messages_conv_seq ON messages(conv_id, seq DESC);
+CREATE INDEX IF NOT EXISTS idx_messages_conv_msg ON messages(conv_id, msg_id);
+CREATE TABLE IF NOT EXISTS conv_state (
+  conv_id TEXT PRIMARY KEY,
+  unread INTEGER NOT NULL DEFAULT 0,
+  last_read_seq INTEGER NOT NULL DEFAULT 0,
+  pinned INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS settings (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  conflict_policy TEXT NOT NULL DEFAULT 'suffix',
+  listen_port INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS transfers (
+  id TEXT PRIMARY KEY,
+  dir TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  peer TEXT NOT NULL,
+  name TEXT NOT NULL,
+  path TEXT NOT NULL,
+  size INTEGER NOT NULL DEFAULT 0,
+  at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_transfers_dir_peer ON transfers(dir, peer);
+CREATE TABLE IF NOT EXISTS conversation_members (
+  conv_id TEXT NOT NULL,
+  fp TEXT NOT NULL,
+  role TEXT NOT NULL DEFAULT 'member',
+  last_read_seq INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (conv_id, fp)
+);
+CREATE TABLE IF NOT EXISTS read_receipts (
+  conv_id TEXT NOT NULL,
+  msg_id TEXT NOT NULL,
+  fp TEXT NOT NULL,
+  at TEXT NOT NULL,
+  PRIMARY KEY (conv_id, msg_id, fp)
+);
+CREATE TABLE IF NOT EXISTS files (
+  file_id TEXT PRIMARY KEY,
+  sha256 TEXT NOT NULL DEFAULT '',
+  size INTEGER NOT NULL DEFAULT 0,
+  rel_path TEXT NOT NULL DEFAULT '',
+  ref_count INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS transfer_pieces (
+  transfer_id TEXT NOT NULL,
+  peer_fp TEXT NOT NULL DEFAULT '',
+  idx INTEGER NOT NULL,
+  state INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (transfer_id, peer_fp, idx)
+);
+`
+
+// NewStore 打开 base 下的数据库；首次运行会把同目录里的旧 JSON 数据
+// 一次性导入（见 legacy.go），导入成功后归档到 legacy-backup/。
 func NewStore(base string) (*Store, error) {
-	if err := os.MkdirAll(filepath.Join(base, "history"), 0o755); err != nil {
+	if err := os.MkdirAll(base, 0o755); err != nil {
 		return nil, err
 	}
-	s := &Store{base: base, unread: map[string]int{}}
-	s.loadContacts()
-	s.loadUnread()
-	s.loadXfers()
+	if err := os.MkdirAll(filepath.Join(base, "downloads"), 0o755); err != nil {
+		return nil, err
+	}
+	// 用普通文件路径而不是 file: URI：Windows 路径里的盘符、空格与中文
+	// 在 URI 里容易踩转义坑。PRAGMA 在初始化时显式设置（见下）。
+	db, err := sql.Open("sqlite", filepath.Join(base, dbFileName))
+	if err != nil {
+		return nil, err
+	}
+	// 读并发、写串行：写事务由 s.mu 排队，SQLite 自身保证单写者。
+	db.SetMaxOpenConns(4)
+	db.SetMaxIdleConns(4)
+	if err := db.Ping(); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("打开数据库失败: %w", err)
+	}
+	// WAL 是库级持久设置；busy_timeout/foreign_keys/synchronous 是连接级，
+	// 对初始化连接生效即可（写已由 s.mu 串行，不依赖 busy_timeout 兜底）。
+	for _, pragma := range []string{
+		"PRAGMA journal_mode=WAL",
+		"PRAGMA busy_timeout=5000",
+		"PRAGMA foreign_keys=ON",
+		"PRAGMA synchronous=NORMAL",
+	} {
+		if _, err := db.Exec(pragma); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("设置 %s 失败: %w", pragma, err)
+		}
+	}
+	s := &Store{base: base, db: db}
+	if err := s.initSchema(); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if err := s.importLegacy(); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if err := s.pruneExpiredXfers(); err != nil {
+		log.Printf("清理过期传输任务失败: %v", err)
+	}
 	return s, nil
+}
+
+// initSchema 建表。逐条执行，避免依赖驱动对多语句 Exec 的支持。
+func (s *Store) initSchema() error {
+	for _, stmt := range strings.Split(dbSchema, ";") {
+		stmt = strings.TrimSpace(stmt)
+		if stmt == "" {
+			continue
+		}
+		if _, err := s.db.Exec(stmt); err != nil {
+			return fmt.Errorf("初始化表失败: %w\nSQL: %s", err, stmt)
+		}
+	}
+	if _, err := s.db.Exec(`INSERT OR IGNORE INTO settings(id) VALUES(1)`); err != nil {
+		return err
+	}
+	return nil
+}
+
+// Close 关闭数据库连接（WAL 会在最后一个连接关闭时 checkpoint）。
+// 可重复调用；Hub.Close 会调用它，测试用 t.Cleanup 释放临时目录里的句柄。
+func (s *Store) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil
+	}
+	s.closed = true
+	return s.db.Close()
 }
 
 // DownloadsDir 返回收到的文件保存目录（不存在则创建）。
@@ -74,24 +241,24 @@ func (s *Store) DownloadsDir() string {
 // BaseDir 返回数据根目录。
 func (s *Store) BaseDir() string { return s.base }
 
-// loadContacts 读取 contacts.json。
-func (s *Store) loadContacts() {
-	data, err := os.ReadFile(s.contactPath())
-	if err != nil {
-		return
-	}
-	_ = json.Unmarshal(data, &s.contacts)
-}
-
-func (s *Store) contactPath() string { return filepath.Join(s.base, "contacts.json") }
+// ---- 联系人 ----
 
 // ListContacts 返回按昵称排序的全部联系人。
 func (s *Store) ListContacts() []Contact {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	out := make([]Contact, len(s.contacts))
-	copy(out, s.contacts)
-	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	rows, err := s.db.Query(`SELECT fp, alias, name, addr, added_at FROM contacts ORDER BY name`)
+	if err != nil {
+		log.Printf("读取联系人失败: %v", err)
+		return nil
+	}
+	defer rows.Close()
+	var out []Contact
+	for rows.Next() {
+		var c Contact
+		if err := rows.Scan(&c.FP, &c.Alias, &c.Name, &c.Addr, &c.AddedAt); err != nil {
+			continue
+		}
+		out = append(out, c)
+	}
 	return out
 }
 
@@ -105,81 +272,100 @@ func (s *Store) SaveContact(c Contact) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for i := range s.contacts {
-		if s.contacts[i].FP == c.FP {
-			if c.Name == "" {
-				c.Name = s.contacts[i].Name
-			}
-			s.contacts[i] = c
-			return s.writeContactsLocked()
+	if c.Name == "" {
+		var old string
+		if err := s.db.QueryRow(`SELECT name FROM contacts WHERE fp = ?`, c.FP).Scan(&old); err == nil {
+			c.Name = old
 		}
 	}
 	if c.Name == "" {
-		c.Name = "好友 " + c.FP[:6]
+		short := c.FP
+		if len(short) > 6 {
+			short = short[:6]
+		}
+		c.Name = "好友 " + short
 	}
-	s.contacts = append(s.contacts, c)
-	return s.writeContactsLocked()
+	_, err := s.db.Exec(`INSERT INTO contacts(fp, alias, name, addr, added_at)
+		VALUES(?, ?, ?, ?, ?)
+		ON CONFLICT(fp) DO UPDATE SET
+			alias = excluded.alias,
+			name = excluded.name,
+			addr = excluded.addr,
+			added_at = excluded.added_at`,
+		c.FP, c.Alias, c.Name, c.Addr, c.AddedAt)
+	return err
 }
 
-// RemoveContact 删除联系人及其聊天记录。
+// RemoveContact 删除联系人及其聊天记录与未读计数。
 func (s *Store) RemoveContact(fp string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	kept := s.contacts[:0]
-	for _, c := range s.contacts {
-		if c.FP != fp {
-			kept = append(kept, c)
-		}
-	}
-	s.contacts = kept
-	if err := s.writeContactsLocked(); err != nil {
-		return err
-	}
-	delete(s.unread, fp)
-	s.saveUnreadLocked()
-	_ = os.Remove(s.historyPath(fp))
-	return nil
-}
-
-func (s *Store) writeContactsLocked() error {
-	data, err := json.MarshalIndent(s.contacts, "", "  ")
+	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(s.contactPath(), data, 0o600)
+	defer tx.Rollback()
+	for _, stmt := range []string{
+		`DELETE FROM contacts WHERE fp = ?`,
+		`DELETE FROM messages WHERE conv_id = ?`,
+		`DELETE FROM conv_state WHERE conv_id = ?`,
+		`DELETE FROM conversations WHERE id = ?`,
+	} {
+		if _, err := tx.Exec(stmt, fp); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
-func (s *Store) historyPath(fp string) string {
-	// 指纹是十六进制，可安全用作文件名。
-	return filepath.Join(s.base, "history", fp+".jsonl")
-}
+// ---- 聊天记录 ----
 
-// AppendMsg 追加一条聊天记录。
+// AppendMsg 追加一条聊天记录。事务里只写两条 SQL，不做任何 IO。
 func (s *Store) AppendMsg(fp string, m Msg) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if m.At == "" {
 		m.At = time.Now().Format(time.RFC3339)
 	}
-	data, err := json.Marshal(m)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tx, err := s.db.Begin()
 	if err != nil {
+		log.Printf("追加消息失败: %v", err)
 		return
 	}
-	f, err := os.OpenFile(s.historyPath(fp), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
-	if err != nil {
+	defer tx.Rollback()
+	if _, err := tx.Exec(`INSERT OR IGNORE INTO conversations(id, kind, created_at) VALUES(?, 'direct', ?)`, fp, m.At); err != nil {
+		log.Printf("追加消息失败: %v", err)
 		return
 	}
-	defer f.Close()
-	_, _ = f.Write(append(data, '\n'))
+	if _, err := tx.Exec(`INSERT INTO messages
+		(conv_id, msg_id, dir, kind, text, name, path, size, at, read, pending, failed)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		fp, m.ID, m.Dir, m.Kind, m.Text, m.Name, m.Path, m.Size, m.At,
+		boolInt(m.Read), boolInt(m.Pending), boolInt(m.Failed)); err != nil {
+		log.Printf("追加消息失败: %v", err)
+		return
+	}
+	if err := tx.Commit(); err != nil {
+		log.Printf("追加消息失败: %v", err)
+	}
 }
 
-// MarkMsgsRead 把指定 ID 的消息标记为已读（重写整个 jsonl）。返回实际
-// 新标记的条数；ID 为空的消息不动。聊天记录只有几百行，整体重写足够快。
+func boolInt(v bool) int {
+	if v {
+		return 1
+	}
+	return 0
+}
+
+// MarkMsgsRead 把指定 ID 的消息标记为已读。旧实现要重写整个 jsonl，
+// 现在是一条带索引的 UPDATE，返回实际新标记的条数。
 func (s *Store) MarkMsgsRead(fp string, ids []string) int {
-	want := make(map[string]bool, len(ids))
+	seen := make(map[string]bool, len(ids))
+	want := make([]string, 0, len(ids))
 	for _, id := range ids {
-		if id != "" {
-			want[id] = true
+		if id != "" && !seen[id] {
+			seen[id] = true
+			want = append(want, id)
 		}
 	}
 	if len(want) == 0 {
@@ -187,107 +373,55 @@ func (s *Store) MarkMsgsRead(fp string, ids []string) int {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	data, err := os.ReadFile(s.historyPath(fp))
+	q := `UPDATE messages SET read = 1
+		WHERE conv_id = ? AND read = 0 AND msg_id IN (` + placeholders(len(want)) + `)`
+	args := make([]any, 0, len(want)+1)
+	args = append(args, fp)
+	for _, id := range want {
+		args = append(args, id)
+	}
+	res, err := s.db.Exec(q, args...)
 	if err != nil {
+		log.Printf("标记已读失败: %v", err)
 		return 0
 	}
-	changed := 0
-	var out strings.Builder
-	for _, line := range strings.Split(string(data), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		var m Msg
-		if json.Unmarshal([]byte(line), &m) != nil {
-			continue
-		}
-		if !m.Read && m.ID != "" && want[m.ID] {
-			m.Read = true
-			changed++
-		}
-		if b, err := json.Marshal(m); err == nil {
-			out.Write(b)
-			out.WriteByte('\n')
-		}
-	}
-	if changed > 0 {
-		if err := os.WriteFile(s.historyPath(fp), []byte(out.String()), 0o600); err != nil {
-			return 0
-		}
-	}
-	return changed
+	n, _ := res.RowsAffected()
+	return int(n)
 }
 
-// ---- 未读计数 ----
-
-func (s *Store) unreadPath() string { return filepath.Join(s.base, "unread.json") }
-
-func (s *Store) loadUnread() {
-	data, err := os.ReadFile(s.unreadPath())
-	if err != nil {
-		return
-	}
-	_ = json.Unmarshal(data, &s.unread)
-}
-
-func (s *Store) saveUnreadLocked() {
-	data, err := json.Marshal(s.unread)
-	if err != nil {
-		return
-	}
-	_ = os.WriteFile(s.unreadPath(), data, 0o600)
-}
-
-// Unread 返回联系人的未读消息数。
-func (s *Store) Unread(fp string) int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.unread[fp]
-}
-
-// BumpUnread 未读计数 +1（收到消息且用户当前不在该会话时）。
-func (s *Store) BumpUnread(fp string) {
-	if fp == "" {
-		return
-	}
-	s.mu.Lock()
-	s.unread[fp]++
-	s.saveUnreadLocked()
-	s.mu.Unlock()
-}
-
-// ClearUnread 打开会话时清零未读计数。
-func (s *Store) ClearUnread(fp string) {
-	s.mu.Lock()
-	if s.unread[fp] != 0 {
-		delete(s.unread, fp)
-		s.saveUnreadLocked()
-	}
-	s.mu.Unlock()
+func placeholders(n int) string {
+	return strings.TrimSuffix(strings.Repeat("?,", n), ",")
 }
 
 // History 返回某联系人的最近 limit 条记录（时间正序）。
+// 走 (conv_id, seq DESC) 索引，limit<=0 时返回全部。
 func (s *Store) History(fp string, limit int) []Msg {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	data, err := os.ReadFile(s.historyPath(fp))
+	q := `SELECT msg_id, dir, kind, text, name, path, size, at, read, pending, failed
+		FROM messages WHERE conv_id = ? ORDER BY seq DESC`
+	args := []any{fp}
+	if limit > 0 {
+		q += ` LIMIT ?`
+		args = append(args, limit)
+	}
+	rows, err := s.db.Query(q, args...)
 	if err != nil {
+		log.Printf("读取聊天记录失败: %v", err)
 		return nil
 	}
+	defer rows.Close()
 	var msgs []Msg
-	for _, line := range strings.Split(string(data), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
+	for rows.Next() {
+		var m Msg
+		var read, pending, failed int
+		if err := rows.Scan(&m.ID, &m.Dir, &m.Kind, &m.Text, &m.Name, &m.Path, &m.Size,
+			&m.At, &read, &pending, &failed); err != nil {
 			continue
 		}
-		var m Msg
-		if json.Unmarshal([]byte(line), &m) == nil {
-			msgs = append(msgs, m)
-		}
+		m.Read, m.Pending, m.Failed = read != 0, pending != 0, failed != 0
+		msgs = append(msgs, m)
 	}
-	if limit > 0 && len(msgs) > limit {
-		msgs = msgs[len(msgs)-limit:]
+	for i, j := 0, len(msgs)-1; i < j; i, j = i+1, j-1 {
+		msgs[i], msgs[j] = msgs[j], msgs[i]
 	}
 	return msgs
 }
@@ -296,8 +430,45 @@ func (s *Store) History(fp string, limit int) []Msg {
 func (s *Store) ClearHistory(fp string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_ = os.Remove(s.historyPath(fp))
+	if _, err := s.db.Exec(`DELETE FROM messages WHERE conv_id = ?`, fp); err != nil {
+		log.Printf("清空聊天记录失败: %v", err)
+	}
 }
+
+// ---- 未读计数 ----
+
+func (s *Store) Unread(fp string) int {
+	var n int
+	if err := s.db.QueryRow(`SELECT unread FROM conv_state WHERE conv_id = ?`, fp).Scan(&n); err != nil {
+		return 0
+	}
+	return n
+}
+
+func (s *Store) BumpUnread(fp string) {
+	if fp == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, err := s.db.Exec(`INSERT INTO conv_state(conv_id, unread, updated_at) VALUES(?, 1, ?)
+		ON CONFLICT(conv_id) DO UPDATE SET
+			unread = unread + 1,
+			updated_at = excluded.updated_at`, fp, time.Now().Format(time.RFC3339))
+	if err != nil {
+		log.Printf("累加未读失败: %v", err)
+	}
+}
+
+func (s *Store) ClearUnread(fp string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, err := s.db.Exec(`UPDATE conv_state SET unread = 0 WHERE conv_id = ?`, fp); err != nil {
+		log.Printf("清零未读失败: %v", err)
+	}
+}
+
+// ---- 下载路径 ----
 
 // UniqueFolderPath 在下载目录里为文件夹找一个落盘路径。
 // 若同名文件夹已存在，则在名字后追加 ".年月日时分秒" 后缀；

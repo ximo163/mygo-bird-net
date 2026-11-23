@@ -21,7 +21,7 @@
 | `TestOverwriteReusesIdenticalFile` | 选覆盖且内容相同：直接复用原文件（mtime 不变），不另存 |
 | `TestAskNewSuffixKeepsOriginal` | 选新尾缀：原文件不动，另存新文件 |
 | `TestFolderOverwriteReuseKeepsExtraFiles` | 文件夹只问一次；相同文件复用、新文件送达、对端多余文件保留 |
-| `TestSettingsPersist` | 同名策略写入 settings.json，重开 Hub 仍在 |
+| `TestSettingsPersist` | 同名策略写入 `settings` 表，重开 Hub 仍在 |
 | `TestReadReceipt` | 已读回执链路：发文本带 ID → 对方收到同 ID → `SendRead` → 发送方记录标 `Read` 且持久化 |
 | `TestUnreadCounter` | 未读计数：累加/清零/重启保留/删除联系人清掉 |
 | `TestAddrUpdateOnPortChange` | 本机换端口后 `AnnouncePort` 通过 addr 帧让好友通讯录更新为新 `ip:port` |
@@ -38,6 +38,23 @@
 
 测试辅助：`newTestHub(t)` 在临时目录建自动同意的 Hub；`waitFor` 轮询条件。
 
+## 存储层与启动测试（store_test.go / data_dir_test.go）
+
+| 测试 | 覆盖 |
+|---|---|
+| `TestStoreLegacyImport` | 旧 `contacts/settings/unread/transfers/history` 一次性导入：字段完整、顺序一致、过期任务丢弃、旧文件归档到 `legacy-backup/`、重开不重复导入 |
+| `TestStoreHistoryPaging` | 500 条消息分页只取最后 50 条且正序；`MarkMsgsRead` 变成 UPDATE、重复回执幂等 |
+| `TestStoreConcurrentReadWrite` | 8 个写 goroutine + 4 个读 goroutine 并发，不丢消息、不报 `database is locked` |
+| `TestStoreWALMode` | 库确实运行在 WAL 模式，全新安装也写入 `legacy_migrated` 标记 |
+| `TestStoreXferCRUD` | 传输任务表增删改查、按方向/对端筛选 |
+| `TestMigrateLegacyData` | 按白名单把旧 exe 目录的数据搬到稳定目录，exe 等构建产物不被复制、原目录保留 |
+| `TestMigrateLegacyDataSkipsStableTarget` | 目标已有 `birdnet.db` / `identity.json` 时不再搬迁（幂等） |
+| `TestLegacyDataSourcesExcludesBase` | 旧数据源列表不含新目录本身，避免自我复制 |
+| `TestAcquireInstanceLock` / `TestAcquireInstanceLockStale` | 第二个实例被 PID 锁拒绝；陈旧锁（进程已不存在）自动清理后可启动 |
+| `TestStartupErrorView` | 启动失败（锁冲突 / 库打不开）时窗口内显示原因，不白屏、不静默退出 |
+
+所有 Store 单测都用 `t.TempDir()` + `defer s.Close()`；Windows 上不关数据库连接会导致临时目录清理失败。
+
 ## 视图测试（main 包，headless）
 
 `ui.NewTester` 无窗口渲染视图，断言文本/交互：
@@ -51,7 +68,7 @@
 | `TestAnimatedModalsRender` | 全部弹窗能渲染、同名弹窗三个按钮点击能回话 |
 | `TestModalEntranceAnimation` | 弹窗入场动画**确实在播**：打开后 `Tester.Advance(60ms)` 前后比对 `Image().Pix` 像素必须变化，收敛后弹窗仍在（挡住「写了动画但被框架跳过」的假实现） |
 | `TestPortOccupiedDialog` | 端口占用弹窗渲染、点「使用此端口」回传输入值、关掉弹窗回传 0（不卡协商 goroutine） |
-| `TestListenPortPersist` | 固定监听端口写入 settings.json，重开 Hub 仍在 |
+| `TestListenPortPersist` | 固定监听端口写入 `settings` 表，重开 Hub 仍在 |
 | QR 相关（main_qr_test.go） | `parseQR` 解析、`firewallCommand` 命令生成 |
 
 ## 冒烟测试（手动）
@@ -66,4 +83,5 @@ go build -o /tmp/smoke.exe . && (/tmp/smoke.exe &) && sleep 6 && tasklist | grep
 
 - 协议/核心逻辑 → 加进 `hub_test.go` 的回环集成测试
 - UI 行为 → `ui.NewTester` headless 断言；涉及异步的用 `waitFor` 风格轮询
-- 涉及数据目录的用 `t.TempDir()`，绝不污染真实数据
+- 存储层 → `store_test.go`，数据目录 / 实例锁 → `data_dir_test.go`；一律 `t.TempDir()`，绝不污染真实数据
+- 建了 `Store` / `Hub` 就必须释放：`defer s.Close()` 或 `t.Cleanup(h.Close)`，否则 Windows 上数据库句柄占住 `t.TempDir()` 导致清理失败

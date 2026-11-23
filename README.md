@@ -19,7 +19,7 @@ UI 标准遵循官方 [mygo-music](https://github.com/egoist/mygo) 示例实践�
 - **二维码配对**：二维码内含本机全部局域网 IP，扫码端逐个尝试可达地址
 - **固定端口 + 自动重连**：监听端口持久化，占用时弹框让你指定、不再静默换随机；换端口会主动通知好友更新地址（好友自动信任）。好友下线再上线自动恢复会话，无需重新扫码
 - **未读计数 + 已读回执**：侧栏联系人显示未读徽章（打开会话清零，重启保留）；发出的消息单对钩=已发送、双对钩=对方已读
-- **聊天记录本地留存**：PC 存 exe 所在文件夹，Android 存应用专属目录
+- **聊天记录本地留存**：单文件 SQLite（WAL，事务化 + 索引分页），PC 存 `%APPDATA%\BirdNet`、Android 存应用专属目录；重建 `build/` 不再丢数据；旧 JSON 记录首次启动自动导入归档，PID 锁阻止两个实例写同一份数据
 - **随机默认设备名**：首次运行生成 LocalSend 风格名字（如 `Swift-Falcon-37`），开箱即互相区分；改名自动同步给好友，本机还可给好友设备注
 
 ## 安全模型
@@ -43,13 +43,13 @@ UI 标准遵循官方 [mygo-music](https://github.com/egoist/mygo) 示例实践�
                │ hub 回调 OnMsg / OnConnState / OnPairRequest / OnProgress
 ┌──────────────▼──────────── internal/chat（核心层） ──────────────┐
 │  Hub：监听 / 拨号 / 同意流程 / 会话管理 / 收发与进度              │
-│  Store：联系人 + 聊天记录（JSONL）+ 收件目录                    │
+│  Store：联系人 + 聊天记录 + 传输状态（SQLite）+ 收件目录         │
 └──────┬──────────────────────┬────────────────────────────────────┘
        │                      │
 ┌──────▼─────────┐   ┌────────▼─────────┐   ┌────────────────────┐
 │ internal/      │   │ internal/proto   │   │ identity.json /    │
-│ identity       │   │ TLS 上的 JSON 行 │   │ contacts.json /    │
-│ ed25519+证书   │   │ 帧编解码          │   │ history/*.jsonl    │
+│ identity       │   │ TLS 上的 JSON 行 │   │ birdnet.db (WAL) / │
+│ ed25519+证书   │   │ 帧编解码          │   │ downloads/         │
 └────────────────┘   └──────────────────┘   └────────────────────┘
 ```
 
@@ -60,7 +60,9 @@ UI 标准遵循官方 [mygo-music](https://github.com/egoist/mygo) 示例实践�
 ```
 mygo-bird-net/
 ├── main.go                  # 薄入口
-├── app.go                   # application 状态容器、生命周期、事件接线、数据目录
+├── app.go                   # application 状态容器、生命周期、Hub 事件接线
+├── data_dir.go              # 稳定数据目录、旧数据白名单搬迁
+├── instance*.go             # 单实例 PID 锁（跨平台进程存活检测）
 ├── actions.go               # 动作：连接/扫码/二维码/发文件/防火墙命令/定位文件
 ├── ui_main.go               # 根视图（移动端切换/桌面端布局）+ 侧栏
 ├── ui_chat.go               # 聊天窗格、消息气泡、输入区、拖放投放
@@ -70,15 +72,16 @@ mygo-bird-net/
 ├── main_test.go 等          # 视图测试（ui.NewTester headless）
 ├── mygo.json                # 应用配置：名称/标识/图标/Android 权限
 ├── icon/icon.png            # 应用图标（1024×1024）
-├── build/                   # mygo 构建产物（测试阶段直接在此目录使用 exe；重建会被清空）
+├── build/                   # mygo 构建产物（测试阶段直接在此目录使用 exe；数据已不在此处）
 └── internal/
     ├── identity/identity.go # ed25519 密钥、自签证书、指纹、设备名
     ├── proto/proto.go       # 传输帧定义与编解码
     └── chat/
         ├── hub.go           # Hub 核心：监听/拨号/同意/会话/收发
-        ├── store.go         # Store：联系人/聊天记录/收件目录
-        ├── xfer.go          # 传输任务表：断点续传（transfers.json + 重连对账）
-        └── hub_test.go      # 集成测试（真实 TLS 回环连接）
+        ├── store.go         # Store：SQLite 单库（联系人/消息/设置/传输状态）+ 收件目录
+        ├── legacy.go        # 旧 JSON/JSONL 一次性导入与归档
+        ├── xfer.go          # 传输任务表：断点续传（transfers 表 + 重连对账）
+        └── store_test.go / hub_test.go # 存储层单测 / 真实 TLS 回环集成测试
 ```
 
 ## 模块详解
@@ -87,7 +90,8 @@ mygo-bird-net/
 
 | 文件 | 职责 |
 |---|---|
-| `app.go` | `application` 结构持有全部状态；`update()` 把 goroutine 事件切回主线程；本机 IP 缓存 + 后台 10s 刷新；`dataDir()` 决定数据目录（PC=exe 所在文件夹，Android=应用专属目录，首次运行会从 `%APPDATA%\BirdNet` 迁回旧数据） |
+| `app.go` | `application` 结构持有全部状态；`update()` 把 goroutine 事件切回主线程；本机 IP 缓存 + 后台 10s 刷新；启动时取稳定数据目录并加单实例锁，失败时显示错误面板 |
+| `data_dir.go` / `instance*.go` | 数据目录固定为 `%APPDATA%\BirdNet`（Windows）/ 应用专属目录（Android），按白名单搬迁旧数据；PID 锁阻止两个实例写同一份 `birdnet.db` |
 | `actions.go` | 用户动作的实现：`connectAddrs`（多地址依次尝试，等待同意期间弹窗可取消）、`scanQR`（相机拍照 → gozxing 解码）、`showMyQR`/`regenQR`（按勾选 IP 集合生成二维码）、`sendFile`/`sendFolder`/`sendDropped`/`sendPaths`（发送入口，文件夹按原结构发送）、`revealPath`（`explorer /select` 定位）、`firewallCommand`（UAC 提权放行命令） |
 | `ui_main.go` | 根视图 `view()`：移动端侧栏/聊天互斥 + 滑动过渡；桌面端侧栏 + 聊天双栏；toast 分发 |
 | `ui_chat.go` | `chatPane`：头部（在线状态/TLS 标识）、消息列表、传输进度条、输入区；`msgRow` 气泡（发出=强调色/收到=灰底，`Selectable` 可复制，新消息入场动画，文件旁定位按钮）；消息区是**拖放投放目标**（悬停高亮 + 提示条，松开发送） |
@@ -135,16 +139,20 @@ mygo-bird-net/
 - **已读回执**：`SendRead` 发 `read` 帧，对方按 ID 把消息标成已读并回调 `OnRead`——气泡上单对钩=已发送、双对钩=对方已读；老版本对端的消息没有 ID，不参与回执
 - 会话：每对端一个 `session`（读循环 + ping 循环 + 写锁），新连接替换旧连接
 - **断线自动重连**：hello 交换监听端口存成可重连 `ip:port`；`StartAutoReconnect` 后台每 4s 对离线好友重试，已是好友自动同意、无弹窗，恢复后即显示在线可发消息
-- **固定端口 + 地址同步**：监听端口写入 `settings.json`（`listenPort`），占用时弹框让你指定而非静默换随机；换端口后 `AnnouncePort` 通过 `addr` 帧通知在线好友、主动重连离线好友，通讯录地址始终是当前 `ip:port`。监听就绪后才启动重连，确保握手端口正确
+- **固定端口 + 地址同步**：监听端口写入 `settings` 表（`listen_port`），占用时弹框让你指定而非静默换随机；换端口后 `AnnouncePort` 通过 `addr` 帧通知在线好友、主动重连离线好友，通讯录地址始终是当前 `ip:port`。监听就绪后才启动重连，确保握手端口正确
 
-**Store**（`store.go`）：
+**Store**（`store.go`）：单个 **SQLite 数据库 `birdnet.db`**（WAL 模式，纯 Go 驱动 `modernc.org/sqlite`，无 cgo），对外 API 签名与旧版 JSON 存储完全一致。
 
-- `contacts.json`：联系人（FP 唯一键；`Name` 设备名由对端同步，`Alias` 本机备注独立字段互不覆盖）
-- `history/<指纹>.jsonl`：每个联系人一个 JSONL 聊天记录文件（消息带 `id`，回执后 `read: true`）
-- `unread.json`：每个联系人的未读消息数（打开会话清零，重启保留）
-- `settings.json`：同名处理策略（suffix / ask）+ 固定监听端口（`listenPort`）
-- `downloads/`：收到的文件（重名加 ` (1)`）；文件夹按原结构落盘（同名加 `.年月日时分秒`）；点开头的隐藏名（`.cargo`）加尾缀后仍保留原名；半成品保留供续传
-- `transfers.json`：未完成的传输任务（ID/方向/对端/路径/大小），重连后据此自动续传，完成即删，7 天过期
+| 表 | 内容 |
+|---|---|
+| `contacts` | 联系人（FP 唯一键；`Name` 设备名由对端同步，`Alias` 本机备注独立字段互不覆盖） |
+| `messages` / `conversations` | 聊天记录（`seq` 自增 + `(conv_id, seq DESC)` 索引分页）；群聊预留 `conversation_members` / `read_receipts` |
+| `conv_state` | 每个会话的未读数（打开清零，重启保留） |
+| `settings` | 同名处理策略（suffix / ask）+ 固定监听端口（`listen_port`） |
+| `transfers` | 未完成的传输任务（ID/方向/对端/路径/大小），重连后据此自动续传，完成即删，7 天过期；`files` / `transfer_pieces` 为 BT 预留 |
+| `downloads/` | 收到的文件（重名加 ` (1)`）；文件夹按原结构落盘（同名加 `.年月日时分秒`）；点开头的隐藏名（`.cargo`）加尾缀后仍保留原名；半成品保留供续传。**文件本体不入库**，库里只存路径与大小 |
+
+首次启动由 `legacy.go` 在**一个事务**里导入旧 `contacts.json` / `history/*.jsonl` / `unread.json` / `settings.json` / `transfers.json`，成功后归档到 `legacy-backup/`（保留不删）；失败回滚下次重试。详见[数据存储](docs/storage.md)。
 
 ## 通信流程
 
@@ -160,20 +168,20 @@ A 弹「连接请求」（已是好友则自动同意）→ 同意 → 双向 he
 ## 数据存储
 
 ```
-<数据目录>/
-├── identity.json      # 本机身份（私钥 + 设备名）
-├── contacts.json      # 联系人
-├── transfers.json     # 未完成的传输任务（断点续传）
-├── history/<fp>.jsonl # 聊天记录
-└── downloads/         # 收到的文件
+%APPDATA%\BirdNet\            # Windows；Android 为应用专属目录
+├── identity.json             # 本机身份（私钥 + 设备名，仍由 internal/identity 直接管理）
+├── birdnet.db                # 主数据库（WAL 模式）
+├── birdnet.db-wal / -shm     # 运行时 WAL 日志与共享内存索引
+├── instance.lock             # 单实例 PID 锁（退出删除）
+├── downloads/                # 收到的文件 / 文件夹
+└── legacy-backup/            # 旧 JSON 数据导入后归档（可选）
 ```
 
-- **PC**：exe 所在文件夹（聊天记录跟着应用走）
+- **PC**：`%APPDATA%\BirdNet`（`os.UserConfigDir()`），**不再跟 exe 走**，`go tool mygo build` 重建不会丢数据
 - **Android**：应用专属目录（`getExternalFilesDir`）
 
-> ⚠️ **测试阶段约定**：直接在 `build\windows-amd64\` 里使用 exe，数据落在该目录；
-> `go tool mygo build` 重建时会**清空**该目录（联系人/记录/身份丢失，测试阶段接受）。
-> 转正式使用时把数据迁到不被构建清空的目录即可，代码无需改动。
+> ⚠️ 不要把数据目录放进网盘同步盘（OneDrive / 坚果云）或网络共享盘：WAL 依赖本地文件锁与 `-shm`，同步客户端可能只复制 `.db` 而忽略 `-wal` 导致库损坏。备份请用 SQLite 的 `.backup` / `VACUUM INTO`。
+> 同一数据目录有单实例锁，不能同时启动两个实例。
 
 ## 构建与运行
 

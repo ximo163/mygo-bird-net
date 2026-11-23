@@ -9,13 +9,12 @@
 package chat
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
+	"log"
 	"os"
 	"path/filepath"
-	"sort"
 	"time"
 
 	"birdnet/internal/proto"
@@ -37,53 +36,22 @@ type Xfer struct {
 // 在启动时清掉，避免任务表和半成品无限堆积。
 const xferTTL = 7 * 24 * time.Hour
 
-func (s *Store) xferPath() string { return filepath.Join(s.base, "transfers.json") }
-
-// loadXfers 读取 transfers.json，并清掉过期任务。
-func (s *Store) loadXfers() {
-	data, err := os.ReadFile(s.xferPath())
+// Xfers 返回全部未完成任务。
+func (s *Store) Xfers() []Xfer {
+	rows, err := s.db.Query(`SELECT id, dir, kind, peer, name, path, size, at FROM transfers`)
 	if err != nil {
-		return
+		log.Printf("读取传输任务失败: %v", err)
+		return nil
 	}
-	var all []Xfer
-	if json.Unmarshal(data, &all) != nil {
-		return
-	}
-	now := time.Now()
-	kept := all[:0]
-	for _, t := range all {
-		if at, err := time.Parse(time.RFC3339, t.At); err == nil && now.Sub(at) > xferTTL {
+	defer rows.Close()
+	var out []Xfer
+	for rows.Next() {
+		var t Xfer
+		if err := rows.Scan(&t.ID, &t.Dir, &t.Kind, &t.Peer, &t.Name, &t.Path, &t.Size, &t.At); err != nil {
 			continue
 		}
-		kept = append(kept, t)
+		out = append(out, t)
 	}
-	s.xfers = kept
-	if len(kept) != len(all) {
-		s.mu.Lock()
-		_ = s.writeXfersLocked()
-		s.mu.Unlock()
-	}
-}
-
-// writeXfersLocked 落盘任务表（调用方持有 s.mu）。
-func (s *Store) writeXfersLocked() error {
-	data, err := json.MarshalIndent(s.xfers, "", "  ")
-	if err != nil {
-		return err
-	}
-	tmp := s.xferPath() + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, s.xferPath())
-}
-
-// Xfers 返回全部未完成任务（拷贝）。
-func (s *Store) Xfers() []Xfer {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	out := make([]Xfer, len(s.xfers))
-	copy(out, s.xfers)
 	return out
 }
 
@@ -92,17 +60,16 @@ func (s *Store) XferByID(id string) (Xfer, bool) {
 	if id == "" {
 		return Xfer{}, false
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, t := range s.xfers {
-		if t.ID == id {
-			return t, true
-		}
+	var t Xfer
+	err := s.db.QueryRow(`SELECT id, dir, kind, peer, name, path, size, at FROM transfers WHERE id = ?`, id).
+		Scan(&t.ID, &t.Dir, &t.Kind, &t.Peer, &t.Name, &t.Path, &t.Size, &t.At)
+	if err != nil {
+		return Xfer{}, false
 	}
-	return Xfer{}, false
+	return t, true
 }
 
-// SaveXfer 新增或更新一条任务（同 ID 覆盖）。
+// SaveXfer 新增或更新一条任务（同 ID 覆盖）。单条 UPSERT，不再原子替换整表。
 func (s *Store) SaveXfer(t Xfer) {
 	if t.ID == "" {
 		return
@@ -112,15 +79,20 @@ func (s *Store) SaveXfer(t Xfer) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for i := range s.xfers {
-		if s.xfers[i].ID == t.ID {
-			s.xfers[i] = t
-			_ = s.writeXfersLocked()
-			return
-		}
+	_, err := s.db.Exec(`INSERT INTO transfers(id, dir, kind, peer, name, path, size, at)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET
+			dir = excluded.dir,
+			kind = excluded.kind,
+			peer = excluded.peer,
+			name = excluded.name,
+			path = excluded.path,
+			size = excluded.size,
+			at = excluded.at`,
+		t.ID, t.Dir, t.Kind, t.Peer, t.Name, t.Path, t.Size, t.At)
+	if err != nil {
+		log.Printf("保存传输任务失败: %v", err)
 	}
-	s.xfers = append(s.xfers, t)
-	_ = s.writeXfersLocked()
 }
 
 // DropXfer 删除一条任务（完成后调用）。
@@ -130,27 +102,26 @@ func (s *Store) DropXfer(id string) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for i := range s.xfers {
-		if s.xfers[i].ID != id {
-			continue
-		}
-		s.xfers = append(s.xfers[:i], s.xfers[i+1:]...)
-		_ = s.writeXfersLocked()
-		return
+	if _, err := s.db.Exec(`DELETE FROM transfers WHERE id = ?`, id); err != nil {
+		log.Printf("删除传输任务失败: %v", err)
 	}
 }
 
 // XferIDs 返回某个方向、某个对端的未完成任务 ID（握手后发给对方）。
 func (s *Store) XferIDs(dir, peer string) []string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	rows, err := s.db.Query(`SELECT id FROM transfers WHERE dir = ? AND peer = ? ORDER BY id`, dir, peer)
+	if err != nil {
+		log.Printf("读取传输任务 ID 失败: %v", err)
+		return nil
+	}
+	defer rows.Close()
 	var out []string
-	for _, t := range s.xfers {
-		if t.Dir == dir && t.Peer == peer {
-			out = append(out, t.ID)
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err == nil {
+			out = append(out, id)
 		}
 	}
-	sort.Strings(out)
 	return out
 }
 

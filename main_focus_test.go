@@ -16,7 +16,7 @@ func TestFocusAfterEnterSend(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(hub.StopListen)
+	t.Cleanup(hub.Close)
 	a := &application{hub: hub, isMobile: false}
 	a.current = "ab" + string(rune('0'))
 	tt := ui.NewTester(a.view, 800, 600)

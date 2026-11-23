@@ -51,7 +51,7 @@ BirdNet 的业务核心：`Hub` 管连接与会话，`Store` 管持久化。本�
 
 ### 端口固定与地址同步
 
-- 监听端口持久化在 `settings.json` 的 `listenPort`；启动时固定用它，占用则弹框让用户输入空闲端口（`1-65535`），循环直到成功
+- 监听端口持久化在 `settings` 表的 `listen_port`；启动时固定用它，占用则弹框让用户输入空闲端口（`1-65535`），循环直到成功
 - `AnnouncePort()`：端口确定/变化后调用——在线会话发 `addr` 帧即时更新；离线好友主动拨号重连，握手 `hello.Port` 带新端口。好友关系自动信任，保留备注/设备名；老版本好友忽略 `addr` 帧但重连仍能更新地址
 - `readLoop` 收到 `addr` 帧由 `updatePeerAddr` 处理：用 TLS 连接的对端 IP + 帧里的 Port 更新通讯录地址
 
@@ -82,7 +82,7 @@ BirdNet 的业务核心：`Hub` 管连接与会话，`Store` 管持久化。本�
 
 | 项 | 说明 |
 |---|---|
-| `Settings` / `SaveSettings` | 持久化到 `settings.json`：`ConflictPolicy`（`ConflictSuffix` 默认自动加尾缀 / `ConflictAsk` 每次询问）+ `ListenPort`（固定监听端口，0=未确定） |
+| `Settings` / `SaveSettings` | 读写 `settings` 表单行：`ConflictPolicy`（`ConflictSuffix` 默认自动加尾缀 / `ConflictAsk` 每次询问）+ `ListenPort`（固定监听端口，0=未确定） |
 | `OnConflict` | 接收方遇到同名且策略为 ask 时回调；UI 阻塞等用户点「覆盖复用 / 断点续传 / 新尾缀」，未接 UI 时兜底为另存 |
 | `OnNotice` | 把「磁盘空间不足，已拒绝」等提示回传 UI |
 | `OnRead(fp, ids)` | 对方回执已读时触发：UI 把对应发出的消息从单对钩改成双对钩 |
@@ -92,44 +92,63 @@ BirdNet 的业务核心：`Hub` 管连接与会话，`Store` 管持久化。本�
 - `LocalIPs()`：枚举本机私有 IPv4（GetAdaptersAddresses）；**有成本，禁止每帧调用**——界面层用缓存（见[实现约定](../conventions.md)）
 - `isPrivate(ip)`：RFC1918 判断
 
-## store.go —— Store
+## store.go —— Store（SQLite 单库）
 
-### 目录布局
+### 数据文件
 
 ```
 <数据目录>/
-├── contacts.json       # 联系人数组
-├── unread.json         # 每个联系人的未读消息数（fp -> count）
-├── transfers.json      # 未完成的传输任务（断点续传的锚点，见 xfer.go）
-├── history/<fp>.jsonl  # 每个联系人一个 JSONL 聊天记录
-└── downloads/          # 收到的文件
+├── birdnet.db          # 主数据库（WAL 模式，见 [数据存储](../storage.md)）
+├── birdnet.db-wal      # 运行时 WAL 日志
+├── birdnet.db-shm      # 运行时共享内存索引
+├── identity.json       # 身份（仍由 internal/identity 直接管理，不入库）
+└── downloads/          # 收到的文件（文件本体不入库）
 ```
 
-### 数据结构
+驱动 `modernc.org/sqlite`（纯 Go，无 cgo）。`NewStore` 打开数据库后建表、设置
+`journal_mode=WAL` / `busy_timeout=5000` / `foreign_keys=ON` / `synchronous=NORMAL`，
+`SetMaxOpenConns(4)` 支持读并发；写事务由 `Store.mu` 串行（SQLite 单写者）。
+用普通文件路径打开，不用 `file:` URI（Windows 路径转义坑）。
+
+### 表与数据结构
 
 ```go
 Contact{ FP, Alias, Name, Addr, AddedAt }
-// FP 指纹（唯一键）；Name 设备名（对端 rename 同步）；
-// Alias 本机备注（独立字段，与 Name 互不覆盖）
-
-Msg{ ID, Dir("in"/"out"), Kind("text"/"file"/"folder"), Text, Name, Size, Path, At, Read }
-// ID 双方一致（已读回执对账键）；Read 仅对发出的消息有意义：对方已读
-// 文件消息：Name 文件名、Size 字节、Path 本地路径（接收方=保存位置，发送方=原路径）
+Msg{ ID, Dir, Kind, Text, Name, Size, Path, At, Read, Pending, Failed }
 ```
 
-### API
+| 表 | 内容 |
+|---|---|
+| `contacts` | 联系人（`fp` 主键；`alias` 备注与 `name` 设备名独立字段） |
+| `conversations` | 会话；单聊 `id = 对端指纹`，`kind=direct`（群聊预留 `group`） |
+| `messages` | 消息，`seq` 自增主键 + `(conv_id, seq DESC)` 索引；`Pending`/`Failed` 仅 UI 用，正常不落盘 |
+| `conv_state` | 每会话 `unread` / `last_read_seq` / `pinned` |
+| `settings` | 单行设置（`conflict_policy` / `listen_port`） |
+| `transfers` | 未完成传输任务 |
+| `conversation_members` / `read_receipts` / `files` / `transfer_pieces` | 群聊 / BT 预留，当前不写入 |
+| `meta` | 迁移标记 |
+
+### API（签名与旧版 JSON 存储完全一致）
 
 | 方法 | 说明 |
 |---|---|
-| `ListContacts` / `SaveContact` / `RemoveContact` | 联系人 CRUD（`contacts.json`，互斥锁保护） |
-| `AppendMsg(fp, msg)` | 追加一条消息（JSONL 行追加，文件句柄缓存） |
-| `History(fp, limit)` | 读最近 limit 条（**倒序文件，需反转**返回正序） |
-| `MarkMsgsRead(fp, ids)` | 按 ID 把消息标成已读（重写 jsonl，返回实际标记数） |
-| `Unread(fp)` / `BumpUnread(fp)` / `ClearUnread(fp)` | 未读计数（`unread.json` 持久化；删除联系人时一并清掉） |
-| `ClearHistory(fp)` | 清空并删除记录文件 |
+| `ListContacts` / `SaveContact` / `RemoveContact` | 联系人 CRUD（`contacts` 表；删联系人时一并清消息/未读/会话） |
+| `AppendMsg(fp, msg)` | 追加消息：短事务里写 `conversations` + `messages` 两条 SQL |
+| `History(fp, limit)` | 走 `(conv_id, seq DESC)` 索引 `LIMIT`，反转成正序；`limit<=0` 返回全部 |
+| `MarkMsgsRead(fp, ids)` | 一条带索引的 `UPDATE ... WHERE msg_id IN (...)`，返回实际新标记数（旧版要重写整个 jsonl） |
+| `Unread` / `BumpUnread` / `ClearUnread` | `conv_state.unread`（UPSERT / UPDATE） |
+| `ClearHistory(fp)` | `DELETE FROM messages WHERE conv_id=?` |
 | `UniquePath(name)` / `UniqueFolderPath(name)` | downloads 下唯一文件名 / 文件夹名（空名或 `.`/`..` 才回退兜底名，点开头的隐藏名如 `.cargo` 原样保留）；`beginRecv` / `handleFolder` 落盘后按实际路径名记消息，气泡名与「已保存到 …」始终一致 |
-| `SaveXfer` / `DropXfer` / `XferByID` / `Xfers` / `XferIDs` | 未完成传输任务（`transfers.json`），断点续传用；见 [xfer.go](#xfergo--传输任务表断点续传) |
-| `DownloadsDir` / `BaseDir` | 目录路径 |
+| `SaveXfer` / `DropXfer` / `XferByID` / `Xfers` / `XferIDs` | `transfers` 表的增删查（见 [xfer.go](#xfergo--传输任务表断点续传)） |
+| `Settings` / `SaveSettings` | `settings` 表单行读写 |
+| `DownloadsDir` / `BaseDir` / `Close` | 目录路径 / 关闭数据库（WAL checkpoint） |
+
+### legacy.go —— 旧 JSON 数据迁移
+
+首次启动（或 `meta.legacy_migrated` 缺失）时，在**单个事务**里把 `contacts.json` /
+`settings.json` / `unread.json` / `transfers.json` / `history/*.jsonl` 导入对应表，
+成功才写标记并把旧文件移到 `legacy-backup/`（保留不删）；失败回滚，下次启动重试。
+`pruneExpiredXfers` 在启动时清掉超过 `xferTTL`（7 天）的任务。
 
 ## xfer.go —— 传输任务表（断点续传）
 
@@ -143,7 +162,7 @@ Xfer{ ID, Dir("in"/"out"), Kind("file"/"folder"), Peer, Name, Path, Size, At }
 
 | 函数 / 方法 | 说明 |
 |---|---|
-| `Store.SaveXfer` / `DropXfer` / `XferByID` / `Xfers` / `XferIDs(dir, peer)` | 任务表的增删查（落 `transfers.json`，原子替换写） |
+| `Store.SaveXfer` / `DropXfer` / `XferByID` / `Xfers` / `XferIDs(dir, peer)` | 任务表的增删查（`transfers` 表，单条 UPSERT / DELETE） |
 | `session.announceXfers()` | 握手后（`start()`）把「本机未接收完的 ID 列表」发给对端，空列表也发 |
 | `session.handleXfer(f)` | 收到对端列表：交集 → `resumeBatch` 续传；自己的其它 out 任务 → 判为对方已完成，删掉不重发 |
 | `Hub.resumeBatch(fp, tasks)` | 同一对端串行续传（`resuming` 防并发），单个失败只提示不中断其它任务 |
@@ -158,8 +177,9 @@ Xfer{ ID, Dir("in"/"out"), Kind("file"/"folder"), Peer, Name, Path, Size, At }
 ## 并发模型
 
 - `Hub.mu` 保护：sessions、pending、accept 状态
-- `Store.mu` 保护：contacts 与 JSONL 写入
+- `Store.mu` **只串行写事务**（SQLite 单写者）；读操作不加锁，靠 WAL 快照与写并发
 - session 写操作全部经 `write()`（互斥锁），读循环独占读端
+- 事务里只放几条 SQL，禁止文件/网络 IO 与等用户弹窗；退出走 `Hub.Close()` 关库（见[实现约定](../conventions.md)）
 - 回调（OnMsg 等）在 goroutine 上——**禁止在回调里直接碰 UI**，界面层接线时用 `a.update` 切主线程
 
 ## 测试

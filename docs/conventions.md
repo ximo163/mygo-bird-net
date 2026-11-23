@@ -1,6 +1,6 @@
 # 实现约定
 
-BirdNet 是 **immediate-mode UI**：`view()` 每帧重建整个视图树，拖动、悬停、点击都触发整帧重建。以下五条纪律直接决定性能与正确性，全部来自项目踩过的真实坑——**改 UI 代码前先读这页**。
+BirdNet 是 **immediate-mode UI**：`view()` 每帧重建整个视图树，拖动、悬停、点击都触发整帧重建。以下六条纪律直接决定性能与正确性，全部来自项目踩过的真实坑或存储改造的结论——前五条是 UI 纪律，第 6 条是存储层纪律——**改 UI / 存储代码前先读这页**。
 
 ## 1. 视图代码里禁止系统调用
 
@@ -63,6 +63,18 @@ Hub 的四个回调（`OnPairRequest` / `OnConnState` / `OnMsg` / `OnProgress`�
 
 - **正确做法**：接线层（`wireHub`）一律先 `a.update(fn)`（内部 `win.Update`）再改 `application` 状态
 - 视图每帧直接读状态，不做任何同步原语等待
+
+## 6. 存储层：短事务、读并发、视图不查库
+
+聊天数据落在 `birdnet.db`（SQLite WAL）。这几条是「稳定支撑大量好友/聊天记录 + 后续群聊/BT」的前提：
+
+- **写事务必须短**：事务里只放几条 SQL，禁止文件 IO、网络等待（`awaitReply`）、大文件 sha256、`a.update`、等用户弹窗。`OnConflict` 是 UI 阻塞等用户点击，绝不能包在事务里——毫秒事务被拖成秒级，其它写全堵
+- **`Store.mu` 只串行写**：写事务排队（SQLite 单写者）；读操作不加锁，靠 WAL 快照与写并发。不要把读写都锁成一串
+- **视图禁止查库**：DB 查询也是系统调用，和 `LocalIPs()` 一样会被每帧放大。后台查好 → `a.update` 写回 `application` 缓存；`a.msgs` 只保留窗口（当前 200 条），向上滚动再分页加载
+- **用普通文件路径打开库**：`file:` URI 在 Windows 盘符/空格/中文路径上容易踩转义坑。PRAGMA 显式执行，`journal_mode=WAL` 是库级持久设置
+- **单实例 + 本地磁盘**：`instance.lock` 用 PID 锁挡住「两个进程写同一份数据」；数据目录必须在本机磁盘，禁止放网盘同步盘或网络共享（WAL 的 `-shm` 与文件锁会失效，库可能损坏）
+- **退出要关库**：`Hub.Close()` 停重连/监听后 `Store.Close()`，让 WAL checkpoint；测试一律 `defer s.Close()` / `t.Cleanup(h.Close)`，否则 Windows 上 `t.TempDir()` 清理会因句柄未释放失败
+- **大文件不入库**：`downloads/` 里的内容只把 `path`/`size` 存进消息，别把文件字节塞进 Blob
 
 ## 附加小约定
 

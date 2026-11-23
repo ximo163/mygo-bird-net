@@ -9,13 +9,16 @@ main 包是唯一的非 internal 包，承担**全部界面职责**：状态容�
 | 文件 | 行数约 | 职责 |
 |---|---|---|
 | `main.go` | 20 | 薄入口，调用 `app.run()` |
-| `app.go` | 408 | `application` 状态容器、生命周期、Hub 事件接线、数据目录与迁移 |
+| `app.go` | ~510 | `application` 状态容器、生命周期、Hub 事件接线、启动错误面板 |
 | `actions.go` | 402 | 用户动作实现：连接/扫码/二维码/发文件/防火墙/定位文件 |
 | `ui_main.go` | 203 | 根视图 `view()`：双端布局切换、侧栏、toast |
 | `ui_chat.go` | 214 | 聊天窗格：头部/消息列表/进度条/输入区/拖放投放 |
 | `ui_modals.go` | 284 | 五个弹窗 |
 | `ui_kit.go` | 117 | 调色板系统 + 通用组件 + 过渡动画 |
 | `icons.go` | 42 | 24 点网格 SVG 图标集 |
+| `data_dir.go` | ~190 | 稳定数据目录、旧数据白名单搬迁（`migrateLegacyData` / `legacyDataSources` / `hasStableData`） |
+| `instance.go` + `instance_*.go` | ~90 | 单实例 PID 锁（`acquireInstanceLock`）与跨平台进程存活检测（`processAlive`） |
+| `data_dir_test.go` | ~125 | 数据目录搬迁、实例锁（含陈旧锁清理）、启动错误面板测试 |
 | `main_test.go` 等 | ~170 | headless 视图测试（见[测试](../testing.md)） |
 
 ## app.go —— 状态容器与事件接线
@@ -38,7 +41,8 @@ main 包是唯一的非 internal 包，承担**全部界面职责**：状态容�
 | `sendReceipts(fp)` | 把当前会话里对方发来的带 ID 消息回执已读（打开会话/收到新消息时调用，幂等） |
 | `markRead(fp, ids)` | 处理对方的已读回执：更新当前会话里发出消息的已读状态（单对钩→双对钩） |
 | `localIPs` | 读 IP 缓存（视图安全）；后台协程每 10s 通过 `chat.LocalIPs()` 刷新并 `update` 写回 |
-| `dataDir()` | 决定数据目录：**PC=exe 所在文件夹**，Android=应用专属目录；首次运行会把 `%APPDATA%\BirdNet` 的旧数据迁回（`migrateAppDataData`） |
+| `dataDir()` / `migrateLegacyData`（`data_dir.go`） | 数据目录固定为 `%APPDATA%\BirdNet`（`os.UserConfigDir()`），Android 走应用专属目录；首次运行按白名单把旧 exe 目录里的 identity/contacts/settings/unread/transfers/history/downloads 搬过去（目标已有 `birdnet.db` 或 `identity.json` 则跳过） |
+| `acquireInstanceLock()`（`instance.go`） | 启动时的 PID 锁：同一数据目录只允许一个进程，陈旧锁自动清理；被占用或库打开失败时在界面上显示错误面板而非白屏 |
 
 ## actions.go —— 用户动作
 
@@ -70,6 +74,7 @@ main 包是唯一的非 internal 包，承担**全部界面职责**：状态容�
 - **移动端**：侧栏/聊天互斥显示，切换带滑动过渡；侧栏顶部是「我的二维码」与状态
 - **桌面端**：左侧栏（联系人列表 + 在线状态 + 未读徽章 + 本机指纹摘要）+ 右聊天窗格，切换带模糊交叉过渡
 - toast 通知分发；自绘顶栏（`TitleBarHidden` + 40px 系统按钮条 + `DragWindow()`）
+- **启动错误面板**：`a.startupErr` 非空时优先渲染「BirdNet 无法启动 + 原因」（实例锁冲突 / 数据库打不开）。GUI 子系统没有控制台，不这样处理就是无声退出
 
 ## ui_chat.go —— 聊天窗格
 

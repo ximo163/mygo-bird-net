@@ -15,14 +15,20 @@
 | 自动续传需双方新版本 | `xfer` 帧老版本会忽略：此时中断的传输不会自动继续（半成品仍在 `downloads/`，手动重发可续传），不影响其它流程 |
 | 端口变更通知对老版本好友 | `addr` 帧老版本不认识会忽略，但换端口后的主动重连握手（`hello.Port`）仍能更新地址，向后兼容；若老版本好友也长期离线，需其上线后重连才会更新 |
 | 磁盘空间检查按总量 | 文件夹按总字节数预检，不逐文件精确计算复用后省下的空间（偏保守，不会误放） |
+| 数据目录禁止放网盘同步盘 / 网络共享 | WAL 依赖 `-shm` 共享内存与本地文件锁，同步客户端中途复制 `.db` 而忽略 `-wal` 会损坏库；`instance.lock` 只能挡多进程，挡不住外部同步 |
+| Android 完整构建仍需 NDK | `go tool mygo build android` 需要 Android Studio / NDK；裸 `GOOS=android GOARCH=arm64 go build ./...` 会失败在 mygo 框架自身的 `purego`/`internal/mobile` 依赖（**SQLite 驱动本身已验证纯 Go 可交叉编译**） |
+| 群聊 / BT 的表已建但未启用 | `conversation_members` / `read_receipts` / `files` / `transfer_pieces` 为后续阶段预留，当前版本不写入 |
+| 消息列表仍是固定 200 条窗口 | 数据库已支持索引分页，但 UI 还没做「向上滚动加载更多」 |
 
 ## 可能的改进方向
 
 以下按「改动范围从小到大」排列，做之前先读[实现约定](conventions.md)：
 
-- **消息撤回**：加 `recall` 帧（带目标消息 ID），双方删记录行（JSONL 是追加型，撤回即追加一条 tombstone 或重写文件）
+- **消息撤回**：加 `recall` 帧（带目标消息 ID），现在只需事务内 UPDATE 或追加 tombstone，不再重写文件
 - **图片预览**：file-offer 带类型标记，气泡内缩略图（immediate-mode 下注意每帧解码成本——同样要缓存）
-- **群聊**：需要 Hub 升级为多会话组播 + 群成员管理，协议加 group 帧；界面侧栏分组
+- **阶段 2 会话抽象**：把 `conv_id` 从「对端指纹」升级为通用会话 ID；UI 加向上滚动分页，`conv_state.last_read_seq` 取代全量已读回执
+- **群聊**：`conversations.kind=group` / `conversation_members` / `read_receipts` 已建好，再补 group 帧、多会话组播、消息幂等（`UNIQUE(conv_id, sender_fp, msg_id)`）与侧栏分组
+- **BT 传文件**：数据通道换二进制帧（长度前缀 + 原始 piece），用 `files` / `transfer_pieces` 记 per-peer 位图；每片状态在内存聚合后节流批量落盘，**禁止一片一个事务**
 - **续传进度可见**：目前续传时进度从已收字节开始，可在气泡上标注「已续传 N%」
 - **Android 相册发送**：接入系统相册选择器（imagepicker 已有依赖基础）
 

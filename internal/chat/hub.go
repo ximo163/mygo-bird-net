@@ -287,6 +287,17 @@ func (h *Hub) StopListen() {
 	}
 }
 
+// Close 释放枢纽持有的全部资源：停掉自动重连与监听，再关闭数据库。
+// 可重复调用；测试用 t.Cleanup(h.Close) 保证临时目录里的 db 句柄被释放
+// （Windows 上未关闭的文件会导致 t.TempDir 清理失败）。
+func (h *Hub) Close() {
+	h.StopAutoReconnect()
+	h.StopListen()
+	if h.store != nil {
+		_ = h.store.Close()
+	}
+}
+
 // Listening 返回当前监听端口，未监听时返回 0。
 func (h *Hub) Listening() int {
 	h.listenMu.Lock()

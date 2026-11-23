@@ -15,6 +15,17 @@ const sidebarWidth = 264
 func (a *application) view(c *ui.Context) {
 	p := palOf(c)
 
+	// 启动阶段失败（实例锁冲突 / 数据库打不开）：GUI 应用没有控制台，
+	// 把原因画在窗口里，否则用户只看到一个无声退出的程序。
+	if a.startupErr != "" {
+		c.Root().Background(p.bg)
+		ui.Column(c).Fill().Center().Gap(12).Children(func() {
+			ui.Text(c, "BirdNet 无法启动").FontSize(15).TextColor(p.text)
+			ui.Text(c, a.startupErr).FontSize(12).TextColor(p.muted)
+		})
+		return
+	}
+
 	if a.hub == nil {
 		c.Root().Background(p.bg)
 		ui.Column(c).Fill().Center().Gap(12).Children(func() {

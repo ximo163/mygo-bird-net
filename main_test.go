@@ -27,7 +27,7 @@ func TestViewSidebar(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(hub.StopListen)
+	t.Cleanup(hub.Close)
 	a := &application{hub: hub, isMobile: false}
 	tt := ui.NewTester(a.view, 800, 600)
 	for _, want := range []string{"添加好友", "选择一个联系人开始聊天"} {
@@ -52,6 +52,7 @@ func TestContactsLoadedAtStartup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer s.Close()
 	const fp = "a3f32d1ed21819545f323b7fd8463f52bb3fb3fb61d6b41cf8e3c2acaa45203b"
 	if err := s.SaveContact(chat.Contact{FP: fp, Name: "重启前的好友", Addr: "192.168.1.9:27950"}); err != nil {
 		t.Fatal(err)
@@ -60,7 +61,7 @@ func TestContactsLoadedAtStartup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(hub.StopListen)
+	t.Cleanup(hub.Close)
 	// 模拟 run() 里 WhenReady 初始化完成后的第一个界面帧。
 	a := &application{}
 	a.attachHub(hub)
@@ -78,7 +79,7 @@ func TestFileRowReveal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(hub.StopListen)
+	t.Cleanup(hub.Close)
 	a := &application{hub: hub, isMobile: false}
 	a.current = "ab" + strings.Repeat("0", 62)
 	a.msgs = []msgView{
@@ -114,7 +115,7 @@ func TestMessageTimeAndDateChip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(hub.StopListen)
+	t.Cleanup(hub.Close)
 	a := &application{hub: hub, isMobile: false}
 	a.current = "ab" + strings.Repeat("0", 62)
 	a.msgs = []msgView{
@@ -148,7 +149,7 @@ func TestDropWithoutContact(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(hub.StopListen)
+	t.Cleanup(hub.Close)
 	a := &application{hub: hub, isMobile: false}
 	tt := ui.NewTester(a.view, 800, 600)
 	// 占位聊天区没有投放目标，DropFiles 应返回 false（没有元素接收）。
@@ -165,7 +166,7 @@ func TestAnimatedModalsRender(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(hub.StopListen)
+	t.Cleanup(hub.Close)
 	a := &application{hub: hub, conflictPolicy: chat.ConflictAsk}
 
 	a.showSettings = true
@@ -214,7 +215,7 @@ func TestModalEntranceAnimation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(hub.StopListen)
+	t.Cleanup(hub.Close)
 	a := &application{hub: hub}
 	a.showSettings = true
 	a.nick = hub.Name()
@@ -250,7 +251,7 @@ func TestPortOccupiedDialog(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(hub.StopListen)
+	t.Cleanup(hub.Close)
 	a := &application{hub: hub}
 
 	a.portMsg = "端口 27950 已被占用，请换一个端口"
@@ -306,6 +307,7 @@ func TestListenPortPersist(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer h.Close()
 	s := h.Settings()
 	s.ListenPort = 28050
 	if err := h.SaveSettings(s); err != nil {
@@ -315,6 +317,7 @@ func TestListenPortPersist(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer h2.Close()
 	if h2.Settings().ListenPort != 28050 {
 		t.Fatalf("监听端口未持久化: %+v", h2.Settings())
 	}
@@ -328,7 +331,7 @@ func TestBubbleContextMenuCopy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(hub.StopListen)
+	t.Cleanup(hub.Close)
 	a := &application{hub: hub, isMobile: false}
 	a.current = "ab" + strings.Repeat("0", 62)
 	a.msgs = []msgView{
@@ -374,7 +377,7 @@ func TestFolderPendingBubble(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(hub.StopListen)
+	t.Cleanup(hub.Close)
 	a := &application{hub: hub, isMobile: false}
 	fp := "ab" + strings.Repeat("0", 62)
 	a.current = fp
