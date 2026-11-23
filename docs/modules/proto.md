@@ -17,6 +17,12 @@ type Frame struct {
     FileSize int64  `json:"fileSize,omitempty"`  // file-offer: 字节数
     Seq      int    `json:"seq,omitempty"`       // file-chunk: 块序号
     Data     []byte `json:"data,omitempty"`      // file-chunk: 分块数据（JSON 自动 base64）
+    // 文件夹传输：
+    FolderID     string `json:"folderId,omitempty"`     // 批次 ID
+    FolderName   string `json:"folderName,omitempty"`   // 文件夹名
+    FolderAction string `json:"folderAction,omitempty"` // begin / dir / end
+    RelPath      string `json:"relPath,omitempty"`      // 文件/目录在文件夹内的相对路径
+    TotalSize    int64  `json:"totalSize,omitempty"`    // begin 帧：总字节数
 }
 ```
 
@@ -30,6 +36,7 @@ type Frame struct {
 | `file-offer` | → 对端 | 文件预告，接收方据此预创建下载文件 | ID / FileName / FileSize |
 | `file-chunk` | → 对端 | 分块数据 | ID / Seq / Data |
 | `file-end` | → 对端 | 传输完成，双方落盘聊天记录 | ID |
+| `folder` | → 对端 | 文件夹传输控制：begin / dir / end，按 RelPath 还原目录结构 | ID / FolderName / FolderAction / RelPath / TotalSize |
 | `bye` | 双向 | 断开 / 拒绝同意 / 「对方是自己」信号 | — |
 | `ping` | → 对端 | 30s 保活（90s 无帧判离线） | — |
 

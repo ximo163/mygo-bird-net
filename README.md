@@ -12,7 +12,7 @@ UI 标准遵循官方 [mygo-music](https://github.com/egoist/mygo) 示例实践�
 - **连接需同意**：首次连接对方必须点「同意」，已是好友自动通过（不重复弹窗）
 - **全程加密**：所有帧经 TLS 1.2+ 传输，ed25519 身份 + 指纹校验（详见[安全模型](#安全模型)）
 - **文本 + 文件**：聊天式收发文本与任意文件；支持多选、拖拽文件进窗口发送
-- **文件夹发送**：整个文件夹自动打包 zip（保留目录结构，跳过符号链接）
+- **文件夹发送**：按原目录结构发送（空目录也保留、跳过符号链接）；同名文件夹落盘加 `.年月日时分秒` 后缀
 - **文件定位**：聊天里收到的/发出的文件旁有「打开所在文件夹」按钮（Windows 资源管理器定位）
 - **二维码配对**：二维码内含本机全部局域网 IP，扫码端逐个尝试可达地址
 - **聊天记录本地留存**：PC 存 exe 所在文件夹，Android 存应用专属目录
@@ -83,7 +83,7 @@ mygo-bird-net/
 | 文件 | 职责 |
 |---|---|
 | `app.go` | `application` 结构持有全部状态；`update()` 把 goroutine 事件切回主线程；本机 IP 缓存 + 后台 10s 刷新；`dataDir()` 决定数据目录（PC=exe 所在文件夹，Android=应用专属目录，首次运行会从 `%APPDATA%\BirdNet` 迁回旧数据） |
-| `actions.go` | 用户动作的实现：`connectAddrs`（多地址依次尝试，等待同意期间弹窗可取消）、`scanQR`（相机拍照 → gozxing 解码）、`showMyQR`/`regenQR`（按勾选 IP 集合生成二维码）、`sendFile`/`sendFolder`/`sendDropped`/`sendPaths`（发送入口，文件夹走打包）、`revealPath`（`explorer /select` 定位）、`firewallCommand`（UAC 提权放行命令） |
+| `actions.go` | 用户动作的实现：`connectAddrs`（多地址依次尝试，等待同意期间弹窗可取消）、`scanQR`（相机拍照 → gozxing 解码）、`showMyQR`/`regenQR`（按勾选 IP 集合生成二维码）、`sendFile`/`sendFolder`/`sendDropped`/`sendPaths`（发送入口，文件夹按原结构发送）、`revealPath`（`explorer /select` 定位）、`firewallCommand`（UAC 提权放行命令） |
 | `ui_main.go` | 根视图 `view()`：移动端侧栏/聊天互斥 + 滑动过渡；桌面端侧栏 + 聊天双栏；toast 分发 |
 | `ui_chat.go` | `chatPane`：头部（在线状态/TLS 标识）、消息列表、传输进度条、输入区；`msgRow` 气泡（发出=强调色/收到=灰底，`Selectable` 可复制，新消息入场动画，文件旁定位按钮）；消息区是**拖放投放目标**（悬停高亮 + 提示条，松开发送） |
 | `ui_modals.go` | 五个弹窗；添加好友含「扫码添加 / IP 直连」两个 tab 与防火墙提示；二维码弹窗为「左二维码卡片 + 右地址勾选列表」两栏布局 |
@@ -108,6 +108,7 @@ mygo-bird-net/
 | `file-offer` | → 对端 | 文件预告：ID / FileName / FileSize |
 | `file-chunk` | → 对端 | 分块数据 + Seq |
 | `file-end` | → 对端 | 传输完成 |
+| `folder` | → 对端 | 文件夹传输：begin / dir / end（按 RelPath 还原结构） |
 | `bye` | 双向 | 断开 / 拒绝 / 「对方是自己」信号 |
 | `ping` | → 对端 | 30s 保活（90s 无帧判离线） |
 
@@ -119,7 +120,7 @@ mygo-bird-net/
 - 同意流程：入站先注册 pending 再回调 `OnPairRequest` 等界面答复；`Respond(id, allow)` 同意路径回发 hello + 保存联系人，保证双方列表一致
 - **已是好友自动同意**：通讯录里已有对端指纹则跳过询问（对方重连即自动上线）
 - **禁止自连**：入站发现对端指纹 == 本机 → 回 `bye`；出站收到 `bye` 或本机指纹 → 报「不能添加自己」；启动时清理历史自连联系人
-- 发送：`SendText`；`SendFile`（文件直接发）；`SendFolder`（打包 zip——`zipDir` 递归打包、跳过符号链接，复用文件帧协议）；发送方/接收方都有 300ms 节流的进度回调
+- 发送：`SendText`；`SendFile`（文件直接发）；`SendFolder`（按原目录结构发送——folder/begin + 各文件的 offer/chunk/end 带 RelPath + folder/end，空目录也还原、跳过符号链接）；发送方/接收方都有 300ms 节流的进度回调（文件夹按整体汇总）
 - 会话：每对端一个 `session`（读循环 + ping 循环 + 写锁），新连接替换旧连接
 - **断线自动重连**：hello 交换监听端口存成可重连 `ip:port`；`StartAutoReconnect` 后台每 4s 对离线好友重试，已是好友自动同意、无弹窗，恢复后即显示在线可发消息
 
@@ -127,7 +128,7 @@ mygo-bird-net/
 
 - `contacts.json`：联系人（FP 唯一键；`Name` 设备名由对端同步，`Alias` 本机备注独立字段互不覆盖）
 - `history/<指纹>.jsonl`：每个联系人一个 JSONL 聊天记录文件
-- `downloads/`：收到的文件（重名自动加 ` (1)` 后缀）；文件夹收下来就是 zip
+- `downloads/`：收到的文件（重名加 ` (1)`）；文件夹按原结构落盘（同名加 `.年月日时分秒`）
 
 ## 通信流程
 
@@ -201,6 +202,6 @@ BirdNet 是 immediate-mode UI，以下纪律直接决定性能与正确性：
 ## 已知限制
 
 - 扫码添加依赖 Android 相机权限；PC 端只能通过 IP 直连添加
-- 文件夹发送接收方收到 zip，暂不自动解压
+- 文件夹内符号链接跳过，只传普通文件与目录
 - 「打开所在文件夹」仅在 Windows 桌面端提供
 - 同一时刻每个联系人只保留最新一条会话（旧连接被顶掉）

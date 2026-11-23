@@ -19,6 +19,7 @@ const (
 	TypeFileOffer = "file-offer" // 发送文件前的预告
 	TypeFileChunk = "file-chunk" // 文件分块
 	TypeFileEnd   = "file-end"   // 文件发送完毕
+	TypeFolder    = "folder"     // 文件夹传输：预告 / 各文件 / 结束（按 RelPath 还原结构）
 	TypeBye       = "bye"        // 对方断开
 	TypePing      = "ping"       // 保活
 )
@@ -42,6 +43,13 @@ type Frame struct {
 	FileSize int64  `json:"fileSize,omitempty"`
 	Data     []byte `json:"data,omitempty"`
 	Seq      int    `json:"seq,omitempty"`
+
+	// 文件夹传输（TypeFolder/TypeFileOffer）：
+	FolderID     string `json:"folderId,omitempty"`     // 一次文件夹传输的批次 ID
+	FolderName   string `json:"folderName,omitempty"`   // 文件夹名（begin/end 帧）
+	FolderAction string `json:"folderAction,omitempty"` // "begin" / "dir" / "end"
+	RelPath      string `json:"relPath,omitempty"`      // 文件在文件夹内的相对路径（/ 分隔）
+	TotalSize    int64  `json:"totalSize,omitempty"`    // begin 帧：整个文件夹的总字节数
 }
 
 // ErrTooLarge 表示收到了超大的帧，视为协议攻击或错乱。

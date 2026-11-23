@@ -1,12 +1,10 @@
 package chat
 
 import (
-	"archive/zip"
 	"bufio"
 	"bytes"
 	"crypto/rand"
 	"fmt"
-	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -485,62 +483,64 @@ func TestSendFolder(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, "子目录", "数据.bin"), big, 0o600); err != nil {
 		t.Fatal(err)
 	}
+	// 空子目录也应还原。
+	if err := os.MkdirAll(filepath.Join(root, "空目录"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	// 符号链接应被跳过（Windows 上可能无权限创建，忽略失败）。
 	_ = os.Symlink(filepath.Join(root, "说明.txt"), filepath.Join(root, "链接.txt"))
 
 	if err := alice.SendFolder(bob.Fingerprint(), root); err != nil {
 		t.Fatalf("SendFolder: %v", err)
 	}
-	var zipPath string
+	var folderPath string
 	waitFor(t, 10*time.Second, func() bool {
 		for _, m := range bob.Store().History(alice.Fingerprint(), 20) {
-			if m.Dir == "in" && m.Kind == "file" && strings.HasSuffix(m.Name, "资料.zip") && m.Path != "" {
-				zipPath = m.Path
+			if m.Dir == "in" && m.Kind == "folder" && m.Name == "项目资料" && m.Path != "" {
+				folderPath = m.Path
 				return true
 			}
 		}
 		return false
-	}, "Bob 未收到文件夹压缩包")
+	}, "Bob 未收到文件夹消息")
 
-	zr, err := zip.OpenReader(zipPath)
-	if err != nil {
-		t.Fatalf("收到的不是有效 zip: %v", err)
+	// 按原目录结构还原，而不是 zip。
+	if got, err := os.ReadFile(filepath.Join(folderPath, "说明.txt")); err != nil || string(got) != note {
+		t.Errorf("说明.txt 内容不对: %q, err=%v", got, err)
 	}
-	defer zr.Close()
-	var (
-		noteOK, dataOK bool
-		linked         bool
-	)
-	for _, f := range zr.File {
-		switch f.Name {
-		case "项目资料/说明.txt":
-			rc, err := f.Open()
-			if err != nil {
-				t.Fatal(err)
-			}
-			b, _ := io.ReadAll(rc)
-			_ = rc.Close()
-			noteOK = string(b) == note
-		case "项目资料/子目录/数据.bin":
-			rc, err := f.Open()
-			if err != nil {
-				t.Fatal(err)
-			}
-			b, _ := io.ReadAll(rc)
-			_ = rc.Close()
-			dataOK = bytes.Equal(b, big)
-		case "项目资料/链接.txt":
-			linked = true
+	if got, err := os.ReadFile(filepath.Join(folderPath, "子目录", "数据.bin")); err != nil || !bytes.Equal(got, big) {
+		t.Errorf("子目录/数据.bin 内容不对: len=%d, err=%v", len(got), err)
+	}
+	if st, err := os.Stat(filepath.Join(folderPath, "空目录")); err != nil || !st.IsDir() {
+		t.Errorf("空子目录未还原: err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(folderPath, "链接.txt")); err == nil {
+		t.Error("符号链接不应被传输")
+	}
+	if _, err := os.Stat(filepath.Join(folderPath, "项目资料.zip")); err == nil {
+		t.Error("不应再生成 zip 文件")
+	}
+
+	// 同名再发一次：落盘名应带 .年月日时分秒 后缀，不覆盖前一次。
+	if err := alice.SendFolder(bob.Fingerprint(), root); err != nil {
+		t.Fatalf("第二次 SendFolder: %v", err)
+	}
+	var folderPath2 string
+	waitFor(t, 10*time.Second, func() bool {
+		msgs := bob.Store().History(alice.Fingerprint(), 20)
+		if len(msgs) < 2 {
+			return false
 		}
-	}
-	if !noteOK {
-		t.Error("zip 内缺少内容正确的 项目资料/说明.txt")
-	}
-	if !dataOK {
-		t.Error("zip 内缺少内容正确的 项目资料/子目录/数据.bin")
-	}
-	if linked {
-		t.Error("符号链接不应被卷进压缩包")
+		for _, m := range msgs {
+			if m.Dir == "in" && m.Kind == "folder" && strings.HasPrefix(m.Name, "项目资料.") && m.Path != "" && m.Path != folderPath {
+				folderPath2 = m.Path
+				return true
+			}
+		}
+		return false
+	}, "同名文件夹应有时间戳后缀")
+	if _, err := os.Stat(filepath.Join(folderPath2, "子目录", "数据.bin")); err != nil {
+		t.Errorf("第二次接收的文件夹内容缺失: %v", err)
 	}
 }
 

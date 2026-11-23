@@ -227,7 +227,7 @@ func (a *application) sendFile() {
 	}()
 }
 
-// sendFolder 弹出文件夹选择框，把整个文件夹打包成 zip 发送。
+// sendFolder 弹出文件夹选择框，按原目录结构发送整个文件夹。
 func (a *application) sendFolder() {
 	if a.current == "" || a.hub == nil {
 		return
@@ -263,11 +263,11 @@ func (a *application) sendDropped(paths []string) {
 	go func() { a.sendPaths(fp, paths) }()
 }
 
-// sendPaths 依次发送多个路径：文件直接发，文件夹打包成 zip 发。
+// sendPaths 依次发送多个路径：文件直接发，文件夹按原目录结构发。
 func (a *application) sendPaths(fp string, paths []string) {
 	for _, p := range paths {
 		if st, err := os.Stat(p); err == nil && st.IsDir() {
-			a.update(func() { a.toast = "正在打包文件夹…" })
+			a.update(func() { a.toast = "正在发送文件夹…" })
 			if err := a.hub.SendFolder(fp, p); err != nil {
 				a.update(func() { a.toast = err.Error() })
 				return

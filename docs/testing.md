@@ -9,7 +9,7 @@
 | 测试 | 覆盖 |
 |---|---|
 | 文本/文件收发 | `SendText` / `SendFile` 帧序列、双方聊天记录落盘 |
-| `TestSendFolder` | 文件夹 zip 打包：校验 zip 内两层目录文件内容正确、符号链接被跳过 |
+| `TestSendFolder` | 文件夹按原结构发送：两层目录文件内容、空目录还原、符号链接跳过、同名加时间戳后缀 |
 | 同意流程 | 入站弹请求 → Respond 同意 → 双方都保存联系人、双向 hello |
 | 同意方落盘 | `TestResponderSavesContact`：同意后联系人出现在通讯录 |
 | `TestCancelConnectWhileWaitingConsent` | 等待同意期间取消，Connect 返回取消错误 |

@@ -92,7 +92,7 @@ func (a *application) chatPane(c *ui.Context, p palette) {
 				hint := ui.Row(c.Key("drop-hint")).Transition(reveal).Margin(8, 16, 12, 16).Padding(10, 14).Gap(8).
 					Radius(12).Background(p.hover).Center().Children(func() {
 					ui.Icon(c, iconFolderOpen).Size(16, 16).TextColor(p.accent)
-					ui.Textf(c, "松开发送到「%s」（文件夹会打包为 zip）", a.contactName(a.current)).
+					ui.Textf(c, "松开发送到「%s」（文件夹按原目录结构发送）", a.contactName(a.current)).
 						FontSize(12.5).TextColor(p.accent)
 				})
 				_ = hint
@@ -150,59 +150,74 @@ func (a *application) sendDraft() {
 }
 
 // msgRow 构建一条消息气泡：发出=强调色，收到=悬停底色，靠边一角收窄。
+// 每天的第一条消息上方放一个圆角日期胶囊（tooltip 风格）。
 func (a *application) msgRow(c *ui.Context, i int, p palette) {
 	m := a.msgs[i].Msg
-	row := ui.Row(c).Padding(2, 0).Children(func() {
-		if m.Dir == "out" {
-			ui.Spacer(c)
+	// 与更早一条不在同一天（或这是第一条）时显示日期分隔。
+	showDate := i == 0 || dayKey(a.msgs[i-1].At) != dayKey(m.At)
+	ui.Column(c).Children(func() {
+		if showDate {
+			ui.Row(c).Center().Padding(6, 0, 8, 0).Children(func() {
+				ui.Text(c, dateLabel(m.At)).FontSize(11).TextColor(p.muted).
+					Background(p.hover).Radius(999).Padding(4, 12).SingleLine()
+			})
 		}
-		bubble := ui.Column(c).MaxWidthPercent(78).MaxWidth(560).Padding(8, 12).Gap(2)
-		if m.Dir == "out" {
-			bubble.Background(p.accent).Radius(16, 16, 4, 16).TextColor(p.onAccent)
-		} else {
-			bubble.Background(p.hover).Radius(16, 16, 16, 4)
-		}
-		// 气泡内的文字可选可复制（拖选 / 双击选中，Ctrl+C 复制）。
-		bubble.Selectable()
-		muted := p.faint
-		if m.Dir == "in" {
-			muted = p.muted
-		}
-		bubble.Children(func() {
-			switch m.Kind {
-			case "file":
-				ui.Text(c, m.Name).FontWeight(600)
-				ui.Textf(c, "%s · %s", fmtSize(m.Size), timeLabel(m.At)).FontSize(11).TextColor(muted)
-				if m.Dir == "in" && m.Path != "" {
-					ui.Text(c, "已保存到 "+m.Path).FontSize(11).TextColor(muted)
+		row := ui.Row(c).Padding(2, 0).Children(func() {
+			if m.Dir == "out" {
+				ui.Spacer(c)
+			}
+			bubble := ui.Column(c).MaxWidthPercent(78).MaxWidth(560).Padding(8, 12).Gap(2)
+			if m.Dir == "out" {
+				bubble.Background(p.accent).Radius(16, 16, 4, 16).TextColor(p.onAccent)
+			} else {
+				bubble.Background(p.hover).Radius(16, 16, 16, 4)
+			}
+			// 气泡内的文字可选可复制（拖选 / 双击选中，Ctrl+C 复制）。
+			bubble.Selectable()
+			muted := p.faint
+			if m.Dir == "in" {
+				muted = p.muted
+			}
+			bubble.Children(func() {
+				switch m.Kind {
+				case "file", "folder":
+					label := "文件"
+					if m.Kind == "folder" {
+						label = "文件夹"
+					}
+					ui.Text(c, m.Name).FontWeight(600)
+					ui.Textf(c, "%s · %s · %s", label, fmtSize(m.Size), timeLabel(m.At)).FontSize(11).TextColor(muted)
+					if m.Dir == "in" && m.Path != "" {
+						ui.Text(c, "已保存到 "+m.Path).FontSize(11).TextColor(muted)
+					}
+				default:
+					ui.Text(c, m.Text)
+					ui.Text(c, timeLabel(m.At)).FontSize(10).TextColor(muted)
 				}
-			default:
-				ui.Text(c, m.Text)
-				ui.Text(c, timeLabel(m.At)).FontSize(10).TextColor(muted)
+			})
+			// 文件/文件夹消息旁的「打开所在文件夹」：收到和发出的都给
+			// （发出的定位到本机的原文件/原文件夹）。
+			if (m.Kind == "file" || m.Kind == "folder") && m.Path != "" && !a.isMobile {
+				if iconButton(c.Key(fmt.Sprintf("reveal-%d", a.msgs[i].id)), iconFolderOpen, 15, muted, "打开所在文件夹").Clicked() {
+					a.revealPath(m.Path)
+				}
+			}
+			if m.Dir == "in" {
+				ui.Spacer(c)
 			}
 		})
-		// 文件消息旁的「打开所在文件夹」：收到和发出的都给（发出的定位到
-		// 本机的原文件）。
-		if m.Kind == "file" && m.Path != "" && !a.isMobile {
-			if iconButton(c.Key(fmt.Sprintf("reveal-%d", a.msgs[i].id)), iconFolderOpen, 15, muted, "打开所在文件夹").Clicked() {
-				a.revealPath(m.Path)
+		// 刚收到/发出的消息上浮淡入一次（官方入场动画模式：
+		// 首次构建放起始姿态并请求下一帧，下一帧回到原位播放过渡）。
+		if a.msgs[i].fresh {
+			entered := ui.Local(row, "entered", func() bool { return false })
+			pose := ui.Pose{}
+			if !*entered {
+				pose, *entered = ui.Pose{Y: 8, Fade: 0.5}, true
+				c.Invalidate()
 			}
-		}
-		if m.Dir == "in" {
-			ui.Spacer(c)
+			row.AnimatePose(pose, ui.Snappy)
 		}
 	})
-	// 刚收到/发出的消息上浮淡入一次（官方入场动画模式：
-	// 首次构建放起始姿态并请求下一帧，下一帧回到原位播放过渡）。
-	if a.msgs[i].fresh {
-		entered := ui.Local(row, "entered", func() bool { return false })
-		pose := ui.Pose{}
-		if !*entered {
-			pose, *entered = ui.Pose{Y: 8, Fade: 0.5}, true
-			c.Invalidate()
-		}
-		row.AnimatePose(pose, ui.Snappy)
-	}
 }
 
 func timeLabel(at string) string {
@@ -210,5 +225,23 @@ func timeLabel(at string) string {
 	if err != nil {
 		return ""
 	}
-	return ts.Format("15:04")
+	return ts.Format("15:04:05")
+}
+
+// dayKey 返回消息所属日期（本地时区），用于按天分组。
+func dayKey(at string) string {
+	ts, err := time.Parse(time.RFC3339, at)
+	if err != nil {
+		return ""
+	}
+	return ts.Format("2006-01-02")
+}
+
+// dateLabel 是消息列表里按天分隔的日期文字。
+func dateLabel(at string) string {
+	ts, err := time.Parse(time.RFC3339, at)
+	if err != nil {
+		return ""
+	}
+	return ts.Format("2006年1月2日")
 }

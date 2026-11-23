@@ -49,9 +49,9 @@ main 包是唯一的非 internal 包，承担**全部界面职责**：状态容�
 | `respond(allow)` | 答复入站同意请求 |
 | `showMyQR` / `regenQR` | 按勾选的 IP 集合生成二维码；`qrSelKey`/`selectedQRIPs`/`setAllQRSelected` 管理勾选状态 |
 | `scanQR` | 相机拍照 → `decodeQRImage`（gozxing）→ `parseQR` → 发起连接 |
-| `sendFile` / `sendFolder` | 文件多选 / 目录选择；文件夹走 `Hub.SendFolder`（zip 打包） |
+| `sendFile` / `sendFolder` | 文件多选 / 目录选择；文件夹走 `Hub.SendFolder`（按原结构发送） |
 | `sendDropped(paths)` | 拖放文件的发送入口（含防重） |
-| `sendPaths(fp, paths)` | 统一的批量发送：文件夹打包、文件直发 |
+| `sendPaths(fp, paths)` | 统一的批量发送：文件夹按原结构、文件直发 |
 | `revealPath(path)` | Windows `explorer /select,` 定位文件；文件消失退回打开原目录 |
 | `saveSettings` / `renameCurrent` | 保存设置（端口等）/ 给当前联系人改名 |
 | `firewallCommand(port)` | 生成 UAC 提权的防火墙放行命令 |

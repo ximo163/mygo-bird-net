@@ -1,7 +1,6 @@
 package chat
 
 import (
-	"archive/zip"
 	"bufio"
 	"crypto/rand"
 	"crypto/tls"
@@ -12,6 +11,7 @@ import (
 	"io/fs"
 	"net"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -143,14 +143,14 @@ func NewHub(dataDir string) (*Hub, error) {
 		return nil, err
 	}
 	h := &Hub{
-		id:         id,
-		store:      store,
-		name:       id.DeviceName,
-		platform:   runtime.GOOS,
-		sessions:    map[string]*session{},
-		pending:     map[string]*inbound{},
+		id:           id,
+		store:        store,
+		name:         id.DeviceName,
+		platform:     runtime.GOOS,
+		sessions:     map[string]*session{},
+		pending:      map[string]*inbound{},
 		reconnecting: map[string]bool{},
-		acceptDone:  make(chan struct{}),
+		acceptDone:   make(chan struct{}),
 	}
 	// 清理历史上自连产生的「自己」联系人（指纹等于本机）。
 	for _, c := range store.ListContacts() {
@@ -615,7 +615,7 @@ func (h *Hub) SendText(fp, text string) (Msg, error) {
 	return m, nil
 }
 
-// SendFile 发送本地文件 path 给 fp。path 是文件夹时改为打包后发送。
+// SendFile 发送本地文件 path 给 fp。path 是文件夹时按原目录结构发送。
 func (h *Hub) SendFile(fp, path string) error {
 	st, err := os.Stat(path)
 	if err != nil {
@@ -627,41 +627,31 @@ func (h *Hub) SendFile(fp, path string) error {
 	return h.sendPath(fp, path, filepathBase(path), st)
 }
 
-// SendFolder 把整个文件夹打包成一个 zip（保留内部目录结构）后发送。
-// 接收方收到的就是一个普通的 zip 文件。
+// SendFolder 按原目录结构发送文件夹（不再打包 zip）。
+// 流程：先发 folder/begin 声明文件夹名与总大小，再逐个普通文件发
+// file-offer（带 FolderID 与相对路径 RelPath）+ 分块 + file-end，
+// 最后发 folder/end。接收方据此在下载目录里重建同样的层级。
+// 符号链接等特殊文件跳过，避免把系统里别处的内容卷进来。
 func (h *Hub) SendFolder(fp, dir string) error {
 	s := h.sessionOf(fp)
 	if s == nil {
 		return errors.New("对方不在线，请先连接")
 	}
-	tmp, err := os.CreateTemp("", "birdnet-*.zip")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	defer func() { _ = os.Remove(tmpName) }()
-	if err := zipDir(dir, tmp); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("打包文件夹失败: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("打包文件夹失败: %w", err)
-	}
-	st, err := os.Stat(tmpName)
-	if err != nil {
-		return err
-	}
-	return h.sendPath(fp, tmpName, filepathBase(strings.TrimRight(dir, `/\`))+".zip", st)
-}
-
-// zipDir 把 dir 递归打包进 zip 写出流。只打包普通文件与目录，
-// 符号链接等特殊条目跳过，避免把系统里别处的内容卷进来。
-func zipDir(dir string, out *os.File) error {
-	root := filepathBase(strings.TrimRight(dir, `/\`))
+	dir = strings.TrimRight(dir, `/\`)
+	root := filepathBase(dir)
 	if root == "" || root == "." || root == ".." {
 		root = "folder"
 	}
-	w := zip.NewWriter(out)
+
+	// 先扫描一遍：收集普通文件及其相对路径，同时统计总大小（用于进度与落盘）。
+	type entry struct {
+		full string
+		rel  string
+		size int64
+	}
+	var files []entry
+	var dirs []string // 子目录相对路径（含空目录）
+	var total int64
 	err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -673,31 +663,108 @@ func zipDir(dir string, out *os.File) error {
 		if err != nil {
 			return err
 		}
-		name := root + "/" + filepath.ToSlash(rel)
+		rel = filepath.ToSlash(rel)
 		if d.IsDir() {
-			_, err = w.Create(name + "/")
-			return err
-		}
-		if !d.Type().IsRegular() {
+			dirs = append(dirs, rel)
 			return nil
 		}
-		zf, err := w.Create(name)
+		if !d.Type().IsRegular() {
+			return nil // 符号链接等跳过
+		}
+		st, err := d.Info()
 		if err != nil {
 			return err
 		}
-		src, err := os.Open(p)
-		if err != nil {
-			return err
-		}
-		_, err = io.Copy(zf, src)
-		_ = src.Close()
-		return err
+		files = append(files, entry{p, rel, st.Size()})
+		total += st.Size()
+		return nil
 	})
 	if err != nil {
-		_ = w.Close()
+		return fmt.Errorf("读取文件夹失败: %w", err)
+	}
+
+	folderID := newID()
+	begin := &proto.Frame{Type: proto.TypeFolder, ID: folderID, FolderName: root, FolderAction: "begin", TotalSize: total}
+	if err := s.write(begin); err != nil {
 		return err
 	}
-	return w.Close()
+	// 先建目录：空目录里没有文件，必须显式声明才能还原。
+	for _, rel := range dirs {
+		if err := s.write(&proto.Frame{Type: proto.TypeFolder, ID: folderID, FolderAction: "dir", RelPath: rel}); err != nil {
+			return err
+		}
+	}
+
+	var sent int64
+	for _, e := range files {
+		if err := h.sendFolderFile(s, fp, folderID, root, e.full, e.rel, e.size, &sent, total); err != nil {
+			return err
+		}
+	}
+
+	end := &proto.Frame{Type: proto.TypeFolder, ID: folderID, FolderName: root, FolderAction: "end", TotalSize: total}
+	if err := s.write(end); err != nil {
+		return err
+	}
+
+	m := Msg{Dir: "out", Kind: "folder", Name: root, Path: dir, Size: total, At: time.Now().Format(time.RFC3339)}
+	h.store.AppendMsg(fp, m)
+	if h.OnMsg != nil {
+		h.OnMsg(MsgEvent{FP: fp, Msg: m})
+	}
+	if h.OnProgress != nil {
+		h.OnProgress(Progress{FP: fp, ID: folderID, Name: root, Sent: total, Total: total, Dir: "out", Done: true})
+	}
+	return nil
+}
+
+// sendFolderFile 发送文件夹里的一个普通文件，沿用文件分块协议，
+// 但在 offer/end 帧上带 FolderID 与相对路径，接收方据此还原结构。
+// progress 为整个文件夹已发送字节（含本次），用于统一进度条。
+func (h *Hub) sendFolderFile(s *session, fp, folderID, folderName, full, rel string, size int64, progress *int64, total int64) error {
+	f, err := os.Open(full)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	fileID := newID()
+	name := filepathBase(rel)
+	offer := &proto.Frame{Type: proto.TypeFileOffer, ID: fileID, FileName: name, FileSize: size, FolderID: folderID, RelPath: rel}
+	if err := s.write(offer); err != nil {
+		return err
+	}
+	buf := make([]byte, proto.ChunkSize)
+	seq := 0
+	lastEvent := time.Now()
+	for {
+		n, err := f.Read(buf)
+		if n > 0 {
+			seq++
+			data := make([]byte, n)
+			copy(data, buf[:n])
+			if werr := s.write(&proto.Frame{Type: proto.TypeFileChunk, ID: fileID, Data: data, Seq: seq}); werr != nil {
+				return werr
+			}
+			*progress += int64(n)
+			if time.Since(lastEvent) > 300*time.Millisecond {
+				lastEvent = time.Now()
+				if h.OnProgress != nil {
+					h.OnProgress(Progress{FP: fp, ID: folderID, Name: folderName, Sent: *progress, Total: total, Dir: "out"})
+				}
+			}
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			return err
+		}
+	}
+	end := &proto.Frame{Type: proto.TypeFileEnd, ID: fileID, FileName: name, FolderID: folderID, RelPath: rel}
+	if err := s.write(end); err != nil {
+		return err
+	}
+	return nil
 }
 
 // sendPath 实际发送一个本地文件给 fp（SendFile/SendFolder 的公共实现）。
@@ -776,21 +843,36 @@ type session struct {
 	closed    bool
 	recvMu    sync.Mutex
 	recvFiles map[string]*recvFile
+	recvDirs  map[string]*recvDir // key: FolderID，正在接收的文件夹
 }
 
 // recvFile 记录一个正在接收的文件。
 type recvFile struct {
-	file  *os.File
-	path  string
-	name  string
-	size  int64
-	got   int64
-	last  time.Time
-	event Progress
+	file     *os.File
+	path     string
+	name     string
+	size     int64
+	got      int64
+	last     time.Time
+	event    Progress
+	folderID string // 非空表示这是某个文件夹里的文件
+}
+
+// recvDir 记录一个正在接收的文件夹（按 RelPath 还原结构）。
+type recvDir struct {
+	id       string
+	name     string // 根文件夹名（最终落盘名，可能带时间戳后缀）
+	root     string // 落盘根目录绝对路径
+	total    int64  // 文件夹总字节数
+	received int64  // 已收字节（用于统一进度）
 }
 
 func newSession(h *Hub, conn *tls.Conn, fp, name string) *session {
-	return &session{hub: h, tls: conn, fp: fp, name: name, recvFiles: map[string]*recvFile{}}
+	return &session{
+		hub: h, tls: conn, fp: fp, name: name,
+		recvFiles: map[string]*recvFile{},
+		recvDirs:  map[string]*recvDir{},
+	}
 }
 
 func (s *session) start() {
@@ -842,6 +924,8 @@ func (s *session) readLoop() {
 			s.recvChunk(frame)
 		case proto.TypeFileEnd:
 			s.endRecv(frame)
+		case proto.TypeFolder:
+			s.handleFolder(frame)
 		case proto.TypeRename:
 			// 对端改了设备名：更新本机记录（保留备注），刷新界面。
 			if frame.Name != "" && frame.Name != s.name {
@@ -885,20 +969,105 @@ func (s *session) isClosed() bool {
 	return s.closed
 }
 
+// handleFolder 处理文件夹控制的 begin/end 帧。
+func (s *session) handleFolder(f *proto.Frame) {
+	switch f.FolderAction {
+	case "begin":
+		if f.ID == "" {
+			return
+		}
+		name := f.FolderName
+		if name == "" || name == "." || name == ".." {
+			name = "folder"
+		}
+		// 同名时加 .年月日时分秒 后缀，避免覆盖上次的接收。
+		root := s.hub.store.UniqueFolderPath(name)
+		if err := os.MkdirAll(root, 0o755); err != nil {
+			return
+		}
+		s.recvMu.Lock()
+		s.recvDirs[f.ID] = &recvDir{id: f.ID, name: filepathBase(root), root: root, total: f.TotalSize}
+		s.recvMu.Unlock()
+	case "dir":
+		// 子目录（含空目录）：在根目录下创建对应层级。
+		s.recvMu.Lock()
+		rd := s.recvDirs[f.ID]
+		s.recvMu.Unlock()
+		if rd == nil || f.RelPath == "" {
+			return
+		}
+		rel := filepath.FromSlash(path.Clean(filepath.ToSlash(f.RelPath)))
+		if rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+			return
+		}
+		_ = os.MkdirAll(filepath.Join(rd.root, rel), 0o755)
+	case "end":
+		s.recvMu.Lock()
+		rd := s.recvDirs[f.ID]
+		delete(s.recvDirs, f.ID)
+		s.recvMu.Unlock()
+		if rd == nil {
+			return
+		}
+		m := Msg{Dir: "in", Kind: "folder", Name: rd.name, Path: rd.root, Size: rd.total, At: time.Now().Format(time.RFC3339)}
+		s.hub.store.AppendMsg(s.fp, m)
+		if s.hub.OnMsg != nil {
+			s.hub.OnMsg(MsgEvent{FP: s.fp, Msg: m})
+		}
+		if s.hub.OnProgress != nil {
+			s.hub.OnProgress(Progress{FP: s.fp, ID: rd.id, Name: rd.name, Sent: rd.total, Total: rd.total, Dir: "in", Done: true})
+		}
+	}
+}
+
+// recvPath 计算一个待接收文件的落盘路径：
+// 文件夹内文件按 RelPath 在根目录里还原层级，普通文件用 UniquePath 防重名。
+// 校验 RelPath 防止 "../" 逃逸出下载目录。
+func (s *session) recvPath(f *proto.Frame) (string, bool) {
+	if f.FolderID == "" {
+		if f.FileName == "" {
+			return "", false
+		}
+		return s.hub.store.UniquePath(f.FileName), true
+	}
+	s.recvMu.Lock()
+	rd := s.recvDirs[f.FolderID]
+	s.recvMu.Unlock()
+	if rd == nil || f.RelPath == "" {
+		return "", false
+	}
+	rel := filepath.FromSlash(path.Clean(filepath.ToSlash(f.RelPath)))
+	if rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", false
+	}
+	target := filepath.Join(rd.root, rel)
+	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		return "", false
+	}
+	return target, true
+}
+
 // beginRecv 收到文件预告：创建下载文件。
 func (s *session) beginRecv(f *proto.Frame) {
-	if f.ID == "" || f.FileName == "" {
+	if f.ID == "" {
 		return
 	}
-	path := s.hub.store.UniquePath(f.FileName)
-	file, err := os.Create(path)
+	target, ok := s.recvPath(f)
+	if !ok {
+		return
+	}
+	file, err := os.Create(target)
 	if err != nil {
 		return
 	}
+	name := f.FileName
+	if f.FolderID != "" {
+		name = filepathBase(f.RelPath)
+	}
 	s.recvMu.Lock()
 	s.recvFiles[f.ID] = &recvFile{
-		file: file, path: path, name: f.FileName, size: f.FileSize,
-		event: Progress{FP: s.fp, ID: f.ID, Name: f.FileName, Total: f.FileSize, Dir: "in"},
+		file: file, path: target, name: name, size: f.FileSize, folderID: f.FolderID,
+		event: Progress{FP: s.fp, ID: f.ID, Name: name, Total: f.FileSize, Dir: "in"},
 		last:  time.Now(),
 	}
 	s.recvMu.Unlock()
@@ -921,12 +1090,24 @@ func (s *session) recvChunk(f *proto.Frame) {
 			return
 		}
 		rf.got += int64(len(f.Data))
+		if rf.folderID != "" {
+			if rd := s.recvDirs[rf.folderID]; rd != nil {
+				rd.received += int64(len(f.Data))
+			}
+		}
 	}
 	if time.Since(rf.last) > 300*time.Millisecond {
 		rf.last = time.Now()
-		rf.event.Sent = rf.got
-		if s.hub.OnProgress != nil {
-			s.hub.OnProgress(rf.event)
+		if rf.folderID != "" {
+			// 文件夹内文件：按整个文件夹汇总进度。
+			if rd := s.recvDirs[rf.folderID]; rd != nil && s.hub.OnProgress != nil {
+				s.hub.OnProgress(Progress{FP: s.fp, ID: rd.id, Name: rd.name, Sent: rd.received, Total: rd.total, Dir: "in"})
+			}
+		} else {
+			rf.event.Sent = rf.got
+			if s.hub.OnProgress != nil {
+				s.hub.OnProgress(rf.event)
+			}
 		}
 	}
 	s.recvMu.Unlock()
@@ -944,6 +1125,10 @@ func (s *session) endRecv(f *proto.Frame) {
 	_ = rf.file.Close()
 	s.recvMu.Unlock()
 
+	// 文件夹内的单个文件不单独产生聊天消息/进度，等 folder/end 统一记一条。
+	if rf.folderID != "" {
+		return
+	}
 	m := Msg{Dir: "in", Kind: "file", Name: rf.name, Path: rf.path, Size: rf.got, At: time.Now().Format(time.RFC3339)}
 	s.hub.store.AppendMsg(s.fp, m)
 	if s.hub.OnMsg != nil {
@@ -965,6 +1150,7 @@ func (s *session) cleanupRecv() {
 		_ = os.Remove(rf.path)
 		delete(s.recvFiles, id)
 	}
+	s.recvDirs = map[string]*recvDir{}
 }
 
 // ---- 工具 ----

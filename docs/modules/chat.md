@@ -54,13 +54,13 @@ BirdNet 的业务核心：`Hub` 管连接与会话，`Store` 管持久化。本�
 |---|---|
 | `SendText(fp, text)` | 文本消息；双方各自落盘聊天记录 |
 | `SendFile(fp, path)` | 发单个文件（`sendPath`：file-offer → 64KiB file-chunk × N → file-end） |
-| `SendFolder(fp, dir)` | **zip 打包后复用文件协议**：`zipDir` 递归打包（`archive/zip` + `WalkDir`），跳过符号链接避免卷入别处内容，打包到临时文件再发送 |
+| `SendFolder(fp, dir)` | **按原目录结构发送**（不再 zip）：`WalkDir` 收集普通文件与目录 → folder/begin → folder/dir（含空目录）→ 每个文件走 offer/chunk/end（带 FolderID+RelPath）→ folder/end；接收方按 RelPath 重建层级，同名加 `.YYYYMMDDHHMMSS` 后缀（`UniqueFolderPath`）|
 
 进度回调 `OnProgress(dir, name, sent, total)` 发送方/接收方都有，300ms 节流。
 
 ### 接收
 
-`readLoop` 分发各帧：`text` 落盘 + 回调；文件三帧由 `beginRecv`/`recvChunk`/`endRecv` 处理——offer 到达即创建下载文件（`Store.UniquePath` 重名加 ` (1)` 后缀），收完落盘记 `Path`。
+`readLoop` 分发各帧：`text` 落盘 + 回调；文件三帧由 `beginRecv`/`recvChunk`/`endRecv` 处理——offer 到达即创建下载文件（`Store.UniquePath` 重名加 ` (1)` 后缀），收完落盘记 `Path`。`folder` 帧由 `handleFolder` 处理：begin 建根目录（`UniqueFolderPath` 同名加时间戳）、dir 建子目录（含空目录）、end 记一条 `Kind=folder` 消息；文件夹内文件按 RelPath 落盘、不单独记消息，RelPath 做 `..` 逃逸校验。
 
 ### 工具函数
 

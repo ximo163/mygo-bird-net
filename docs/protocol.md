@@ -12,6 +12,7 @@
 | `file-offer` | → 对端 | 文件预告：ID / FileName / FileSize |
 | `file-chunk` | → 对端 | 分块数据 + Seq（64 KiB） |
 | `file-end` | → 对端 | 传输完成 |
+| `folder` | → 对端 | 文件夹传输：begin / dir / end（带 RelPath 还原结构） |
 | `bye` | 双向 | 断开 / 拒绝 / 「对方是自己」 |
 | `ping` | → 对端 | 30s 保活（90s 无帧判离线） |
 
@@ -62,8 +63,7 @@ B 扫了 A 的码，而码就是 B 自己生成的（或填了自己的 IP）
 
 ```
 发送方                                接收方
-│ SendFile/SendFolder                │
-│ （文件夹先 zipDir 打包，跳过符号链接）│
+│ SendFile（单个文件）                │
 │ ─── file-offer (ID/name/size) ────▶ │ beginRecv：UniquePath 预创建
 │                                     │  downloads/<name>（重名加 " (1)"）
 │ ─── file-chunk ×N (64KiB) ────────▶ │ recvChunk：写入 + 进度（300ms 节流）
@@ -72,7 +72,18 @@ B 扫了 A 的码，而码就是 B 自己生成的（或填了自己的 IP）
 │                                     │  发送方记原路径（供「打开所在文件夹」）
 ```
 
-进度回调 `OnProgress(dir, name, sent, total)` 双方都有；界面层显示进度条与「发送/接收」方向。
+**文件夹按原结构发送**（不打包 zip，跳过符号链接）：
+
+```
+│ SendFolder（WalkDir 收集文件与目录） │
+│ ─── folder/begin (ID/name/total) ─▶ │ 建根目录：同名加 .YYYYMMDDHHMMSS 后缀
+│ ─── folder/dir ×N (相对路径) ─────▶ │ 显式建子目录（含空目录）
+│ ─── file-offer + chunk×N + end ×N ▶ │ 按 RelPath 在根目录下还原层级
+│       （带 FolderID / RelPath）      │  单个文件不单独记消息
+│ ─── folder/end ───────────────────▶ │ 记一条 Kind=folder 消息（Path=根目录）
+```
+
+RelPath 统一用 `/` 分隔并做 `..` 逃逸校验；进度按整个文件夹汇总。接收方同名文件夹落盘用 `.年月日时分秒` 后缀（`UniqueFolderPath`），普通文件仍用 ` (1)`。
 
 ## 保活与离线
 

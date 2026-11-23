@@ -195,6 +195,32 @@ func (s *Store) ClearHistory(fp string) {
 	_ = os.Remove(s.historyPath(fp))
 }
 
+// UniqueFolderPath 在下载目录里为文件夹找一个落盘路径。
+// 若同名文件夹已存在，则在名字后追加 ".年月日时分秒" 后缀；
+// 极端情况下同一秒重复，再加序号。
+func (s *Store) UniqueFolderPath(name string) string {
+	clean := filepath.Base(name)
+	if clean == "" || clean == "." || clean == ".." || strings.HasPrefix(clean, ".") {
+		clean = "文件夹"
+	}
+	dir := s.DownloadsDir()
+	p := filepath.Join(dir, clean)
+	if _, err := os.Stat(p); os.IsNotExist(err) {
+		return p
+	}
+	stamp := time.Now().Format("20060102150405")
+	p = filepath.Join(dir, clean+"."+stamp)
+	if _, err := os.Stat(p); os.IsNotExist(err) {
+		return p
+	}
+	for i := 2; ; i++ {
+		p = filepath.Join(dir, fmt.Sprintf("%s.%s.%d", clean, stamp, i))
+		if _, err := os.Stat(p); os.IsNotExist(err) {
+			return p
+		}
+	}
+}
+
 // UniquePath 在 dir 里为 name 找一个不重名的路径，如 "a (1).txt"。
 func (s *Store) UniquePath(name string) string {
 	clean := filepath.Base(name)

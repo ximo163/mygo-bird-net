@@ -96,6 +96,50 @@ func TestFileRowReveal(t *testing.T) {
 	}
 }
 
+// TestMessageTimeAndDateChip 消息显示时分秒，且每天第一条上方有年月日胶囊。
+func TestMessageTimeAndDateChip(t *testing.T) {
+	if got := timeLabel("2026-11-23T09:05:07+08:00"); got != "09:05:07" {
+		t.Errorf("timeLabel 应显示时分秒，实际 %q", got)
+	}
+	if got := dateLabel("2026-11-23T09:05:07+08:00"); got != "2026年11月23日" {
+		t.Errorf("dateLabel 实际 %q", got)
+	}
+	if dayKey("2026-11-23T09:05:07+08:00") == dayKey("2026-11-24T09:05:07+08:00") {
+		t.Error("不同日期的 dayKey 不应相同")
+	}
+
+	dir := t.TempDir()
+	hub, err := chat.NewHub(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(hub.StopListen)
+	a := &application{hub: hub, isMobile: false}
+	a.current = "ab" + strings.Repeat("0", 62)
+	a.msgs = []msgView{
+		{Msg: chat.Msg{Dir: "in", Kind: "text", Text: "昨天的消息", At: "2026-11-22T20:11:02+08:00"}, id: 1},
+		{Msg: chat.Msg{Dir: "in", Kind: "text", Text: "今天的消息", At: "2026-11-23T09:05:07+08:00"}, id: 2},
+		{Msg: chat.Msg{Dir: "out", Kind: "text", Text: "今天稍后", At: "2026-11-23T09:06:13+08:00"}, id: 3},
+	}
+	tt := ui.NewTester(a.view, 800, 600)
+	for _, want := range []string{"2026年11月22日", "2026年11月23日", "20:11:02", "09:05:07", "09:06:13"} {
+		if !tt.HasText(want) {
+			t.Errorf("缺少文本 %q，实际 %q", want, tt.Texts())
+		}
+	}
+	// 同一天只有第一条上方有日期胶囊：文本只应出现一次。
+	texts := tt.Texts()
+	count := 0
+	for _, s := range texts {
+		if s == "2026年11月23日" {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Errorf("当天日期胶囊应只出现 1 次，实际 %d 次", count)
+	}
+}
+
 // TestDropWithoutContact 没选联系人时拖文件进来应提示而不是崩溃。
 func TestDropWithoutContact(t *testing.T) {
 	dir := t.TempDir()
