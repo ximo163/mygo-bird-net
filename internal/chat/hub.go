@@ -1736,11 +1736,13 @@ func humanSize(n int64) string {
 	}
 }
 
-// safeFileName 取路径最后一段做文件名，挡住空名、点与隐藏名（避免
-// 接收方用这些名字在下载目录里做出意外条目）。
+// safeFileName 取路径最后一段做文件名，挡住空名与 `.`/`..`（避免接收方
+// 在下载目录里做出意外条目）。点开头的名字（.cargo、.git、.gitignore）
+// 是合法的文件/文件夹名，原样保留——先前把它们也回退成兜底名，导致
+// 隐藏文件夹传输后原名丢失。
 func safeFileName(name, fallback string) string {
 	name = filepath.Base(filepath.ToSlash(name))
-	if name == "" || name == "." || name == ".." || strings.HasPrefix(name, ".") {
+	if name == "" || name == "." || name == ".." {
 		return fallback
 	}
 	return name

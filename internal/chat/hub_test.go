@@ -1106,3 +1106,54 @@ func TestSendPendingEvents(t *testing.T) {
 		t.Errorf("发送方历史应有 1 条文件夹记录，实际 %d", n)
 	}
 }
+
+// TestHiddenFolderNameKept 点开头的名字（.cargo、.gitignore）是合法名称，
+// 传输后应保留原名，而不是回退成「文件夹」/「未命名文件」。
+func TestHiddenFolderNameKept(t *testing.T) {
+	alice, _ := newTestHub(t)
+	bob, _ := newTestHub(t)
+	port, err := bob.Listen(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := alice.Connect(fmt.Sprintf("127.0.0.1:%d", port), ""); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	waitFor(t, 5*time.Second, func() bool { return bob.IsOnline(alice.Fingerprint()) }, "上线")
+
+	root := filepath.Join(t.TempDir(), ".cargo")
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, ".gitignore"), []byte("target\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "config.toml"), []byte("[registry]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := alice.SendFolder(bob.Fingerprint(), root); err != nil {
+		t.Fatalf("SendFolder: %v", err)
+	}
+	var got Msg
+	waitFor(t, 10*time.Second, func() bool {
+		for _, m := range bob.Store().History(alice.Fingerprint(), 20) {
+			if m.Dir == "in" && m.Kind == "folder" && m.Path != "" {
+				got = m
+				return true
+			}
+		}
+		return false
+	}, "Bob 未收到文件夹消息")
+	if got.Name != ".cargo" {
+		t.Errorf("文件夹名应保留为 .cargo，实际 %q", got.Name)
+	}
+	if filepathBase(got.Path) != ".cargo" {
+		t.Errorf("落盘目录名应为 .cargo，实际 %q", filepathBase(got.Path))
+	}
+	if data, err := os.ReadFile(filepath.Join(got.Path, ".gitignore")); err != nil || string(data) != "target\n" {
+		t.Errorf(".gitignore 应原样还原: %q, err=%v", data, err)
+	}
+	if _, err := os.Stat(filepath.Join(got.Path, "config.toml")); err != nil {
+		t.Errorf("config.toml 缺失: %v", err)
+	}
+}
