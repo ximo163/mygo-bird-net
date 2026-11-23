@@ -1,0 +1,201 @@
+# BirdNet
+
+局域网**点对点**聊天与文件传输工具（Windows / Android 双端），基于 [mygo](https://github.com/egoist/mygo) 框架的原生 UI（package ui）实现——**没有 webview、没有前端构建链**，整个应用就是一口 Go。
+
+UI 标准遵循官方 [mygo-music](https://github.com/egoist/mygo) 示例实践：调色板系统、SVG 网格图标、交互动画、隐藏标题栏自绘顶栏。
+
+## 功能特性
+
+- **点对点直连**：不扫描网段，凭对方提供的 `ip:端口` 直接连接
+- **连接需同意**：首次连接对方必须点「同意」，已是好友自动通过（不重复弹窗）
+- **全程加密**：所有帧经 TLS 1.2+ 传输，ed25519 身份 + 指纹校验（详见[安全模型](#安全模型)）
+- **文本 + 文件**：聊天式收发文本与任意文件；支持多选、拖拽文件进窗口发送
+- **文件夹发送**：整个文件夹自动打包 zip（保留目录结构，跳过符号链接）
+- **文件定位**：聊天里收到的/发出的文件旁有「打开所在文件夹」按钮（Windows 资源管理器定位）
+- **二维码配对**：二维码内含本机全部局域网 IP，扫码端逐个尝试可达地址
+- **聊天记录本地留存**：PC 存 exe 所在文件夹，Android 存应用专属目录
+- **随机默认设备名**：首次运行生成 LocalSend 风格名字（如 `Swift-Falcon-37`），开箱即互相区分；改名自动同步给好友，本机还可给好友设备注
+
+## 安全模型
+
+| 环节 | 做法 |
+|---|---|
+| 身份 | 每台设备一对 ed25519 密钥，持久化在 `identity.json` |
+| 指纹 | 公钥 SHA-256 的 64 位十六进制，二维码里携带、UI 里展示 |
+| 传输 | TLS 1.2+，证书为密钥自签发；跳过系统 CA，改由指纹校验对端 |
+| 中间人防护 | 扫码连接时校验对端指纹 == 二维码内指纹，不符即断开并提示 |
+| 首次信任 | 面对面扫码 / 双方核对指纹；之后指纹变化会触发重新确认 |
+
+## 架构总览
+
+```
+┌─────────────────────── main 包（界面层） ───────────────────────┐
+│  view() 每帧重建整个界面（immediate-mode）                        │
+│  app.go 状态容器 │ actions.go 动作 │ ui_*.go 视图 │ icons.go 图标 │
+└──────────────┬───────────────────────────────────────────────────┘
+               │ hub.SendText / Connect / Respond …（goroutine + win.Update 回主线程）
+               │ hub 回调 OnMsg / OnConnState / OnPairRequest / OnProgress
+┌──────────────▼──────────── internal/chat（核心层） ──────────────┐
+│  Hub：监听 / 拨号 / 同意流程 / 会话管理 / 收发与进度              │
+│  Store：联系人 + 聊天记录（JSONL）+ 收件目录                    │
+└──────┬──────────────────────┬────────────────────────────────────┘
+       │                      │
+┌──────▼─────────┐   ┌────────▼─────────┐   ┌────────────────────┐
+│ internal/      │   │ internal/proto   │   │ identity.json /    │
+│ identity       │   │ TLS 上的 JSON 行 │   │ contacts.json /    │
+│ ed25519+证书   │   │ 帧编解码          │   │ history/*.jsonl    │
+└────────────────┘   └──────────────────┘   └────────────────────┘
+```
+
+**线程模型**：`Hub` 的回调全部在 goroutine 上触发；界面层通过 `win.Update(fn)` 切回主线程修改 `application` 状态。视图每帧直接读状态，**视图代码里绝不做系统调用**（见[实现约定](#关键实现约定)）。
+
+## 目录结构
+
+```
+mygo-bird-net/
+├── main.go                  # 薄入口
+├── app.go                   # application 状态容器、生命周期、事件接线、数据目录
+├── actions.go               # 动作：连接/扫码/二维码/发文件/防火墙命令/定位文件
+├── ui_main.go               # 根视图（移动端切换/桌面端布局）+ 侧栏
+├── ui_chat.go               # 聊天窗格、消息气泡、输入区、拖放投放
+├── ui_modals.go             # 全部弹窗（添加好友/二维码/设置/联系人选项/连接请求）
+├── ui_kit.go                # 调色板系统 + 通用组件（图标按钮/胶囊按钮/过渡）
+├── icons.go                 # 24 点网格 SVG 图标集
+├── main_test.go 等          # 视图测试（ui.NewTester headless）
+├── mygo.json                # 应用配置：名称/标识/图标/Android 权限
+├── icon/icon.png            # 应用图标（1024×1024）
+├── BirdNet.exe              # 日常使用的可执行文件（见「数据存储」警告）
+└── internal/
+    ├── identity/identity.go # ed25519 密钥、自签证书、指纹、设备名
+    ├── proto/proto.go       # 传输帧定义与编解码
+    └── chat/
+        ├── hub.go           # Hub 核心：监听/拨号/同意/会话/收发
+        ├── store.go         # Store：联系人/聊天记录/收件目录
+        └── hub_test.go      # 集成测试（真实 TLS 回环连接）
+```
+
+## 模块详解
+
+### main 包（界面层）
+
+| 文件 | 职责 |
+|---|---|
+| `app.go` | `application` 结构持有全部状态；`update()` 把 goroutine 事件切回主线程；本机 IP 缓存 + 后台 10s 刷新；`dataDir()` 决定数据目录（PC=exe 所在文件夹，Android=应用专属目录，首次运行会从 `%APPDATA%\BirdNet` 迁回旧数据） |
+| `actions.go` | 用户动作的实现：`connectAddrs`（多地址依次尝试，等待同意期间弹窗可取消）、`scanQR`（相机拍照 → gozxing 解码）、`showMyQR`/`regenQR`（按勾选 IP 集合生成二维码）、`sendFile`/`sendFolder`/`sendDropped`/`sendPaths`（发送入口，文件夹走打包）、`revealPath`（`explorer /select` 定位）、`firewallCommand`（UAC 提权放行命令） |
+| `ui_main.go` | 根视图 `view()`：移动端侧栏/聊天互斥 + 滑动过渡；桌面端侧栏 + 聊天双栏；toast 分发 |
+| `ui_chat.go` | `chatPane`：头部（在线状态/TLS 标识）、消息列表、传输进度条、输入区；`msgRow` 气泡（发出=强调色/收到=灰底，`Selectable` 可复制，新消息入场动画，文件旁定位按钮）；消息区是**拖放投放目标**（悬停高亮 + 提示条，松开发送） |
+| `ui_modals.go` | 五个弹窗；添加好友含「扫码添加 / IP 直连」两个 tab 与防火墙提示；二维码弹窗为「左二维码卡片 + 右地址勾选列表」两栏布局 |
+| `ui_kit.go` | `paletteFor` 明暗两套调色板、`useAccent`（绿强调色及其悬停/按压态）、`iconButton`（悬停浮起+按压缩放动画）、`pillButton`、`reveal`（展开收起过渡）、`topBarHeight`（自绘顶栏高度） |
+| `icons.go` | `strokeIcon`/`fillIcon`：24 点网格 SVG 手绘图标集 |
+
+### internal/identity —— 身份与加密
+
+- `Load(dir)`：读取/生成 `identity.json`（PKCS#8 PEM 私钥 + 设备名）；设备名缺失时随机生成（`RandomName`：形容词-名词-编号）
+- `TLSConfig(expectFP, isServer)`：TLS 配置；`VerifyPeerCertificate` 用 ed25519 公钥重算指纹并与 `expectFP` 比对（扫码连接时必填）
+- `SetDeviceName`：改名并持久化
+
+### internal/proto —— 传输帧
+
+一行 JSON 经 TLS 收发，换行分隔；文件分块的 `Data` 由 JSON 自动 base64。帧上限 4 MiB，文件分块 64 KiB。
+
+| Type | 方向 | 含义 |
+|---|---|---|
+| `hello` | 双向 | 握手自报：Name / FP / Platform |
+| `rename` | → 对端 | 本机改了设备名，对方更新联系人 Name（不动备注） |
+| `text` | → 对端 | 文本消息 |
+| `file-offer` | → 对端 | 文件预告：ID / FileName / FileSize |
+| `file-chunk` | → 对端 | 分块数据 + Seq |
+| `file-end` | → 对端 | 传输完成 |
+| `bye` | 双向 | 断开 / 拒绝 / 「对方是自己」信号 |
+| `ping` | → 对端 | 30s 保活（90s 无帧判离线） |
+
+### internal/chat —— 核心枢纽
+
+**Hub**（`hub.go`）：
+
+- `Listen(port)` 监听；`Connect(addr, expectFP)` 拨号（TCP 10s 超时；握手/发 hello 30s；**等待对方同意无超时**，用户可 `CancelConnect` 取消）
+- 同意流程：入站先注册 pending 再回调 `OnPairRequest` 等界面答复；`Respond(id, allow)` 同意路径回发 hello + 保存联系人，保证双方列表一致
+- **已是好友自动同意**：通讯录里已有对端指纹则跳过询问（对方重连即自动上线）
+- **禁止自连**：入站发现对端指纹 == 本机 → 回 `bye`；出站收到 `bye` 或本机指纹 → 报「不能添加自己」；启动时清理历史自连联系人
+- 发送：`SendText`；`SendFile`（文件直接发）；`SendFolder`（打包 zip——`zipDir` 递归打包、跳过符号链接，复用文件帧协议）；发送方/接收方都有 300ms 节流的进度回调
+- 会话：每对端一个 `session`（读循环 + ping 循环 + 写锁），新连接替换旧连接
+
+**Store**（`store.go`）：
+
+- `contacts.json`：联系人（FP 唯一键；`Name` 设备名由对端同步，`Alias` 本机备注独立字段互不覆盖）
+- `history/<指纹>.jsonl`：每个联系人一个 JSONL 聊天记录文件
+- `downloads/`：收到的文件（重名自动加 ` (1)` 后缀）；文件夹收下来就是 zip
+
+## 通信流程
+
+**配对（扫码）**：
+```
+A 生成二维码 birdnet://ip1,ip2,...:port/<指纹64>/<设备名>
+B 扫码解析 → 依次尝试各地址 TCP 连接 → TLS 握手（校验指纹）
+A 弹「连接请求」（已是好友则自动同意）→ 同意 → 双向 hello → 会话建立
+```
+
+**发文件**：`file-offer(ID/name/size)` → 接收方立即创建下载文件 → `file-chunk×N` → `file-end` → 双方各自记入聊天记录（接收方记 `Path`，发送方记原路径）。
+
+## 数据存储
+
+```
+<数据目录>/
+├── identity.json      # 本机身份（私钥 + 设备名）
+├── contacts.json      # 联系人
+├── history/<fp>.jsonl # 聊天记录
+└── downloads/         # 收到的文件
+```
+
+- **PC**：exe 所在文件夹（聊天记录跟着应用走）
+- **Android**：应用专属目录（`getExternalFilesDir`）
+
+> ⚠️ **重要**：`go tool mygo build` 重建时会**清空** `build/` 下的输出目录。
+> 日常使用请用项目根目录的 `BirdNet.exe`（根目录不会被构建清空）；
+> `build/` 里的产物仅用于打包分发。
+
+## 构建与运行
+
+```bash
+# 依赖：Go 1.27+（mygo 通过 go tool 机制自带构建器）
+
+# 日常开发/使用（输出到项目根目录，带图标需先跑一次 mygo build 生成资源）
+go build -o BirdNet.exe .
+go run .
+
+# 完整打包（带图标嵌入 + 安装器；注意会清空 build/ 输出目录）
+go tool mygo build
+
+# 静态检查与测试
+go vet ./...
+go tool mygo vet ./...
+go test ./...
+
+# Android：需 Android Studio / NDK
+go tool mygo build android   # 产物在 build/ 下
+```
+
+运行后在「设置」里可改设备名与监听端口（默认 27950，被占用自动换随机端口）。
+
+## 关键实现约定
+
+BirdNet 是 immediate-mode UI，以下纪律直接决定性能与正确性：
+
+1. **视图代码里禁止系统调用**。每帧都会重建整个界面——曾经 `net.Interfaces()`（GetAdaptersAddresses，单次几毫秒）被逐帧调用导致拖动卡顿。现在本机 IP 走 `application.ips` 缓存 + 后台 10s 刷新。
+2. **输入框用稳定 key**。清空文本靠 `*draft` 指针同步（编辑器与指针共享字符串），不要换 key 重建元素——那会丢失焦点。
+3. **拖放事件要防重**。一帧内可能多次构建视图，`DroppedFiles()` 会重复返回同一批文件，用「内容 + 时间窗」去重后再发送。
+4. **动画模式**：悬停变色用 `AnimateColor`；按压/入场用 `AnimatePose` + `ui.Snappy`；出现/消失用共享的 `reveal`（`ElementTransition` Collapse）；气泡入场用 `ui.Local` + 首帧起始姿态 + `c.Invalidate()`。
+5. **Hub 回调在 goroutine 上**，界面层一律 `a.update(fn)`（内部 `win.Update`）切回主线程。
+
+## 测试
+
+- `internal/chat/hub_test.go`：**真实回环集成测试**——两个 Hub 通过 TLS 回环连接，覆盖文本/文件/文件夹传输、同意流程、取消连接、改名同步、自动同意、自连拒绝、随机命名、联系人持久化、协议帧往返
+- `main_test.go` 等：`ui.NewTester` headless 视图测试，覆盖界面渲染、文件气泡定位按钮、拖放接收、回车发送后焦点保持
+- 运行：`go test ./...`
+
+## 已知限制
+
+- 扫码添加依赖 Android 相机权限；PC 端只能通过 IP 直连添加
+- 文件夹发送接收方收到 zip，暂不自动解压
+- 「打开所在文件夹」仅在 Windows 桌面端提供
+- 同一时刻每个联系人只保留最新一条会话（旧连接被顶掉）
