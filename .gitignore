@@ -45,3 +45,6 @@ desktop.ini
 
 # 日志
 *.log
+
+# 本地日常使用的 exe（构建产物不入库）
+/*.exe

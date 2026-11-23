@@ -162,6 +162,8 @@ func (a *application) msgRow(c *ui.Context, i int, p palette) {
 		} else {
 			bubble.Background(p.hover).Radius(16, 16, 16, 4)
 		}
+		// 气泡内的文字可选可复制（拖选 / 双击选中，Ctrl+C 复制）。
+		bubble.Selectable()
 		muted := p.faint
 		if m.Dir == "in" {
 			muted = p.muted

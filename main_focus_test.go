@@ -12,7 +12,7 @@ import (
 // 聚焦输入框 → 输入文字 → 回车发送 → 再输入，若焦点还在 draft 里能接到新文字。
 func TestFocusAfterEnterSend(t *testing.T) {
 	dir := t.TempDir()
-	hub, err := chat.NewHub(dir, "测试设备")
+	hub, err := chat.NewHub(dir)
 	if err != nil {
 		t.Fatal(err)
 	}

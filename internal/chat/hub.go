@@ -125,8 +125,9 @@ func (h *Hub) outboundCanceled() bool {
 
 var errCanceled = errors.New("已取消连接")
 
-// NewHub 创建枢纽。dataDir 是数据目录，name 是本机昵称。
-func NewHub(dataDir, name string) (*Hub, error) {
+// NewHub 创建枢纽。dataDir 是数据目录；设备名来自身份文件
+// （首次运行随机生成，之后可在设置里修改）。
+func NewHub(dataDir string) (*Hub, error) {
 	id, err := identity.Load(dataDir)
 	if err != nil {
 		return nil, fmt.Errorf("加载身份失败: %w", err)
@@ -135,15 +136,22 @@ func NewHub(dataDir, name string) (*Hub, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Hub{
+	h := &Hub{
 		id:         id,
 		store:      store,
-		name:       name,
+		name:       id.DeviceName,
 		platform:   runtime.GOOS,
 		sessions:   map[string]*session{},
 		pending:    map[string]*inbound{},
 		acceptDone: make(chan struct{}),
-	}, nil
+	}
+	// 清理历史上自连产生的「自己」联系人（指纹等于本机）。
+	for _, c := range store.ListContacts() {
+		if c.FP == id.Fingerprint {
+			_ = store.RemoveContact(c.FP)
+		}
+	}
+	return h, nil
 }
 
 // Fingerprint 返回本机指纹。
@@ -156,7 +164,7 @@ func (h *Hub) Name() string {
 	return h.name
 }
 
-// SetName 修改本机昵称，并推送给所有在线好友。
+// SetName 修改本机设备名（持久化到身份文件），并推送给所有在线好友。
 func (h *Hub) SetName(name string) {
 	h.mu.Lock()
 	h.name = name
@@ -165,6 +173,7 @@ func (h *Hub) SetName(name string) {
 		sessions = append(sessions, s)
 	}
 	h.mu.Unlock()
+	h.id.SetDeviceName(name)
 	f := &proto.Frame{Type: proto.TypeRename, Name: name}
 	for _, s := range sessions {
 		go s.write(f)
@@ -249,6 +258,13 @@ func (h *Hub) acceptInbound(raw net.Conn) {
 	r := bufio.NewReaderSize(tlsConn, 1<<16)
 	hello, err := proto.Read(r)
 	if err != nil || hello.Type != proto.TypeHello || hello.FP == "" {
+		_ = tlsConn.Close()
+		return
+	}
+	// 对方是本机自己（扫了自己的二维码等）：回发 bye 明确告知，不弹请求
+	// 也不建联系人。
+	if hello.FP == h.id.Fingerprint {
+		_ = proto.Write(tlsConn, &proto.Frame{Type: proto.TypeBye})
 		_ = tlsConn.Close()
 		return
 	}
@@ -371,6 +387,15 @@ func (h *Hub) Connect(addr string, expectFP string) (Contact, error) {
 		return Contact{}, errors.New("对方没有完成握手")
 	}
 	_ = tlsConn.SetDeadline(time.Time{})
+	// 连到了自己（IP 是本机）：对方会回发 bye。
+	if hello.Type == proto.TypeBye || hello.FP == h.id.Fingerprint {
+		_ = tlsConn.Close()
+		return Contact{}, errors.New("不能添加自己")
+	}
+	if hello.Type != proto.TypeHello || hello.FP == "" {
+		_ = tlsConn.Close()
+		return Contact{}, errors.New("对方不是 BirdNet 或版本过旧")
+	}
 
 	s := newSession(h, tlsConn, hello.FP, hello.Name)
 	s.r = r

@@ -213,11 +213,13 @@ func fmtSize(n int64) string {
 	}
 }
 
-// dataDir 返回数据目录。Android 是应用专属目录；Windows 用
-// %APPDATA%\BirdNet——不能用 exe 所在目录：mygo build 每次都把 exe
-// 输出到新的版本化目录（build/windows-amd64、随机后缀的 staging 等），
-// 重建一次数据就「换地方」，联系人看起来凭空消失。
-// 首次运行时若 exe 目录里已有旧数据，自动迁移到稳定目录。
+// dataDir 返回数据目录：PC 是 exe 所在文件夹（聊天记录跟着应用走）；
+// go run / mygo dev / 冒烟测试的 exe 在临时目录里，退回工作目录。
+// Android 是应用专属目录。
+//
+// 注意：`go tool mygo build` 重建时会清空 build/ 下的输出目录——
+// 长期使用请把 exe 放在固定文件夹（项目根目录已放一份），否则重建
+// 会连同旁边的聊天数据一起删掉。
 func dataDir() string {
 	if runtime.GOOS == "android" {
 		// PathDocuments 在 Android 上由宿主映射为 getExternalFilesDir（应用专属目录）。
@@ -226,52 +228,48 @@ func dataDir() string {
 		}
 		return os.TempDir()
 	}
-	stable := stableDataDir()
-	migrateOldData(stable)
-	return stable
-}
-
-// stableDataDir 返回 Windows 上跨构建稳定的每用户数据目录。
-func stableDataDir() string {
-	if runtime.GOOS == "windows" {
-		if appdata := os.Getenv("APPDATA"); appdata != "" {
-			return filepath.Join(appdata, "BirdNet")
+	exe, err := os.Executable()
+	if err == nil {
+		if real, err := filepath.EvalSymlinks(exe); err == nil {
+			exe = real
+		}
+		dir := filepath.Dir(exe)
+		if !strings.Contains(dir, os.TempDir()) &&
+			!strings.Contains(filepath.Base(filepath.Dir(dir)), "go-build") &&
+			!strings.Contains(filepath.Base(dir), ".staging-") {
+			migrateAppDataData(dir)
+			return dir
 		}
 	}
-	if home, err := os.UserConfigDir(); err == nil && home != "" {
-		return filepath.Join(home, "BirdNet")
+	if wd, err := os.Getwd(); err == nil {
+		migrateAppDataData(wd)
+		return wd
 	}
 	return "."
 }
 
-// migrateOldData 把 exe 目录里（旧版本把数据存在 exe 旁边）的身份、
-// 联系人、聊天记录与下载文件搬到稳定数据目录。只在稳定目录还没有身份时
-// 做一次，搬完旧目录保持原样（不删，便于用户回退）。
-func migrateOldData(dst string) {
+// migrateAppDataData 把此前临时存放在 %APPDATA%\BirdNet 的数据
+// （身份/联系人/聊天记录/下载）搬回 exe 所在文件夹。只在 exe 目录
+// 还没有身份文件时做一次，搬完原目录保持原样。
+func migrateAppDataData(dst string) {
 	if _, err := os.Stat(filepath.Join(dst, "identity.json")); err == nil {
-		return // 稳定目录已有数据
-	}
-	exe, err := os.Executable()
-	if err != nil {
 		return
 	}
-	if real, err := filepath.EvalSymlinks(exe); err == nil {
-		exe = real
+	if runtime.GOOS != "windows" {
+		return
 	}
-	src := filepath.Dir(exe)
-	// 临时构建目录（go run / mygo dev / 冒烟测试）里的数据不是用户真实数据。
-	if strings.Contains(src, os.TempDir()) ||
-		strings.Contains(filepath.Base(filepath.Dir(src)), "go-build") {
+	src := filepath.Join(os.Getenv("APPDATA"), "BirdNet")
+	if src == "" {
 		return
 	}
 	if _, err := os.Stat(filepath.Join(src, "identity.json")); err != nil {
 		return
 	}
 	if err := copyTree(src, dst); err != nil {
-		log.Printf("迁移旧数据失败（从 %s 到 %s）: %v", src, dst, err)
+		log.Printf("迁移数据失败（从 %s 到 %s）: %v", src, dst, err)
 		return
 	}
-	log.Printf("已把旧数据从 %s 迁移到 %s", src, dst)
+	log.Printf("已把数据从 %s 迁移回 %s", src, dst)
 }
 
 // copyTree 递归复制 src 下的普通文件与目录到 dst（不跟随符号链接）。
@@ -321,7 +319,7 @@ func run() {
 
 	a := &application{}
 	app.WhenReady(func() {
-		hub, err := chat.NewHub(dataDir(), "我的设备")
+		hub, err := chat.NewHub(dataDir())
 		if err != nil {
 			log.Fatal(err)
 		}

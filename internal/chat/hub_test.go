@@ -17,10 +17,11 @@ import (
 )
 
 // newTestHub 在临时目录里创建一个自动同意连接请求的枢纽。
-func newTestHub(t *testing.T, name string) (*Hub, string) {
+// 设备名由身份文件随机生成（name 参数不再使用）。
+func newTestHub(t *testing.T) (*Hub, string) {
 	t.Helper()
 	dir := t.TempDir()
-	h, err := NewHub(dir, name)
+	h, err := NewHub(dir)
 	if err != nil {
 		t.Fatalf("NewHub: %v", err)
 	}
@@ -42,8 +43,8 @@ func waitFor(t *testing.T, timeout time.Duration, cond func() bool, what string)
 }
 
 func TestLocalSession(t *testing.T) {
-	alice, _ := newTestHub(t, "Alice")
-	bob, _ := newTestHub(t, "Bob")
+	alice, _ := newTestHub(t)
+	bob, _ := newTestHub(t)
 
 	port, err := bob.Listen(0)
 	if err != nil {
@@ -116,8 +117,8 @@ func TestLocalSession(t *testing.T) {
 }
 
 func TestFingerprintMismatch(t *testing.T) {
-	alice, _ := newTestHub(t, "Alice")
-	bob, _ := newTestHub(t, "Bob")
+	alice, _ := newTestHub(t)
+	bob, _ := newTestHub(t)
 	port, err := bob.Listen(0)
 	if err != nil {
 		t.Fatal(err)
@@ -132,9 +133,9 @@ func TestFingerprintMismatch(t *testing.T) {
 }
 
 func TestRefuseConnection(t *testing.T) {
-	alice, _ := newTestHub(t, "Alice")
+	alice, _ := newTestHub(t)
 	dir := t.TempDir()
-	bob, err := NewHub(dir, "Bob")
+	bob, err := NewHub(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -152,21 +153,36 @@ func TestRefuseConnection(t *testing.T) {
 }
 
 func TestContactPersistence(t *testing.T) {
-	alice, dir := newTestHub(t, "Alice")
-	_ = alice.Store().SaveContact(Contact{FP: alice.Fingerprint(), Name: "老王", Addr: "192.168.1.2:27950"})
+	_, dir := newTestHub(t)
+	// 用一个非本机的假指纹（本机指纹的联系人会被自连清理删掉，属预期行为）。
+	fp := "11" + fmt.Sprintf("%062d", 0)
+	h1 := newHubStore(t, dir)
+	_ = h1.Store().SaveContact(Contact{FP: fp, Name: "老王", Addr: "192.168.1.2:27950"})
 	// 重新打开同一个目录，联系人应还在。
-	h2, err := NewHub(dir, "Alice")
+	h2, err := NewHub(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(h2.StopListen)
 	list := h2.Store().ListContacts()
 	if len(list) != 1 || list[0].Name != "老王" {
 		t.Fatalf("联系人未持久化: %+v", list)
 	}
 }
 
+// newHubStore 创建一个仅用于存储测试的枢纽。
+func newHubStore(t *testing.T, dir string) *Hub {
+	t.Helper()
+	h, err := NewHub(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(h.StopListen)
+	return h
+}
+
 func TestHistoryLimitAndClear(t *testing.T) {
-	h, dir := newTestHub(t, "T")
+	h, dir := newTestHub(t)
 	fp := "ab" + fmt.Sprintf("%062d", 0)
 	for i := 0; i < 10; i++ {
 		h.Store().AppendMsg(fp, Msg{Dir: "out", Kind: "text", Text: fmt.Sprint(i)})
@@ -209,8 +225,8 @@ func TestLocalIPs(t *testing.T) {
 }
 
 func TestResponderSavesContact(t *testing.T) {
-	alice, _ := newTestHub(t, "Alice")
-	bob, _ := newTestHub(t, "Bob")
+	alice, _ := newTestHub(t)
+	bob, _ := newTestHub(t)
 	port, err := bob.Listen(0)
 	if err != nil {
 		t.Fatal(err)
@@ -230,9 +246,9 @@ func TestResponderSavesContact(t *testing.T) {
 }
 
 func TestCancelConnectWhileWaitingConsent(t *testing.T) {
-	alice, _ := newTestHub(t, "Alice")
+	alice, _ := newTestHub(t)
 	dir := t.TempDir()
-	bob, err := NewHub(dir, "Bob")
+	bob, err := NewHub(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -269,8 +285,8 @@ func TestCancelConnectWhileWaitingConsent(t *testing.T) {
 }
 
 func TestRenamePropagation(t *testing.T) {
-	alice, _ := newTestHub(t, "Alice")
-	bob, _ := newTestHub(t, "Bob")
+	alice, _ := newTestHub(t)
+	bob, _ := newTestHub(t)
 	port, err := bob.Listen(0)
 	if err != nil {
 		t.Fatal(err)
@@ -300,8 +316,8 @@ func TestRenamePropagation(t *testing.T) {
 }
 
 func TestKnownContactAutoAccept(t *testing.T) {
-	alice, _ := newTestHub(t, "Alice")
-	bob, _ := newTestHub(t, "Bob")
+	alice, _ := newTestHub(t)
+	bob, _ := newTestHub(t)
 	port, err := bob.Listen(0)
 	if err != nil {
 		t.Fatal(err)
@@ -330,8 +346,8 @@ func TestKnownContactAutoAccept(t *testing.T) {
 }
 
 func TestSendFolder(t *testing.T) {
-	alice, _ := newTestHub(t, "Alice")
-	bob, _ := newTestHub(t, "Bob")
+	alice, _ := newTestHub(t)
+	bob, _ := newTestHub(t)
 	port, err := bob.Listen(0)
 	if err != nil {
 		t.Fatal(err)
@@ -410,5 +426,62 @@ func TestSendFolder(t *testing.T) {
 	}
 	if linked {
 		t.Error("符号链接不应被卷进压缩包")
+	}
+}
+
+// TestSelfConnectRejected 连自己的 IP:端口应报错，且不产生联系人。
+func TestSelfConnectRejected(t *testing.T) {
+	h, _ := newTestHub(t)
+	port, err := h.Listen(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.Connect(fmt.Sprintf("127.0.0.1:%d", port), ""); err == nil {
+		t.Fatal("连自己不应该成功")
+	} else if !strings.Contains(err.Error(), "自己") {
+		t.Fatalf("错误提示应说明是连自己: %v", err)
+	}
+	time.Sleep(200 * time.Millisecond)
+	for _, c := range h.Store().ListContacts() {
+		if c.FP == h.Fingerprint() {
+			t.Fatalf("不应保存自己为联系人: %+v", c)
+		}
+	}
+}
+
+// TestRandomDeviceName 首次运行随机命名（不重复、不叫「我的设备」），
+// 重开同一目录名字不变；改名后也持久化。
+func TestRandomDeviceName(t *testing.T) {
+	dir := t.TempDir()
+	h1, err := NewHub(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h2, err := NewHub(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h1.Name() == "" || h1.Name() == "我的设备" || h2.Name() == "我的设备" {
+		t.Fatalf("设备名应为随机生成: %q / %q", h1.Name(), h2.Name())
+	}
+	if h1.Name() == h2.Name() {
+		t.Fatalf("两台设备的随机名不应相同: %q", h1.Name())
+	}
+	// 重开同一目录：名字保持。
+	h3, err := NewHub(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h3.Name() != h1.Name() {
+		t.Fatalf("重开目录后设备名变了: %q -> %q", h1.Name(), h3.Name())
+	}
+	// 改名持久化。
+	h3.SetName("信鸽工作站")
+	h4, err := NewHub(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h4.Name() != "信鸽工作站" {
+		t.Fatalf("改名未持久化: %q", h4.Name())
 	}
 }

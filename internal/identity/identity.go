@@ -26,16 +26,22 @@ type Identity struct {
 	priv        ed25519.PrivateKey
 	cert        tls.Certificate
 	Fingerprint string // 公钥 SHA-256 的十六进制，64 个字符
+	DeviceName  string // 设备名（首次运行随机生成，之后可改）
+	dir         string // 保存位置，供写回用
 }
 
 // identityFile 是保存在磁盘上的身份文件。
 type identityFile struct {
-	PrivateKey string `json:"privateKey"` // PKCS#8 PEM
+	PrivateKey string `json:"privateKey"`
+	DeviceName string `json:"deviceName,omitempty"`
 }
 
 // Load 读取 dir/identity.json，不存在则生成新身份并保存。
+// 设备名缺失时随机生成一个（LocalSend 风格：形容词-名词-编号），
+// 避免所有新装设备都叫同一个名字、分不清谁是谁。
 func Load(dir string) (*Identity, error) {
 	path := filepath.Join(dir, "identity.json")
+	needSave := false
 	if data, err := os.ReadFile(path); err == nil {
 		var f identityFile
 		if err := json.Unmarshal(data, &f); err != nil {
@@ -53,7 +59,22 @@ func Load(dir string) (*Identity, error) {
 		if !ok {
 			return nil, errors.New("身份文件不是 ed25519 密钥")
 		}
-		return newIdentity(priv)
+		id, err := newIdentity(priv)
+		if err != nil {
+			return nil, err
+		}
+		id.dir = dir
+		id.DeviceName = f.DeviceName
+		if id.DeviceName == "" {
+			id.DeviceName = RandomName()
+			needSave = true
+		}
+		if needSave {
+			if err := id.save(); err != nil {
+				return nil, err
+			}
+		}
+		return id, nil
 	}
 	_, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -63,18 +84,12 @@ func Load(dir string) (*Identity, error) {
 	if err != nil {
 		return nil, err
 	}
+	id.dir = dir
+	id.DeviceName = RandomName()
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
-	pemBytes, _ := x509.MarshalPKCS8PrivateKey(priv)
-	f := identityFile{
-		PrivateKey: string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: pemBytes})),
-	}
-	data, err := json.MarshalIndent(f, "", "  ")
-	if err != nil {
-		return nil, err
-	}
-	if err := os.WriteFile(path, data, 0o600); err != nil {
+	if err := id.save(); err != nil {
 		return nil, err
 	}
 	return id, nil
@@ -137,10 +152,56 @@ func (id *Identity) TLSConfig(expectFP string, isServer bool) *tls.Config {
 	}
 }
 
+// save 把身份写回磁盘。
+func (id *Identity) save() error {
+	pemBytes, _ := x509.MarshalPKCS8PrivateKey(id.priv)
+	f := identityFile{
+		PrivateKey: string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: pemBytes})),
+		DeviceName: id.DeviceName,
+	}
+	data, err := json.MarshalIndent(f, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(id.dir, "identity.json"), data, 0o600)
+}
+
+// SetDeviceName 修改设备名并持久化。
+func (id *Identity) SetDeviceName(name string) {
+	id.DeviceName = name
+	_ = id.save()
+}
+
 // Short 返回指纹的短格式，用于展示。
 func Short(fp string) string {
 	if len(fp) > 12 {
 		return fp[:12]
 	}
 	return fp
+}
+
+// nameAdjectives 与 nameNouns 用于生成默认设备名（LocalSend 风格：
+// 形容词-名词-编号，如 Swift-Falcon-37），让新设备开箱即互相区分。
+var (
+	nameAdjectives = []string{
+		"Swift", "Bright", "Calm", "Brave", "Lucky", "Sunny", "Quiet",
+		"Clever", "Bold", "Gentle", "Noble", "Happy", "Royal", "Amber",
+	}
+	nameNouns = []string{
+		"Falcon", "Otter", "Panda", "Eagle", "Dolphin", "Fox", "Wolf",
+		"Raven", "Deer", "Tiger", "Heron", "Lynx", "Owl", "Crane",
+	}
+)
+
+// RandomName 生成一个随机默认设备名。
+func RandomName() string {
+	a := nameAdjectives[randInt(len(nameAdjectives))]
+	n := nameNouns[randInt(len(nameNouns))]
+	return fmt.Sprintf("%s-%s-%d", a, n, 10+randInt(90))
+}
+
+func randInt(n int) int {
+	var b [1]byte
+	_, _ = rand.Read(b[:])
+	return int(b[0]) % n
 }

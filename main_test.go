@@ -22,17 +22,24 @@ func TestViewLoading(t *testing.T) {
 // TestViewSidebar hub 就绪后显示侧栏与占位聊天区。
 func TestViewSidebar(t *testing.T) {
 	dir := t.TempDir()
-	hub, err := chat.NewHub(dir, "测试设备")
+	hub, err := chat.NewHub(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(hub.StopListen)
 	a := &application{hub: hub, isMobile: false}
 	tt := ui.NewTester(a.view, 800, 600)
-	for _, want := range []string{"添加好友", "选择一个联系人开始聊天", "测试设备"} {
+	for _, want := range []string{"添加好友", "选择一个联系人开始聊天"} {
 		if !tt.HasText(want) {
 			t.Errorf("缺少文本 %q，实际 %q", want, tt.Texts())
 		}
+	}
+	// 设备名应随机生成并显示在侧栏（不再固定「我的设备」）。
+	if hub.Name() == "" || hub.Name() == "我的设备" {
+		t.Errorf("设备名应随机生成，实际 %q", hub.Name())
+	}
+	if !tt.HasText(hub.Name()) {
+		t.Errorf("侧栏应显示设备名 %q，实际 %q", hub.Name(), tt.Texts())
 	}
 }
 
@@ -40,7 +47,7 @@ func TestViewSidebar(t *testing.T) {
 // 且输入区有发送文件夹入口。
 func TestFileRowReveal(t *testing.T) {
 	dir := t.TempDir()
-	hub, err := chat.NewHub(dir, "测试设备")
+	hub, err := chat.NewHub(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -66,7 +73,7 @@ func TestFileRowReveal(t *testing.T) {
 // TestDropWithoutContact 没选联系人时拖文件进来应提示而不是崩溃。
 func TestDropWithoutContact(t *testing.T) {
 	dir := t.TempDir()
-	hub, err := chat.NewHub(dir, "测试设备")
+	hub, err := chat.NewHub(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
