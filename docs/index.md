@@ -53,10 +53,11 @@
 
 ```bash
 # 依赖：Go 1.27+（mygo 通过 go tool 机制自带构建器）
-go build -o BirdNet.exe .   # 日常构建（输出到项目根目录）
-go run .                    # 直接运行
+go run .          # 开发调试（带控制台窗口，正常现象）
+build.cmd         # 一键正式构建：go tool mygo build（带图标、无命令行窗口）
+                  # 测试阶段直接在 build\windows-amd64\ 里使用产物
 
-go test ./...               # 全部测试
+go test ./...     # 全部测试
 ```
 
 详细构建说明见[构建与部署](build.md)。

@@ -26,21 +26,25 @@ go build -o /tmp/birdnet-dev.exe .   # 调试用构建，输出别放项目根�
 
 ```bat
 build.cmd
-:: 等价于：go tool mygo build && copy /Y build\windows-amd64\BirdNet.exe BirdNet.exe
+:: 等价于：go tool mygo build
 ```
 
-或手动两步：
+构建完成后直接在构建目录里运行/使用：`build\windows-amd64\BirdNet.exe`。
 
-```bash
-go tool mygo build                            # 1. 官方构建（图标 + GUI 子系统 + 安装器）
-cp build/windows-amd64/BirdNet.exe ./BirdNet.exe   # 2. 复制到根目录日常使用
-```
+!!! note "测试阶段的约定（当前）"
+
+    项目处于测试阶段：**直接在 `build\windows-amd64\` 里使用 exe，不复制到代码根目录**。
+    数据目录跟着 exe 走（即 `build\windows-amd64\` 里的 identity/contacts/history/downloads）。
+
+    `go tool mygo build` 每次重建会**清空**该目录——联系人、聊天记录、身份随之丢失。
+    测试阶段接受这个代价；将来转正式使用时，把数据迁到不被构建清空的目录即可
+    （例如发布版的 exe 所在目录，代码无需改动——数据目录逻辑是「exe 所在文件夹」）。
 
 产物校验方法（可选）：解析 PE 头确认 `Subsystem = 2`（GUI），文件约 14 MB（含图标资源）：
 
 ```python
 import struct
-data = open('BirdNet.exe','rb').read()
+data = open('build/windows-amd64/BirdNet.exe','rb').read()
 pe = struct.unpack_from('<I', data, 0x3c)[0]
 subsys = struct.unpack_from('<H', data, pe+24+68)[0]
 print(subsys)   # 2=GUI（无命令行窗口），3=console
@@ -57,15 +61,16 @@ go test ./...                # 全部测试
 
 ## `go tool mygo build` 产物说明
 
-- `build/windows-amd64/BirdNet.exe`：主程序（图标 + GUI 子系统 + 版本信息）
+- `build/windows-amd64/BirdNet.exe`：主程序（图标 + GUI 子系统 + 版本信息），测试阶段直接在此目录使用
 - `build/windows-amd64/birdnet-setup-*.exe`：NSIS 安装器（分发用）
 - 图标来自 `mygo.json` 的 `icon: icon/icon.png`（1024×1024，由 `tools/mkicon` 生成——裁掉 AI 生成水印后缩放）
 - Android 权限在 `mygo.json` 的 `android.permissions`：CAMERA / INTERNET / ACCESS_NETWORK_STATE / ACCESS_WIFI_STATE
 
-!!! danger "构建会清空 build/ 输出目录"
+!!! warning "构建会清空 build/ 输出目录"
 
-    `go tool mygo build` 重建时清空 `build/<平台>/`——数据不要放在那里。
-    日常使用的 exe 与数据都在项目根目录（见上节），根目录不会被构建清空。
+    `go tool mygo build` 重建时清空 `build/<平台>/`——exe 与其旁边的数据
+    （identity/contacts/history/downloads）都会被删掉重建。测试阶段接受此代价
+    （见上节约定）；正式使用时再迁到不被构建清空的目录。
 
 ## Android
 

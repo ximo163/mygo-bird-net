@@ -66,7 +66,7 @@ mygo-bird-net/
 ├── main_test.go 等          # 视图测试（ui.NewTester headless）
 ├── mygo.json                # 应用配置：名称/标识/图标/Android 权限
 ├── icon/icon.png            # 应用图标（1024×1024）
-├── BirdNet.exe              # 日常使用的可执行文件（见「数据存储」警告）
+├── build/                   # mygo 构建产物（测试阶段直接在此目录使用 exe；重建会被清空）
 └── internal/
     ├── identity/identity.go # ed25519 密钥、自签证书、指纹、设备名
     ├── proto/proto.go       # 传输帧定义与编解码
@@ -152,9 +152,9 @@ A 弹「连接请求」（已是好友则自动同意）→ 同意 → 双向 he
 - **PC**：exe 所在文件夹（聊天记录跟着应用走）
 - **Android**：应用专属目录（`getExternalFilesDir`）
 
-> ⚠️ **重要**：`go tool mygo build` 重建时会**清空** `build/` 下的输出目录。
-> 日常使用请用项目根目录的 `BirdNet.exe`（根目录不会被构建清空）；
-> `build/` 里的产物仅用于打包分发。
+> ⚠️ **测试阶段约定**：直接在 `build\windows-amd64\` 里使用 exe，数据落在该目录；
+> `go tool mygo build` 重建时会**清空**该目录（联系人/记录/身份丢失，测试阶段接受）。
+> 转正式使用时把数据迁到不被构建清空的目录即可，代码无需改动。
 
 ## 构建与运行
 
@@ -164,8 +164,8 @@ A 弹「连接请求」（已是好友则自动同意）→ 同意 → 双向 he
 # 开发调试（带控制台窗口，无图标，正常现象）
 go run .
 
-# 构建日常使用的 exe（带图标、无命令行窗口）
-build.cmd        # Windows：等价于 go tool mygo build + 复制到根目录
+# 构建正式测试用的 exe（带图标、无命令行窗口），直接在构建目录里使用
+build.cmd        # Windows：等价于 go tool mygo build
 
 # 静态检查与测试
 go vet ./...

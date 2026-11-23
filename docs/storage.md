@@ -27,17 +27,17 @@ BirdNet 把身份、联系人、聊天记录与收到的文件都存在**数据�
 1. **`%APPDATA%\BirdNet` → exe 所在文件夹**：`migrateAppDataData`（app.go）在稳定目录还没有 `identity.json` 时，把 APPDATA 里的身份/联系人/记录/下载整体 `copyTree` 迁回 exe 目录
 2. 迁移只做一次（以目标目录已有 identity 为准），旧目录保留不删（便于回退）
 
-## ⚠️ 重要：mygo build 会清空 build/ 输出目录
+## ⚠️ 注意：数据在 build/ 输出目录里会被重建清空
 
-`go tool mygo build` 每次重建都会**清空** `build/` 下的输出目录（如 `build/windows-amd64/`）。如果数据放在那里，**重建一次 = 联系人、聊天记录、身份全部丢失**（项目真实踩过的坑）。
+当前处于**测试阶段**，约定：直接在 `build\windows-amd64\` 里使用 exe，数据随 exe 落在该目录。
 
-因此：
+`go tool mygo build` 每次重建都会**清空** `build/` 下的输出目录——**重建一次 = 联系人、聊天记录、身份全部丢失**（项目真实踩过的坑）。测试阶段接受此代价（见[构建与部署](build.md)）。
 
-!!! danger "日常使用请用项目根目录的 `BirdNet.exe`"
+!!! note "转正式使用时"
 
-    项目根目录永远不会被构建清空。根目录的 exe 从 `build/windows-amd64/` 复制而来（带图标），数据随 exe 留在根目录，重建安全。
-
-    `build/` 里的产物仅用于打包分发，**不要**在里面长期聊天。
+    把数据迁到不被构建清空的目录（例如发布版 exe 的安装目录）即可，代码无需改动——
+    数据目录逻辑是「exe 所在文件夹」，exe 放哪数据就跟到哪。历史上
+    `%APPDATA%\BirdNet` 与项目根目录两种位置都验证过。
 
 ## 各文件内容
 
