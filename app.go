@@ -323,9 +323,7 @@ func run() {
 		if err != nil {
 			log.Fatal(err)
 		}
-		a.hub = hub
-		a.isMobile = runtime.GOOS == "android"
-		wireHub(a)
+		a.attachHub(hub)
 
 		opts := mygo.WindowOptions{
 			Title:           "BirdNet",
@@ -354,6 +352,17 @@ func run() {
 	if err := app.Run(); err != nil {
 		log.Fatal(err)
 	}
+}
+
+// attachHub 把枢纽接入应用状态并做启动初始化。
+// 启动时必须先把磁盘里的联系人读进内存：a.contacts 只由 refreshContacts
+// 填充，而后者此前只在收到消息/连接变化/添加好友时被调用，导致重开应用后
+// 列表一直是空的（"还没有好友"），直到某个事件触发刷新。
+func (a *application) attachHub(hub *chat.Hub) {
+	a.hub = hub
+	a.isMobile = runtime.GOOS == "android"
+	a.refreshContacts()
+	wireHub(a)
 }
 
 // wireHub 把聊天事件接到窗口更新上。

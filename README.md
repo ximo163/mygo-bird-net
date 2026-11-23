@@ -161,12 +161,11 @@ A 弹「连接请求」（已是好友则自动同意）→ 同意 → 双向 he
 ```bash
 # 依赖：Go 1.27+（mygo 通过 go tool 机制自带构建器）
 
-# 日常开发/使用（输出到项目根目录，带图标需先跑一次 mygo build 生成资源）
-go build -o BirdNet.exe .
+# 开发调试（带控制台窗口，无图标，正常现象）
 go run .
 
-# 完整打包（带图标嵌入 + 安装器；注意会清空 build/ 输出目录）
-go tool mygo build
+# 构建日常使用的 exe（带图标、无命令行窗口）
+build.cmd        # Windows：等价于 go tool mygo build + 复制到根目录
 
 # 静态检查与测试
 go vet ./...
@@ -176,6 +175,9 @@ go test ./...
 # Android：需 Android Studio / NDK
 go tool mygo build android   # 产物在 build/ 下
 ```
+
+> 注意：普通 `go build` 编出的 exe **没有图标且带命令行窗口**——图标等 Windows 资源
+> 由 `go tool mygo build` 临时生成嵌入（syso 用完即删，不入库）。详见手册[构建与部署](docs/build.md)。
 
 运行后在「设置」里可改设备名与监听端口（默认 27950，被占用自动换随机端口）。
 

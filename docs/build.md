@@ -8,11 +8,43 @@
 ## 日常开发
 
 ```bash
-go build -o BirdNet.exe .    # 输出到项目根目录（推荐）
-go run .                     # 直接运行
+go run .                     # 开发调试：直接运行（会带控制台窗口，正常现象）
+go build -o /tmp/birdnet-dev.exe .   # 调试用构建，输出别放项目根目录
 ```
 
-> 带图标构建需先跑一次完整打包（见下）让 mygo 生成图标资源（.syso）。
+## 构建日常使用的 exe（带图标、无命令行窗口）
+
+!!! warning "普通 `go build` 编出来的 exe 一定没有图标、且带命令行窗口"
+
+    - **图标**：Windows 图标/manifest/版本信息由 `go tool mygo build` 临时生成
+      `mygo_windows_amd64.syso` 资源文件嵌入（用完即删，**不需要也不应入库**）。
+      没有 syso 时 `go build` 就没有图标。
+    - **命令行窗口**：`go build` 默认是 console 子系统；`go tool mygo build`
+      会自动加 `-H=windowsgui`（GUI 子系统）。
+
+**一键构建（推荐）**——项目根目录的 `build.cmd`：
+
+```bat
+build.cmd
+:: 等价于：go tool mygo build && copy /Y build\windows-amd64\BirdNet.exe BirdNet.exe
+```
+
+或手动两步：
+
+```bash
+go tool mygo build                            # 1. 官方构建（图标 + GUI 子系统 + 安装器）
+cp build/windows-amd64/BirdNet.exe ./BirdNet.exe   # 2. 复制到根目录日常使用
+```
+
+产物校验方法（可选）：解析 PE 头确认 `Subsystem = 2`（GUI），文件约 14 MB（含图标资源）：
+
+```python
+import struct
+data = open('BirdNet.exe','rb').read()
+pe = struct.unpack_from('<I', data, 0x3c)[0]
+subsys = struct.unpack_from('<H', data, pe+24+68)[0]
+print(subsys)   # 2=GUI（无命令行窗口），3=console
+```
 
 ## 静态检查与测试
 
@@ -23,22 +55,17 @@ go tool mygo vet ./...       # mygo 框架的额外检查
 go test ./...                # 全部测试
 ```
 
-## 完整打包（Windows）
+## `go tool mygo build` 产物说明
 
-```bash
-go tool mygo build           # 产物在 build/<平台>/ 下，带图标嵌入
-```
-
+- `build/windows-amd64/BirdNet.exe`：主程序（图标 + GUI 子系统 + 版本信息）
+- `build/windows-amd64/birdnet-setup-*.exe`：NSIS 安装器（分发用）
 - 图标来自 `mygo.json` 的 `icon: icon/icon.png`（1024×1024，由 `tools/mkicon` 生成——裁掉 AI 生成水印后缩放）
 - Android 权限在 `mygo.json` 的 `android.permissions`：CAMERA / INTERNET / ACCESS_NETWORK_STATE / ACCESS_WIFI_STATE
 
 !!! danger "构建会清空 build/ 输出目录"
 
-    `go tool mygo build` 重建时清空 `build/<平台>/`——数据不要放在那里。构建完成后把 exe 复制到项目根目录（根目录已列入 .gitignore）：
-
-    ```bash
-    cp build/windows-amd64/BirdNet.exe ./BirdNet.exe
-    ```
+    `go tool mygo build` 重建时清空 `build/<平台>/`——数据不要放在那里。
+    日常使用的 exe 与数据都在项目根目录（见上节），根目录不会被构建清空。
 
 ## Android
 

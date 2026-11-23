@@ -43,6 +43,32 @@ func TestViewSidebar(t *testing.T) {
 	}
 }
 
+// TestContactsLoadedAtStartup 重启后联系人列表应立即显示已保存的联系人，
+// 不必等收到消息或连接状态变化才刷新。
+func TestContactsLoadedAtStartup(t *testing.T) {
+	dir := t.TempDir()
+	s, err := chat.NewStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const fp = "a3f32d1ed21819545f323b7fd8463f52bb3fb3fb61d6b41cf8e3c2acaa45203b"
+	if err := s.SaveContact(chat.Contact{FP: fp, Name: "重启前的好友", Addr: "192.168.1.9:27950"}); err != nil {
+		t.Fatal(err)
+	}
+	hub, err := chat.NewHub(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(hub.StopListen)
+	// 模拟 run() 里 WhenReady 初始化完成后的第一个界面帧。
+	a := &application{}
+	a.attachHub(hub)
+	tt := ui.NewTester(a.view, 800, 600)
+	if !tt.HasText("重启前的好友") {
+		t.Errorf("启动时联系人列表应显示已保存的联系人，实际 texts = %q", tt.Texts())
+	}
+}
+
 // TestFileRowReveal 文件消息旁应有「打开所在文件夹」按钮（收发双方都有），
 // 且输入区有发送文件夹入口。
 func TestFileRowReveal(t *testing.T) {
