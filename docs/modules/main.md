@@ -1,0 +1,98 @@
+# main 包（界面层）
+
+main 包是唯一的非 internal 包，承担**全部界面职责**：状态容器、用户动作、视图构建、组件库。所有文件都建立在 mygo 的 immediate-mode UI（package ui）之上——`view()` 每帧重建整个视图树。
+
+> 纪律速查：视图代码里禁止系统调用、输入框用稳定 key、拖放要防重。详见[实现约定](../conventions.md)。
+
+## 文件一览
+
+| 文件 | 行数约 | 职责 |
+|---|---|---|
+| `main.go` | 20 | 薄入口，调用 `app.run()` |
+| `app.go` | 408 | `application` 状态容器、生命周期、Hub 事件接线、数据目录与迁移 |
+| `actions.go` | 402 | 用户动作实现：连接/扫码/二维码/发文件/防火墙/定位文件 |
+| `ui_main.go` | 203 | 根视图 `view()`：双端布局切换、侧栏、toast |
+| `ui_chat.go` | 214 | 聊天窗格：头部/消息列表/进度条/输入区/拖放投放 |
+| `ui_modals.go` | 284 | 五个弹窗 |
+| `ui_kit.go` | 117 | 调色板系统 + 通用组件 + 过渡动画 |
+| `icons.go` | 42 | 24 点网格 SVG 图标集 |
+| `main_test.go` 等 | ~170 | headless 视图测试（见[测试](../testing.md)） |
+
+## app.go —— 状态容器与事件接线
+
+**`application` 结构**持有全部界面状态：
+
+- 会话相关：当前联系人 `current`、消息列表 `msgs`、聊天滚动 `chatList`、输入草稿 `draft`、移动端在聊天页标记 `inChat`
+- 连接过程：`connecting`（手动连接中的弹窗状态）、`respond`（入站同意请求状态）
+- 二维码：生成的 PNG、地址勾选集合
+- 基础设施：`hub`、`contacts`（联系人缓存）、`ips`（本机 IP 缓存 + 后台 10s 刷新）、`toast`、`progress`（传输进度）
+
+**关键方法**：
+
+| 方法 | 说明 |
+|---|---|
+| `update(fn)` | 把 goroutine 事件切回主线程执行（内部 `win.Update`）——所有 Hub 回调的必经之路 |
+| `wireHub` | 把 Hub 的四个回调（OnPairRequest/OnConnState/OnMsg/OnProgress）接线到界面状态 |
+| `openChat(fp)` | 切换到某联系人的聊天（重置滚动、跟随最新消息） |
+| `appendMsg` | 追加消息到当前聊天（触发气泡入场动画） |
+| `localIPs` | 读 IP 缓存（视图安全）；后台协程每 10s 通过 `chat.LocalIPs()` 刷新并 `update` 写回 |
+| `dataDir()` | 决定数据目录：**PC=exe 所在文件夹**，Android=应用专属目录；首次运行会把 `%APPDATA%\BirdNet` 的旧数据迁回（`migrateAppDataData`） |
+
+## actions.go —— 用户动作
+
+全部动作都在 goroutine 里调用 Hub，结果经 `a.update` 回主线程：
+
+| 动作 | 说明 |
+|---|---|
+| `connect(addr, fp)` / `connectAddrs(addrs, fp)` | 发起连接；多地址（来自二维码）依次尝试；期间弹「等待对方同意」弹窗，可取消 |
+| `cancelConnect` | 取消进行中的出站连接（`Hub.CancelConnect`） |
+| `respond(allow)` | 答复入站同意请求 |
+| `showMyQR` / `regenQR` | 按勾选的 IP 集合生成二维码；`qrSelKey`/`selectedQRIPs`/`setAllQRSelected` 管理勾选状态 |
+| `scanQR` | 相机拍照 → `decodeQRImage`（gozxing）→ `parseQR` → 发起连接 |
+| `sendFile` / `sendFolder` | 文件多选 / 目录选择；文件夹走 `Hub.SendFolder`（zip 打包） |
+| `sendDropped(paths)` | 拖放文件的发送入口（含防重） |
+| `sendPaths(fp, paths)` | 统一的批量发送：文件夹打包、文件直发 |
+| `revealPath(path)` | Windows `explorer /select,` 定位文件；文件消失退回打开原目录 |
+| `saveSettings` / `renameCurrent` | 保存设置（端口等）/ 给当前联系人改名 |
+| `firewallCommand(port)` | 生成 UAC 提权的防火墙放行命令 |
+
+**QR 格式**：`birdnet://ip1,ip2,...:port/<指纹64>/<设备名>`
+
+## ui_main.go —— 根视图
+
+`view()` 是每帧重建的入口：
+
+- **移动端**：侧栏/聊天互斥显示，切换带滑动过渡；侧栏顶部是「我的二维码」与状态
+- **桌面端**：左侧栏（联系人列表 + 在线状态 + 本机指纹摘要）+ 右聊天窗格，切换带模糊交叉过渡
+- toast 通知分发；自绘顶栏（`TitleBarHidden` + 40px 系统按钮条 + `DragWindow()`）
+
+## ui_chat.go —— 聊天窗格
+
+- **头部**：对方显示名（备注优先）、在线状态、「在线 · TLS 加密」标识；自适应高度 + `Shrink(1).MinWidth(0)` 防溢出
+- **消息列表**：`ui.List` + 按 `msg.id` 的稳定 key + `FollowEnd`；`msgRow` 气泡——发出=强调色/收到=灰底，`Selectable` 可拖选复制，新消息 `ui.Local` 入场动画，文件气泡旁「打开所在文件夹」按钮（双方都有）
+- **进度条**：传输中 300ms 节流显示（方向/文件名/已传/总量）
+- **输入区**：发送按钮 + 多行 TextArea（Enter 发送，稳定 key 保焦点）+ 发文件/发文件夹入口
+- **拖放投放**：消息区整体是投放目标，`FileDragOver` 悬停高亮（边框变绿 + 提示条「松开发送到…」），松开经 `sendDropped` 发送
+
+## ui_modals.go —— 弹窗
+
+| 弹窗 | 内容 |
+|---|---|
+| 添加好友 | 「扫码添加 / IP 直连」两个 tab；直连含地址输入与防火墙提示（复制 `firewallCommand`） |
+| 我的二维码 | 两栏布局：左侧白底二维码卡片（172px），右侧本机地址勾选列表（多 IP 逐个勾选，重新生成） |
+| 设置 | 设备名、监听端口、数据目录展示 |
+| 联系人选项 | 改备注、清空聊天记录、删除联系人 |
+| 连接请求 | 入站同意弹窗（同意/拒绝）；出站等待同意弹窗（可取消） |
+
+## ui_kit.go —— 组件库与调色板
+
+- `paletteFor(light bool)`：明暗两套完整调色板（背景/表面/文字/强调/悬停/发丝线…）
+- `useAccent`：绿色强调色系统（基础色 + 悬停态 + 按压态，`AnimateColor` 120ms）
+- `iconButton`：图标按钮，悬停浮起 + 按压缩放动画
+- `pillButton`：胶囊按钮
+- `reveal`：共享的 `ElementTransition`（Collapse 语义），弹窗内容出现/消失过渡
+- `topBarHeight = 40`：自绘顶栏高度常量
+
+## icons.go —— 图标集
+
+`strokeIcon` / `fillIcon` 两个工厂 + 24 点网格 SVG 手绘图标（`MustParseSVG`，启动时解析失败直接 panic——图标错误属编程错误）。新增图标：照抄现有条目，path 数据画在 24×24 网格内。

@@ -1,0 +1,57 @@
+site_name: BirdNet 手册
+site_description: 局域网点对点聊天与文件传输工具（Windows / Android，mygo 原生 UI）
+site_url: ""
+repo_url: ""
+copyright: BirdNet 项目文档
+
+theme:
+  name: material
+  language: zh
+  palette:
+    # 明暗跟随系统
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: teal
+      toggle:
+        icon: material/weather-night
+        name: 切到深色
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: teal
+      toggle:
+        icon: material/weather-sunny
+        name: 切到浅色
+  features:
+    - navigation.tabs
+    - navigation.sections
+    - navigation.expand
+    - navigation.top
+    - navigation.footer
+    - search.highlight
+    - content.code.copy
+
+markdown_extensions:
+  - admonition
+  - pymdownx.details
+  - pymdownx.superfences
+  - pymdownx.inlinehilite
+  - pymdownx.tabbed:
+      alternate_style: true
+  - tables
+  - toc:
+      permalink: true
+
+nav:
+  - 总览: index.md
+  - 架构: architecture.md
+  - 模块:
+      - main 包（界面层）: modules/main.md
+      - internal/chat（核心枢纽）: modules/chat.md
+      - internal/identity（身份与加密）: modules/identity.md
+      - internal/proto（传输帧）: modules/proto.md
+  - 协议与流程: protocol.md
+  - 数据存储: storage.md
+  - 构建与部署: build.md
+  - 实现约定: conventions.md
+  - 测试: testing.md
+  - 已知限制与路线: roadmap.md

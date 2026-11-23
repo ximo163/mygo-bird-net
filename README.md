@@ -4,6 +4,8 @@
 
 UI 标准遵循官方 [mygo-music](https://github.com/egoist/mygo) 示例实践：调色板系统、SVG 网格图标、交互动画、隐藏标题栏自绘顶栏。
 
+> 📖 **项目手册**：结构化的模块文档在 [`docs/`](docs/index.md)（MkDocs 维护，`docs/index.md` 是总览入口；本地预览：`pip install -r requirements.txt && mkdocs serve`）。本 README 是快速摘要，细节以手册为准。
+
 ## 功能特性
 
 - **点对点直连**：不扫描网段，凭对方提供的 `ip:端口` 直接连接

@@ -1,0 +1,57 @@
+# internal/proto（传输帧）
+
+应用层协议的编解码：**一行 JSON 经 TLS 收发，换行分隔**（JSONL over TLS）。文件分块的二进制数据由 JSON 序列化自动 base64。本包只有三个函数和一个结构体，无状态。
+
+## Frame 结构
+
+```go
+type Frame struct {
+    Type     string `json:"type"`                // 帧类型，见下表
+    ID       string `json:"id,omitempty"`        // 文件传输会话 ID（随机 hex）
+    Name     string `json:"name,omitempty"`      // hello: 设备名 / rename: 新名字 / file: 文件名
+    FP       string `json:"fp,omitempty"`        // hello: 本机指纹
+    Platform string `json:"platform,omitempty"`  // hello: GOOS
+    Text     string `json:"text,omitempty"`      // text: 消息内容
+    FileName string `json:"fileName,omitempty"`  // file-offer: 文件名
+    FileSize int64  `json:"fileSize,omitempty"`  // file-offer: 字节数
+    Seq      int    `json:"seq,omitempty"`       // file-chunk: 块序号
+    Data     []byte `json:"data,omitempty"`      // file-chunk: 分块数据（JSON 自动 base64）
+}
+```
+
+## 帧类型
+
+| Type | 方向 | 含义 | 关键字段 |
+|---|---|---|---|
+| `hello` | 双向 | 握手自报家门（同意后双向各发一次） | Name / FP / Platform |
+| `rename` | → 对端 | 本机改了设备名，对方更新联系人 Name（不动备注） | Name |
+| `text` | → 对端 | 文本消息 | Text |
+| `file-offer` | → 对端 | 文件预告，接收方据此预创建下载文件 | ID / FileName / FileSize |
+| `file-chunk` | → 对端 | 分块数据 | ID / Seq / Data |
+| `file-end` | → 对端 | 传输完成，双方落盘聊天记录 | ID |
+| `bye` | 双向 | 断开 / 拒绝同意 / 「对方是自己」信号 | — |
+| `ping` | → 对端 | 30s 保活（90s 无帧判离线） | — |
+
+## 限制
+
+| 项 | 值 |
+|---|---|
+| 帧上限 | 4 MiB（含 base64 膨胀后的整行） |
+| 文件分块 | 64 KiB（原文，base64 后约 87 KiB） |
+| 编码 | UTF-8 JSON，`\n` 分隔 |
+
+## API
+
+| 函数 | 说明 |
+|---|---|
+| `Write(w, frame)` | 序列化 + 写入 + `\n`（调用方持有写锁——session.write） |
+| `Read(r *bufio.Reader)` | 按行读取 + 反序列化；行超限报错 |
+| `readLine(r)` | 底层按字节读到 `\n`（处理 reader 边界） |
+
+## 设计取舍
+
+- **JSONL 而非二进制 TLV**：调试可直接抓包看明文帧结构（TLS 外层之外仍可 MOCK），字段演进向后兼容（`omitempty`）
+- **file-offer 先行**：接收方在收到第一个分块前就知道文件名与大小，可预创建文件、显示进度、重名去重
+- **bye 显式信号**：自连拒绝必须发 bye——直接关闭 TCP 只会让对端读到「握手失败」，无法给出「不能添加自己」的准确提示
+
+协议变更请同步更新 [协议与流程](../protocol.md)。
