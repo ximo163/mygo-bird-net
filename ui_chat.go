@@ -5,6 +5,8 @@ import (
 	"strings"
 	"time"
 
+	"birdnet/internal/chat"
+
 	"github.com/egoist/mygo/ui"
 )
 
@@ -174,6 +176,15 @@ func (a *application) msgRow(c *ui.Context, i int, p palette) {
 			}
 			// 气泡内的文字可选可复制（拖选 / 双击选中，Ctrl+C 复制）。
 			bubble.Selectable()
+			// 右键气泡复制整条消息内容。Selectable 自带的编辑菜单会被
+			// 这里的菜单替换，所以补上 EditItems 保留「复制选中文字」等命令。
+			bubble.ContextMenu(func(menu *ui.Menu) {
+				if menu.Item("复制消息").Chosen() {
+					c.WriteClipboard(msgCopyText(m))
+					a.toast = "已复制到剪贴板"
+				}
+				menu.EditItems()
+			})
 			// 发出气泡用 onAccent（气泡前景色）派生辅助色：它按明暗模式
 			// 自动取深/浅色，在强调色底上始终可读；faint 是为页面底色设计
 			// 的半透明色，叠在绿气泡上会几乎看不见。
@@ -240,6 +251,18 @@ func timeLabel(at string) string {
 		return ""
 	}
 	return ts.Format("15:04:05")
+}
+
+// msgCopyText 是右键气泡「复制消息」写入剪贴板的内容：文本消息取原文，
+// 文件/文件夹取保存路径（拿不到路径则退回名称）。
+func msgCopyText(m chat.Msg) string {
+	if m.Kind == "file" || m.Kind == "folder" {
+		if m.Path != "" {
+			return m.Path
+		}
+		return m.Name
+	}
+	return m.Text
 }
 
 // readStateIcon 是发出消息的已读回执对钩：单钩=已发送，双钩=对方已读。

@@ -319,3 +319,48 @@ func TestListenPortPersist(t *testing.T) {
 		t.Fatalf("监听端口未持久化: %+v", h2.Settings())
 	}
 }
+
+// TestBubbleContextMenuCopy 右键消息气泡可复制整条消息：文本取原文，
+// 文件/文件夹取保存路径。
+func TestBubbleContextMenuCopy(t *testing.T) {
+	dir := t.TempDir()
+	hub, err := chat.NewHub(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(hub.StopListen)
+	a := &application{hub: hub, isMobile: false}
+	a.current = "ab" + strings.Repeat("0", 62)
+	a.msgs = []msgView{
+		{Msg: chat.Msg{Dir: "out", Kind: "text", Text: "这条消息要完整复制", At: "2026-11-23T09:06:13+08:00"}, id: 1},
+		{Msg: chat.Msg{Dir: "in", Kind: "file", Name: "报告.pdf", Path: `D:/recv/报告.pdf`, Size: 1024, At: "2026-11-23T09:07:00+08:00"}, id: 2},
+	}
+	tt := ui.NewTester(a.view, 800, 600)
+
+	// 文本消息：右键气泡 → 复制消息 → 剪贴板为完整原文。
+	if err := tt.RightClick("这条消息要完整复制"); err != nil {
+		t.Fatalf("右键文本气泡失败: %v", err)
+	}
+	if menu := tt.Menu(); len(menu) == 0 {
+		t.Fatal("右键文本气泡后没有出现右键菜单")
+	}
+	if err := tt.ChooseMenuItem("复制消息"); err != nil {
+		t.Fatalf("右键菜单里没有「复制消息」: %v", err)
+	}
+	tt.Advance(50 * time.Millisecond)
+	if got := tt.Clipboard(); got != "这条消息要完整复制" {
+		t.Errorf("剪贴板应为整条消息，实际 %q", got)
+	}
+
+	// 文件消息：复制保存路径。
+	if err := tt.RightClick("报告.pdf"); err != nil {
+		t.Fatalf("右键文件气泡失败: %v", err)
+	}
+	if err := tt.ChooseMenuItem("复制消息"); err != nil {
+		t.Fatalf("右键菜单里没有「复制消息」: %v", err)
+	}
+	tt.Advance(50 * time.Millisecond)
+	if got := tt.Clipboard(); got != `D:/recv/报告.pdf` {
+		t.Errorf("文件消息应复制路径，实际 %q", got)
+	}
+}
