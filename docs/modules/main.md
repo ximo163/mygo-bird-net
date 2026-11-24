@@ -16,9 +16,9 @@ main 包是唯一的非 internal 包，承担**全部界面职责**：状态容�
 | `ui_modals.go` | 284 | 五个弹窗 |
 | `ui_kit.go` | 117 | 调色板系统 + 通用组件 + 过渡动画 |
 | `icons.go` | 42 | 24 点网格 SVG 图标集 |
-| `data_dir.go` | ~190 | 稳定数据目录、旧数据白名单搬迁（`migrateLegacyData` / `legacyDataSources` / `hasStableData`） |
+| `data_dir.go` | ~40 | Windows 返回 exe 同级目录（硬性规则）；Android 返回应用专属目录 |
 | `instance.go` + `instance_*.go` | ~90 | 单实例 PID 锁（`acquireInstanceLock`）与跨平台进程存活检测（`processAlive`） |
-| `data_dir_test.go` | ~125 | 数据目录搬迁、实例锁（含陈旧锁清理）、启动错误面板测试 |
+| `data_dir_test.go` | ~55 | 数据目录必须为 exe 同级目录、实例锁（含陈旧锁清理）、启动错误面板测试 |
 | `main_test.go` 等 | ~170 | headless 视图测试（见[测试](../testing.md)） |
 
 ## app.go —— 状态容器与事件接线
@@ -41,7 +41,7 @@ main 包是唯一的非 internal 包，承担**全部界面职责**：状态容�
 | `sendReceipts(fp)` | 把当前会话里对方发来的带 ID 消息回执已读（打开会话/收到新消息时调用，幂等） |
 | `markRead(fp, ids)` | 处理对方的已读回执：更新当前会话里发出消息的已读状态（单对钩→双对钩） |
 | `localIPs` | 读 IP 缓存（视图安全）；后台协程每 10s 通过 `chat.LocalIPs()` 刷新并 `update` 写回 |
-| `dataDir()` / `migrateLegacyData`（`data_dir.go`） | 数据目录固定为 `%APPDATA%\BirdNet`（`os.UserConfigDir()`），Android 走应用专属目录；首次运行按白名单把旧 exe 目录里的 identity/contacts/settings/unread/transfers/history/downloads 搬过去（目标已有 `birdnet.db` 或 `identity.json` 则跳过） |
+| `dataDir()`（`data_dir.go`） | Windows 必须返回正在运行的 exe 同级 `BirdNetData/`（用户硬性规则，禁止使用 `os.UserConfigDir()` / `%APPDATA%`）；Android 返回应用专属目录；下载目录由 `app.go` 单独指定为 exe 同级 `downloads/`；不再自动搬迁历史数据 |
 | `acquireInstanceLock()`（`instance.go`） | 启动时的 PID 锁：同一数据目录只允许一个进程，陈旧锁自动清理；被占用或库打开失败时在界面上显示错误面板而非白屏 |
 
 ## actions.go —— 用户动作

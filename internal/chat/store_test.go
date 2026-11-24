@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -200,6 +201,26 @@ func TestStoreWALMode(t *testing.T) {
 	var migrated string
 	if err := s.db.QueryRow(`SELECT value FROM meta WHERE key = 'legacy_migrated'`).Scan(&migrated); err != nil {
 		t.Fatalf("全新安装也应写入迁移标记: %v", err)
+	}
+}
+
+// TestStoreWindowsDownloadsDir Windows 下载目录可独立于结构化数据目录，
+// 用于实现 exe 同级 downloads/、身份与数据库放在 BirdNetData/。
+func TestStoreWindowsDownloadsDir(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows 专用目录布局")
+	}
+	base, downloads := t.TempDir(), t.TempDir()
+	s, err := NewStore(base, downloads)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if got := s.DownloadsDir(); got != downloads {
+		t.Fatalf("下载目录 = %q, 应为 %q", got, downloads)
+	}
+	if _, err := os.Stat(filepath.Join(base, "downloads")); !os.IsNotExist(err) {
+		t.Fatalf("指定 Windows 下载目录后不应再创建 base/downloads: %v", err)
 	}
 }
 

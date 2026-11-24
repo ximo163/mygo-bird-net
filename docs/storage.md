@@ -2,47 +2,47 @@
 
 BirdNet 把身份、联系人、聊天记录、传输任务与收到的文件都存在**本地**，没有服务端、没有云端。
 
+**硬性规则：Windows 下身份、数据库和锁文件放在 exe 同级的 `BirdNetData/`，下载文件仍放在 exe 同级的 `downloads/`。** 不得改到 `%APPDATA%` 或其他偏离该布局的位置；Android 仍使用应用专属目录。本规则优先于构建便利性和目录稳定性考虑。
+
 从本版起，**结构化数据统一放在单个 SQLite 数据库 `birdnet.db`**（WAL 模式），文件本体仍留在 `downloads/`。旧版散落的 `contacts.json` / `unread.json` / `transfers.json` / `history/*.jsonl` 在首次启动时一次性导入，然后归档到 `legacy-backup/`（保留不删，便于回退）。
 
 ## 目录布局
 
-```
-<数据目录>/
-├── identity.json        # 本机身份（私钥 + 设备名）——仍由 internal/identity 直接管理
-├── birdnet.db           # 主数据库（WAL 模式）
-├── birdnet.db-wal       # WAL 日志（运行时出现，最后一个连接关闭时 checkpoint）
-├── birdnet.db-shm       # WAL 共享内存索引（运行时出现）
-├── instance.lock        # 单实例锁（写有 PID，退出时删除）
-├── downloads/           # 收到的文件 / 文件夹（按原目录结构落盘）
-└── legacy-backup/       # 导入成功后归档的旧 JSON 数据（可选，旧版升级才有）
-    ├── contacts.json
-    ├── settings.json
-    ├── unread.json
-    ├── transfers.json
-    └── history/
+Windows：
+
+```text
+<exe 所在目录>/
+├── BirdNet.exe
+├── BirdNetData/
+│   ├── identity.json    # 本机身份（私钥 + 设备名）——仍由 internal/identity 直接管理
+│   ├── birdnet.db       # 主数据库（WAL 模式）
+│   ├── birdnet.db-wal   # WAL 日志（运行时出现，最后一个连接关闭时 checkpoint）
+│   ├── birdnet.db-shm   # WAL 共享内存索引（运行时出现）
+│   ├── instance.lock    # 单实例锁（写有 PID，退出时删除）
+│   └── legacy-backup/   # 导入成功后归档的旧 JSON 数据（可选，旧版升级才有）
+│       ├── contacts.json
+│       ├── settings.json
+│       ├── unread.json
+│       ├── transfers.json
+│       └── history/
+└── downloads/           # 收到的文件 / 文件夹（按原目录结构落盘）
 ```
 
-> **不要把数据目录放进网盘同步盘（OneDrive / 坚果云）或网络共享盘**：WAL 依赖本地文件锁与 `-shm` 共享内存，同步客户端可能在写入中途复制 `.db` 而忽略 `-wal`，导致库损坏。备份请用 SQLite 的 `.backup` / `VACUUM INTO`，不要直接复制运行中的库文件。
+> **目录位置仍按用户选择执行**。如果 exe 位于网盘同步盘（OneDrive / 坚果云）或网络共享盘，应提示风险：WAL 依赖本地文件锁与 `-shm` 共享内存，同步客户端可能在写入中途复制 `.db` 而忽略 `-wal`，导致库损坏。备份请用 SQLite 的 `.backup` / `VACUUM INTO`，不要直接复制运行中的库文件；不得因此擅自把数据搬到其他目录。
 
 ## 双端位置
 
 | 平台 | 数据目录 | 说明 |
 |---|---|---|
-| **Windows** | `%APPDATA%\BirdNet`（`os.UserConfigDir()`） | 不再跟 exe 走，重建 `build/` 不会丢数据 |
+| **Windows** | 身份/数据库/锁：exe 同级 `BirdNetData/`；下载：exe 同级 `downloads/` | 用户硬性要求；不得使用 `os.UserConfigDir()` / `%APPDATA%`，也不自动搬往其他位置 |
 | **Android** | 应用专属目录 | `mygo.App.Path(PathDocuments)` 映射到 `getExternalFilesDir`，卸载即清除 |
 
-历史上数据目录换过三个位置，当前版本保留自动迁移：
+Windows 由 `data_dir.go` 的 `dataDir()` 通过 `os.Executable()` 获取 exe 路径，再返回其父目录下的 `BirdNetData/`；`app.go` 把 exe 同级 `downloads/` 传给 `NewHub` / `NewStore`，与结构化数据目录分离。开发调试使用 `go run .` 时，数据落在 Go 生成的临时 exe 目录下；需要留存或查看数据时，先构建正式 exe 并复制到目标目录再运行。
 
-1. **`%APPDATA%\BirdNet` → exe 所在文件夹**（历史版本，旧代码 `migrateAppDataData`）
-2. **exe 所在文件夹 / 工作目录 → `%APPDATA%\BirdNet`**（本版 `migrateLegacyData`，`data_dir.go`）：只按白名单复制 `identity.json` / `contacts.json` / `settings.json` / `unread.json` / `transfers.json` / `history/` / `downloads/`，**不复制 exe 等构建产物**；目标已有 `birdnet.db` 或 `identity.json` 时视为已稳定，不再搬迁；原目录保留不删
-3. **旧 JSON → `birdnet.db`**（`internal/chat/legacy.go`）：`NewStore` 在单个事务里导入，成功才写 `meta.legacy_migrated=1` 并归档旧文件；导入失败回滚，下次启动重试
+旧 JSON 到 SQLite 的导入仍保留：`internal/chat/legacy.go` 的 `NewStore` 在单个事务里导入，成功才写 `meta.legacy_migrated=1` 并归档旧文件；失败回滚，下次启动重试。应用尚未正式投产，不再保留历史上在 `%APPDATA%` 与 exe 目录之间自动搬迁数据的逻辑。
 
-迁移顺序：先由 `dataDir()` 搬目录，再由 `NewStore()` 导数据。两处都幂等。
-
-!!! note "转正式使用"
-    本版起数据目录已脱离 `build/`，`go tool mygo build` 重建**不再清空聊天数据**。
-    首次运行新版会做一次目录搬迁（若 `downloads/` 很大会耗时且占用双份空间），
-    确认无误后可手动删除旧目录。
+!!! warning "构建会清空 exe 所在目录中的产物"
+    `go tool mygo build` 会清空 `build/windows-amd64/`。如果直接把该目录里的 exe 当日常程序使用，重建会连同旁边的 `BirdNetData/` 与 `downloads/` 一起删除。需要保留数据时，先把 `BirdNet.exe` 复制到准备长期使用的目录，再运行；数据会按固定布局留在那个 exe 旁边。不得通过改用 `%APPDATA%` 来规避此限制。
 
 ## 数据库设计
 

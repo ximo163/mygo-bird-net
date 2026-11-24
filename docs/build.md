@@ -34,12 +34,13 @@ build.cmd
 
 !!! note "测试阶段的约定（当前）"
 
-    项目处于测试阶段：**直接在 `build\windows-amd64\` 里使用 exe，不复制到代码根目录**。
-    数据目录已固定为 `%APPDATA%\BirdNet`（Windows）/ 应用专属目录（Android），
-    **不再跟 exe 走**。
+    项目处于测试阶段：构建产物位于 `build\windows-amd64\`。
+    **Windows 下身份、数据库和锁文件必须放在 exe 同级 `BirdNetData/`，
+    下载文件必须放在 exe 同级 `downloads/`**，不得放到 `%APPDATA%` 或其他偏离布局的位置。
 
-    `go tool mygo build` 每次重建仍会清空 `build\windows-amd64\`，但那里只剩 exe，
-    聊天数据与身份不会再丢。首次运行新版会把旧目录里的数据搬过去（见[数据存储](storage.md)）。
+    `go tool mygo build` 每次重建会清空 `build\windows-amd64\`，也会删掉放在那里的聊天数据。
+    需要保留数据时，先把 `BirdNet.exe` 复制到准备长期使用的目录，再运行；数据会留在该 exe 旁边。
+    Android 仍使用应用专属目录。
 
 产物校验方法（可选）：解析 PE 头确认 `Subsystem = 2`（GUI）。引入纯 Go SQLite 驱动后体积比原先大数 MB（含图标资源，原先约 14 MB）：
 
@@ -62,17 +63,18 @@ go test ./...                # 全部测试
 
 ## `go tool mygo build` 产物说明
 
-- `build/windows-amd64/BirdNet.exe`：主程序（图标 + GUI 子系统 + 版本信息），测试阶段直接在此目录使用
+- `build/windows-amd64/BirdNet.exe`：主程序（图标 + GUI 子系统 + 版本信息）；需要留存数据时先复制到长期使用目录
 - `build/windows-amd64/birdnet-setup-*.exe`：NSIS 安装器（分发用）
 - 图标来自 `mygo.json` 的 `icon: icon/icon.png`（1024×1024，由 `tools/mkicon` 生成——裁掉 AI 生成水印后缩放）
 - Android 权限在 `mygo.json` 的 `android.permissions`：CAMERA / INTERNET / ACCESS_NETWORK_STATE / ACCESS_WIFI_STATE
 
 !!! warning "构建会清空 build/ 输出目录"
 
-    `go tool mygo build` 重建时清空 `build/<平台>/`，该目录里只有 exe 与安装包，
-    **聊天数据已迁到 `%APPDATA%\BirdNet`，不会再被清掉**（见[数据存储](storage.md)）。
-    另外不要把数据目录放进网盘同步盘或网络共享盘：WAL 依赖本地文件锁与共享内存，
-    同步客户端可能只复制 `.db` 而忽略 `-wal`，导致库损坏。
+    `go tool mygo build` 重建时清空 `build/<平台>/`。Windows 数据必须放在 exe 同级目录，
+    所以放在该目录里的聊天数据也会被清掉。要保留数据，先把 exe 复制到长期使用目录再运行；
+    **不得为了规避重建而改用 `%APPDATA%`**（见[数据存储](storage.md)）。
+    如果用户把 exe 放进网盘同步盘或网络共享盘，只提示 WAL 依赖本地文件锁与共享内存、
+    可能损坏的风险，目录位置仍按用户选择执行。
 
 ## Android
 
@@ -106,5 +108,5 @@ go tool mygo build android   # 产物在 build/ 下
 ## 本机验证清单（发布前）
 
 1. `gofmt -l .` 无输出、`go vet` / `mygo vet` / `go test ./...` 全绿
-2. 根目录 exe 冒烟：启动 6–8s，`tasklist` 确认进程存在，`taskkill //F //IM BirdNet.exe` 清理
-3. 确认数据落在 `%APPDATA%\BirdNet`（`identity.json` / `birdnet.db` / `downloads/`），并且 `build/` 里没有产生用户数据
+2. 把 exe 复制到临时冒烟目录后启动 6–8s，`tasklist` 确认进程存在，`taskkill //F //IM BirdNet.exe` 清理
+3. 把 `BirdNet.exe` 复制到长期使用目录后启动，确认 `BirdNetData/identity.json` 与 `BirdNetData/birdnet.db` 出现在 exe 同级 `BirdNetData/`、下载目录为 exe 同级 `downloads/`，且 `%APPDATA%\BirdNet` 没有生成数据

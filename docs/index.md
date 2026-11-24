@@ -31,7 +31,7 @@
 - **固定端口 + 自动重连**：监听端口持久化，占用时弹框让你指定；换端口会主动通知好友更新地址。好友下线再上线自动恢复会话，无需重新扫码
 - **随机默认设备名**：首次运行生成，重开不变，设备间互不重复
 - **本地 SQLite 单库**：联系人 / 消息 / 设置 / 传输状态事务化存储（WAL + 索引分页），已读回执从「重写整个记录文件」变成一条 UPDATE
-- **稳定数据目录 + 单实例保护**：Windows 固定 `%APPDATA%\BirdNet`，重建 `build/` 不再丢数据；旧 JSON 数据首次启动自动导入并归档，PID 锁阻止两个实例写同一份数据
+- **exe 同级数据目录 + 单实例保护**：Windows 的身份、SQLite 和锁文件放在 exe 同级 `BirdNetData/`，下载文件放在 exe 同级 `downloads/`，禁止改到 `%APPDATA%`；旧 JSON 数据首次启动自动导入并归档，PID 锁阻止两个实例写同一份数据
 
 ## 安全模型
 
@@ -53,7 +53,7 @@
 | [internal/identity（身份与加密）](modules/identity.md) | 密钥管理、TLS 配置、指纹、设备名 |
 | [internal/proto（传输帧）](modules/proto.md) | 帧定义、编解码、上限 |
 | [协议与流程](protocol.md) | 8 种帧类型表、配对时序、文件传输序列 |
-| [数据存储](storage.md) | SQLite 单库与表结构、WAL 配置、旧 JSON 迁移、稳定数据目录与单实例保护 |
+| [数据存储](storage.md) | SQLite 单库与表结构、WAL 配置、旧 JSON 导入、exe 同级数据目录与单实例保护 |
 | [构建与部署](build.md) | 开发构建、完整打包、Android 构建 |
 | [实现约定](conventions.md) | 六条纪律（immediate-mode 五条 + 存储层短事务/视图不查库） |
 | [测试](testing.md) | 集成测试与 headless 视图测试覆盖范围 |

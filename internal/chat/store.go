@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -46,17 +47,19 @@ type Msg struct {
 
 // Store 管理本地留存：联系人、聊天记录、传输任务与收到的文件。
 //
-// 数据全部落在单个 SQLite 文件 birdnet.db（WAL 模式），文件本体仍放在
-// downloads/ 里，库里只存路径与大小。对外 API 与旧版 JSON 存储完全一致，
+// 结构化数据全部落在 base 下的单个 SQLite 文件 birdnet.db（WAL 模式）。
+// Windows 的 base 是 exe 同级 BirdNetData/，文件本体仍单独放在 downloadsDir
+// （exe 同级 downloads/），库里只存路径与大小。对外 API 与旧版 JSON 存储完全一致，
 // 调用方（Hub / 界面层）无需改动。
 //
 // 并发模型：SQLite 是单写者，s.mu 只用来把写事务串行化；读操作不加锁，
 // 靠 WAL 快照与写事务并发执行。事务里只放几条 SQL，绝不做文件/网络 IO。
 type Store struct {
-	mu     sync.Mutex // 串行化写事务（读不受影响）
-	base   string
-	db     *sql.DB
-	closed bool
+	mu           sync.Mutex // 串行化写事务（读不受影响）
+	base         string
+	downloadsDir string
+	db           *sql.DB
+	closed       bool
 }
 
 const dbFileName = "birdnet.db"
@@ -152,13 +155,18 @@ CREATE TABLE IF NOT EXISTS transfer_pieces (
 );
 `
 
-// NewStore 打开 base 下的数据库；首次运行会把同目录里的旧 JSON 数据
-// 一次性导入（见 legacy.go），导入成功后归档到 legacy-backup/。
-func NewStore(base string) (*Store, error) {
+// NewStore 打开 base 下的数据库；Windows 下 downloadsDir 是 exe 同级 downloads/，
+// 其余平台默认放在 base/downloads。首次运行会把 base 里的旧 JSON 数据
+// 一次性导入（见 legacy.go），导入成功后归档到 base/legacy-backup/。
+func NewStore(base string, windowsDownloads ...string) (*Store, error) {
+	downloadsDir := filepath.Join(base, "downloads")
+	if runtime.GOOS == "windows" && len(windowsDownloads) > 0 {
+		downloadsDir = windowsDownloads[0]
+	}
 	if err := os.MkdirAll(base, 0o755); err != nil {
 		return nil, err
 	}
-	if err := os.MkdirAll(filepath.Join(base, "downloads"), 0o755); err != nil {
+	if err := os.MkdirAll(downloadsDir, 0o755); err != nil {
 		return nil, err
 	}
 	// 用普通文件路径而不是 file: URI：Windows 路径里的盘符、空格与中文
@@ -187,7 +195,7 @@ func NewStore(base string) (*Store, error) {
 			return nil, fmt.Errorf("设置 %s 失败: %w", pragma, err)
 		}
 	}
-	s := &Store{base: base, db: db}
+	s := &Store{base: base, downloadsDir: downloadsDir, db: db}
 	if err := s.initSchema(); err != nil {
 		_ = db.Close()
 		return nil, err
@@ -233,9 +241,8 @@ func (s *Store) Close() error {
 
 // DownloadsDir 返回收到的文件保存目录（不存在则创建）。
 func (s *Store) DownloadsDir() string {
-	dir := filepath.Join(s.base, "downloads")
-	_ = os.MkdirAll(dir, 0o755)
-	return dir
+	_ = os.MkdirAll(s.downloadsDir, 0o755)
+	return s.downloadsDir
 }
 
 // BaseDir 返回数据根目录。

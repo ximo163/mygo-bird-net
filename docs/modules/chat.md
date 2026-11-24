@@ -8,7 +8,7 @@ BirdNet 的业务核心：`Hub` 管连接与会话，`Store` 管持久化。本�
 
 | API | 说明 |
 |---|---|
-| `NewHub(dataDir)` | 加载/生成身份（internal/identity）、打开 Store；启动时清理历史遗留的自连联系人（FP==自己） |
+| `NewHub(dataDir, windowsDownloads...)` | 加载/生成身份（internal/identity）、打开 Store；Windows 可传 exe 同级 `downloads/` 作为独立下载目录；启动时清理历史遗留的自连联系人（FP==自己） |
 | `Fingerprint()` / `Name()` | 本机指纹 / 当前设备名 |
 | `SetName(name)` | 改设备名，持久化到身份文件，并向所有在线好友广播 `rename` 帧（对端只更新 Name，不动 Alias 备注） |
 
@@ -96,12 +96,15 @@ BirdNet 的业务核心：`Hub` 管连接与会话，`Store` 管持久化。本�
 
 ### 数据文件
 
+Windows 固定布局（见 [数据存储](../storage.md)）：
+
 ```
-<数据目录>/
-├── birdnet.db          # 主数据库（WAL 模式，见 [数据存储](../storage.md)）
-├── birdnet.db-wal      # 运行时 WAL 日志
-├── birdnet.db-shm      # 运行时共享内存索引
-├── identity.json       # 身份（仍由 internal/identity 直接管理，不入库）
+<exe 所在目录>/
+├── BirdNetData/
+│   ├── birdnet.db      # 主数据库（WAL 模式）
+│   ├── birdnet.db-wal  # 运行时 WAL 日志
+│   ├── birdnet.db-shm  # 运行时共享内存索引
+│   └── identity.json   # 身份（仍由 internal/identity 直接管理，不入库）
 └── downloads/          # 收到的文件（文件本体不入库）
 ```
 
@@ -141,7 +144,7 @@ Msg{ ID, Dir, Kind, Text, Name, Size, Path, At, Read, Pending, Failed }
 | `UniquePath(name)` / `UniqueFolderPath(name)` | downloads 下唯一文件名 / 文件夹名（空名或 `.`/`..` 才回退兜底名，点开头的隐藏名如 `.cargo` 原样保留）；`beginRecv` / `handleFolder` 落盘后按实际路径名记消息，气泡名与「已保存到 …」始终一致 |
 | `SaveXfer` / `DropXfer` / `XferByID` / `Xfers` / `XferIDs` | `transfers` 表的增删查（见 [xfer.go](#xfergo--传输任务表断点续传)） |
 | `Settings` / `SaveSettings` | `settings` 表单行读写 |
-| `DownloadsDir` / `BaseDir` / `Close` | 目录路径 / 关闭数据库（WAL checkpoint） |
+| `DownloadsDir` / `BaseDir` / `Close` | 下载目录（Windows 为 exe 同级 `downloads/`）/ 结构化数据目录（Windows 为 exe 同级 `BirdNetData/`）/ 关闭数据库（WAL checkpoint） |
 
 ### legacy.go —— 旧 JSON 数据迁移
 

@@ -3,6 +3,8 @@ package main
 import (
 	"fmt"
 	"log"
+	"os"
+	"path/filepath"
 	"runtime"
 	"sort"
 	"strconv"
@@ -392,7 +394,16 @@ func run() {
 			a.win = mygo.NewWindow(opts)
 			return
 		}
-		hub, err := chat.NewHub(dir)
+		var downloads string
+		if runtime.GOOS == "windows" {
+			if exe, err := os.Executable(); err == nil {
+				if real, err := filepath.EvalSymlinks(exe); err == nil {
+					exe = real
+				}
+				downloads = filepath.Join(filepath.Dir(exe), "downloads")
+			}
+		}
+		hub, err := chat.NewHub(dir, downloads)
 		if err != nil {
 			a.startupErr = fmt.Sprintf("初始化失败：%v", err)
 			log.Printf("初始化失败: %v", err)

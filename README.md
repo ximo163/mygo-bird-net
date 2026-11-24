@@ -19,7 +19,7 @@ UI 标准遵循官方 [mygo-music](https://github.com/egoist/mygo) 示例实践�
 - **二维码配对**：二维码内含本机全部局域网 IP，扫码端逐个尝试可达地址
 - **固定端口 + 自动重连**：监听端口持久化，占用时弹框让你指定、不再静默换随机；换端口会主动通知好友更新地址（好友自动信任）。好友下线再上线自动恢复会话，无需重新扫码
 - **未读计数 + 已读回执**：侧栏联系人显示未读徽章（打开会话清零，重启保留）；发出的消息单对钩=已发送、双对钩=对方已读
-- **聊天记录本地留存**：单文件 SQLite（WAL，事务化 + 索引分页），PC 存 `%APPDATA%\BirdNet`、Android 存应用专属目录；重建 `build/` 不再丢数据；旧 JSON 记录首次启动自动导入归档，PID 锁阻止两个实例写同一份数据
+- **聊天记录本地留存**：单文件 SQLite（WAL，事务化 + 索引分页）；Windows 的身份与数据库放在 exe 同级 `BirdNetData/`、下载文件放在 exe 同级 `downloads/`（用户硬性规则，禁止使用 `%APPDATA%`），Android 存应用专属目录；旧 JSON 记录首次启动自动导入归档，PID 锁阻止两个实例写同一份数据
 - **随机默认设备名**：首次运行生成 LocalSend 风格名字（如 `Swift-Falcon-37`），开箱即互相区分；改名自动同步给好友，本机还可给好友设备注
 
 ## 安全模型
@@ -61,7 +61,7 @@ UI 标准遵循官方 [mygo-music](https://github.com/egoist/mygo) 示例实践�
 mygo-bird-net/
 ├── main.go                  # 薄入口
 ├── app.go                   # application 状态容器、生命周期、Hub 事件接线
-├── data_dir.go              # 稳定数据目录、旧数据白名单搬迁
+├── data_dir.go              # Windows exe 同级 BirdNetData（硬性规则）、Android 应用专属目录
 ├── instance*.go             # 单实例 PID 锁（跨平台进程存活检测）
 ├── actions.go               # 动作：连接/扫码/二维码/发文件/防火墙命令/定位文件
 ├── ui_main.go               # 根视图（移动端切换/桌面端布局）+ 侧栏
@@ -72,7 +72,7 @@ mygo-bird-net/
 ├── main_test.go 等          # 视图测试（ui.NewTester headless）
 ├── mygo.json                # 应用配置：名称/标识/图标/Android 权限
 ├── icon/icon.png            # 应用图标（1024×1024）
-├── build/                   # mygo 构建产物（测试阶段直接在此目录使用 exe；数据已不在此处）
+├── build/                   # mygo 构建产物（重建会清空；需保留数据时先把 exe 复制到长期使用目录）
 └── internal/
     ├── identity/identity.go # ed25519 密钥、自签证书、指纹、设备名
     ├── proto/proto.go       # 传输帧定义与编解码
@@ -90,8 +90,8 @@ mygo-bird-net/
 
 | 文件 | 职责 |
 |---|---|
-| `app.go` | `application` 结构持有全部状态；`update()` 把 goroutine 事件切回主线程；本机 IP 缓存 + 后台 10s 刷新；启动时取稳定数据目录并加单实例锁，失败时显示错误面板 |
-| `data_dir.go` / `instance*.go` | 数据目录固定为 `%APPDATA%\BirdNet`（Windows）/ 应用专属目录（Android），按白名单搬迁旧数据；PID 锁阻止两个实例写同一份 `birdnet.db` |
+| `app.go` | `application` 结构持有全部状态；`update()` 把 goroutine 事件切回主线程；本机 IP 缓存 + 后台 10s 刷新；启动时取 `BirdNetData/` 并指定 exe 同级 `downloads/`、加单实例锁，失败时显示错误面板 |
+| `data_dir.go` / `instance*.go` | Windows 身份/数据库/锁必须是 exe 同级 `BirdNetData/`，下载为 exe 同级 `downloads/`（用户硬性规则，禁止 `%APPDATA%`）；Android 使用应用专属目录；PID 锁阻止两个实例写同一份 `birdnet.db` |
 | `actions.go` | 用户动作的实现：`connectAddrs`（多地址依次尝试，等待同意期间弹窗可取消）、`scanQR`（相机拍照 → gozxing 解码）、`showMyQR`/`regenQR`（按勾选 IP 集合生成二维码）、`sendFile`/`sendFolder`/`sendDropped`/`sendPaths`（发送入口，文件夹按原结构发送）、`revealPath`（`explorer /select` 定位）、`firewallCommand`（UAC 提权放行命令） |
 | `ui_main.go` | 根视图 `view()`：移动端侧栏/聊天互斥 + 滑动过渡；桌面端侧栏 + 聊天双栏；toast 分发 |
 | `ui_chat.go` | `chatPane`：头部（在线状态/TLS 标识）、消息列表、传输进度条、输入区；`msgRow` 气泡（发出=强调色/收到=灰底，`Selectable` 可复制，新消息入场动画，文件旁定位按钮）；消息区是**拖放投放目标**（悬停高亮 + 提示条，松开发送） |
@@ -168,19 +168,21 @@ A 弹「连接请求」（已是好友则自动同意）→ 同意 → 双向 he
 ## 数据存储
 
 ```
-%APPDATA%\BirdNet\            # Windows；Android 为应用专属目录
-├── identity.json             # 本机身份（私钥 + 设备名，仍由 internal/identity 直接管理）
-├── birdnet.db                # 主数据库（WAL 模式）
-├── birdnet.db-wal / -shm     # 运行时 WAL 日志与共享内存索引
-├── instance.lock             # 单实例 PID 锁（退出删除）
-├── downloads/                # 收到的文件 / 文件夹
-└── legacy-backup/            # 旧 JSON 数据导入后归档（可选）
+<Windows exe 所在目录>\       # 用户硬性要求；Android 为应用专属目录
+├── BirdNet.exe
+├── BirdNetData/
+│   ├── identity.json         # 本机身份（私钥 + 设备名，仍由 internal/identity 直接管理）
+│   ├── birdnet.db            # 主数据库（WAL 模式）
+│   ├── birdnet.db-wal / -shm # 运行时 WAL 日志与共享内存索引
+│   ├── instance.lock         # 单实例 PID 锁（退出删除）
+│   └── legacy-backup/        # 旧 JSON 数据导入后归档（可选）
+└── downloads/                # 收到的文件 / 文件夹
 ```
 
-- **PC**：`%APPDATA%\BirdNet`（`os.UserConfigDir()`），**不再跟 exe 走**，`go tool mygo build` 重建不会丢数据
+- **Windows**：身份/数据库/锁必须放在 exe 同级 `BirdNetData/`，下载放在 exe 同级 `downloads/`；**禁止改为 `%APPDATA%` 或其他位置**。`go tool mygo build` 会清空 `build/windows-amd64/`，需要保留数据时先把 exe 复制到长期使用目录再运行
 - **Android**：应用专属目录（`getExternalFilesDir`）
 
-> ⚠️ 不要把数据目录放进网盘同步盘（OneDrive / 坚果云）或网络共享盘：WAL 依赖本地文件锁与 `-shm`，同步客户端可能只复制 `.db` 而忽略 `-wal` 导致库损坏。备份请用 SQLite 的 `.backup` / `VACUUM INTO`。
+> ⚠️ 不要把数据目录放进网盘同步盘（OneDrive / 坚果云）或网络共享盘：WAL 依赖本地文件锁与 `-shm`，同步客户端可能只复制 `.db` 而忽略 `-wal` 导致库损坏。备份请用 SQLite 的 `.backup` / `VACUUM INTO`。目录位置仍按用户选择执行，只提示风险，不自动搬迁。
 > 同一数据目录有单实例锁，不能同时启动两个实例。
 
 ## 构建与运行

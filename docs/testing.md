@@ -47,9 +47,8 @@
 | `TestStoreConcurrentReadWrite` | 8 个写 goroutine + 4 个读 goroutine 并发，不丢消息、不报 `database is locked` |
 | `TestStoreWALMode` | 库确实运行在 WAL 模式，全新安装也写入 `legacy_migrated` 标记 |
 | `TestStoreXferCRUD` | 传输任务表增删改查、按方向/对端筛选 |
-| `TestMigrateLegacyData` | 按白名单把旧 exe 目录的数据搬到稳定目录，exe 等构建产物不被复制、原目录保留 |
-| `TestMigrateLegacyDataSkipsStableTarget` | 目标已有 `birdnet.db` / `identity.json` 时不再搬迁（幂等） |
-| `TestLegacyDataSourcesExcludesBase` | 旧数据源列表不含新目录本身，避免自我复制 |
+| `TestDataDirUsesExecutableDirectory` | Windows 数据目录必须等于 exe 同级 `BirdNetData/`，禁止回退到 `%APPDATA%` 或跟随工作目录 |
+| `TestStoreWindowsDownloadsDir` | Windows 下载目录独立于 `BirdNetData/`，确认使用传入的 exe 同级 `downloads/` |
 | `TestAcquireInstanceLock` / `TestAcquireInstanceLockStale` | 第二个实例被 PID 锁拒绝；陈旧锁（进程已不存在）自动清理后可启动 |
 | `TestStartupErrorView` | 启动失败（锁冲突 / 库打不开）时窗口内显示原因，不白屏、不静默退出 |
 

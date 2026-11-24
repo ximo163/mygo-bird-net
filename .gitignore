@@ -13,7 +13,7 @@ build/
 .mygo/
 mygo_windows_*.syso
 
-# 运行时本地数据（正式运行在 %APPDATA%\BirdNet；开发调试时可能落在项目根目录）
+# 运行时本地数据（Windows 身份/数据库在 exe 同级 BirdNetData，下载在 exe 同级 downloads；禁止 %APPDATA%）
 history/
 downloads/
 legacy-backup/

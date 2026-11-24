@@ -108,6 +108,27 @@
 
 ---
 
+## 规则四：Windows 数据必须围绕 exe 放在固定目录
+
+> **这是用户的硬性要求，任何改动都不得违背。**
+
+- Windows 下，正在运行的 exe 所在目录固定采用以下布局：
+
+  ```text
+  <exe 所在目录>/
+  ├── BirdNet.exe
+  ├── BirdNetData/       # identity.json、birdnet.db（含 WAL / SHM）、instance.lock
+  └── downloads/         # 接收的文件 / 文件夹
+  ```
+
+- 身份、数据库和锁文件必须放在 exe 同级的 `BirdNetData/`；下载文件必须继续放在 exe 同级的 `downloads/`，不得收进 `BirdNetData/`。
+- **禁止**把 Windows 数据目录改为 `%APPDATA%\BirdNet`、`os.UserConfigDir()` 或任何偏离上述布局的位置；也不得自动搬迁到这些位置。
+- Android 仍使用应用专属目录。
+- `go tool mygo build` 会清空 `build/windows-amd64/`；需要保留聊天数据时，先把 `BirdNet.exe` 复制到准备长期使用的目录，再运行，数据会按上述布局落在该 exe 旁边。
+- 不得以“重建会丢数据”“WAL 不适合网盘”等理由推翻本规则；若 exe 放在网盘同步目录，必须提示风险，但目录位置仍由用户决定。
+
+---
+
 ## 交付自检清单
 
 每次功能改动交付前逐项确认：
@@ -117,5 +138,6 @@
 - [ ] `gofmt` 已执行，`go test ./...` 通过，`go vet ./...` 无输出
 - [ ] 已按规则三自动提交，`git status --short` 为空，回复中给出提交哈希
 - [ ] 需要发布时，用 `go tool mygo build`（或 `build.cmd`）重建 `build/windows-amd64/` 产物并校验 GUI 子系统
+- [ ] Windows 已确认身份/数据库/锁位于 exe 同级 `BirdNetData/`、下载位于 exe 同级 `downloads/`，未使用或迁移到 `%APPDATA%`
 
-> 测试阶段约定：直接在 `build/windows-amd64/` 里使用 exe，不复制到代码根目录；重建会清空该目录，但聊天数据已存放在 `%APPDATA%\BirdNet`，**不会丢失**。同一数据目录有单实例锁，别同时启动两个实例。
+> 测试阶段构建产物位于 `build/windows-amd64/`。Windows 数据必须放在 exe 同级目录，而重建会清空该构建目录；若要保留数据，先把 `BirdNet.exe` 复制到准备长期使用的目录再运行，**不要覆盖正在运行或已保存数据的 exe**。同一数据目录有单实例锁，别同时启动两个实例。

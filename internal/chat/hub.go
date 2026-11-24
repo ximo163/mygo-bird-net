@@ -145,14 +145,15 @@ func (h *Hub) outboundCanceled() bool {
 
 var errCanceled = errors.New("已取消连接")
 
-// NewHub 创建枢纽。dataDir 是数据目录；设备名来自身份文件
-// （首次运行随机生成，之后可在设置里修改）。
-func NewHub(dataDir string) (*Hub, error) {
+// NewHub 创建枢纽。dataDir 是身份、数据库与锁文件的数据目录；设备名来自身份文件
+// （首次运行随机生成，之后可在设置里修改）。Windows 可传 downloadsDir 指定 exe 同级
+// downloads/；不传时默认放在 dataDir/downloads（测试与非 Windows 平台的行为）。
+func NewHub(dataDir string, windowsDownloads ...string) (*Hub, error) {
 	id, err := identity.Load(dataDir)
 	if err != nil {
 		return nil, fmt.Errorf("加载身份失败: %w", err)
 	}
-	store, err := NewStore(dataDir)
+	store, err := NewStore(dataDir, windowsDownloads...)
 	if err != nil {
 		return nil, err
 	}

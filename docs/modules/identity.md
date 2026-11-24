@@ -63,5 +63,5 @@ tls.Config{
 ## 安全边界说明
 
 - 所有帧（text/file/rename/ping/bye/hello）都走 `tls.Conn` 写出——**没有明文通道**
-- 身份文件是设备唯一凭证：泄露 = 冒充。文件在稳定数据目录（Windows 为 `%APPDATA%\BirdNet`，见[数据存储](../storage.md)），不再随 exe 走，重建 `build/` 不会丢
+- 身份文件是设备唯一凭证：泄露 = 冒充。Windows 下必须放在正在运行的 exe 同级 `BirdNetData/identity.json`（用户硬性规则，见[数据存储](../storage.md)）；Android 放在应用专属目录。构建会清空输出目录，需保留身份时先把 exe 复制到长期使用目录再运行
 - 指纹变化（重装/身份文件丢失重建）会让对端视为新设备，需重新同意或扫码配对——这是**特性不是缺陷**
