@@ -12,6 +12,9 @@ type Frame struct {
     FP       string `json:"fp,omitempty"`        // hello: 本机指纹
     Platform string `json:"platform,omitempty"`  // hello: GOOS
     Port     int    `json:"port,omitempty"`      // hello / addr: 本机监听端口（重连 + 地址变更通知）
+    ProtocolVersion int `json:"protocolVersion,omitempty"` // 当前为 2
+    Suite string `json:"suite,omitempty"` // 固定 BN-X25519-AESGCM-1
+    Reason string `json:"reason,omitempty"` // bye / reject 原因
     Text     string `json:"text,omitempty"`      // text: 消息内容
     IDs      []string `json:"ids,omitempty"`    // read: 已读的消息 ID 列表
     FileName string `json:"fileName,omitempty"`  // file-offer: 文件名
@@ -38,7 +41,7 @@ type Frame struct {
 
 | Type | 方向 | 含义 | 关键字段 |
 |---|---|---|---|
-| `hello` | 双向 | 握手自报家门（同意后双向各发一次） | Name / FP / Platform / Port |
+| `hello` | 双向 | 握手自报家门（同意后双向各发一次） | Name / FP / Platform / Port / ProtocolVersion / Suite |
 | `addr` | → 对端 | 本机端口变了，对方用连接 IP + Port 更新通讯录地址（好友自动信任） | Port |
 | `rename` | → 对端 | 本机改了设备名，对方更新联系人 Name（不动备注） | Name |
 | `text` | → 对端 | 文本消息（带 ID，回执按它对账） | ID / Text |
@@ -56,6 +59,8 @@ type Frame struct {
 | `ping` | → 对端 | 30s 保活（90s 无帧判离线） | — |
 
 ## 限制
+
+当前协议版本 `2`，固定套件 `BN-X25519-AESGCM-1`。不支持的版本/套件必须关闭连接，不静默降级。
 
 | 项 | 值 |
 |---|---|

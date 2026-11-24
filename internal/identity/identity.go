@@ -123,11 +123,37 @@ func newIdentity(priv ed25519.PrivateKey) (*Identity, error) {
 	return &Identity{priv: priv, cert: cert, Fingerprint: fp}, nil
 }
 
+// FingerprintOfCert 从已验证的对端证书计算设备指纹。
+func FingerprintOfCert(cert *x509.Certificate) (string, error) {
+	if cert == nil {
+		return "", errors.New("对端没有提供证书")
+	}
+	pub, ok := cert.PublicKey.(ed25519.PublicKey)
+	if !ok {
+		return "", errors.New("对端证书不是 ed25519")
+	}
+	sum := sha256.Sum256(pub)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+// FingerprintOfTLS 从 TLS 连接状态提取已验证叶证书的设备指纹。
+func FingerprintOfTLS(state tls.ConnectionState) (string, error) {
+	if len(state.PeerCertificates) == 0 {
+		return "", errors.New("对端没有提供证书")
+	}
+	return FingerprintOfCert(state.PeerCertificates[0])
+}
+
 // TLSConfig 返回用于连接的 TLS 配置。跳过系统证书校验，
 // 改由上层用指纹校验对端（expectFP 非空时必须匹配）。
 func (id *Identity) TLSConfig(expectFP string, isServer bool) *tls.Config {
+	clientAuth := tls.NoClientCert
+	if isServer {
+		clientAuth = tls.RequireAnyClientCert
+	}
 	return &tls.Config{
 		Certificates:       []tls.Certificate{id.cert},
+		ClientAuth:         clientAuth,
 		InsecureSkipVerify: true, // 由指纹校验代替
 		MinVersion:         tls.VersionTLS12,
 		VerifyPeerCertificate: func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
@@ -138,14 +164,16 @@ func (id *Identity) TLSConfig(expectFP string, isServer bool) *tls.Config {
 			if err != nil {
 				return fmt.Errorf("对端证书解析失败: %w", err)
 			}
-			derPub, ok := cert.PublicKey.(ed25519.PublicKey)
-			if !ok {
-				return errors.New("对端证书不是 ed25519")
+			now := time.Now()
+			if now.Before(cert.NotBefore) || now.After(cert.NotAfter) {
+				return errors.New("对端证书不在有效期内")
 			}
-			sum := sha256.Sum256(derPub)
-			peerFP := hex.EncodeToString(sum[:])
+			peerFP, err := FingerprintOfCert(cert)
+			if err != nil {
+				return err
+			}
 			if expectFP != "" && peerFP != expectFP {
-				return fmt.Errorf("对端指纹不匹配：期望 %s，实际 %s（可能遭遇中间人）", expectFP[:12], peerFP[:12])
+				return fmt.Errorf("对端指纹不匹配：期望 %s，实际 %s（可能遭遇中间人）", Short(expectFP), Short(peerFP))
 			}
 			return nil
 		},

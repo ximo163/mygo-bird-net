@@ -11,6 +11,12 @@ import (
 	"io"
 )
 
+// 当前协议版本与固定密码套件。只支持 v2，不降级到明文业务帧。
+const (
+	ProtocolVersion = 2
+	CipherSuite     = "BN-X25519-AESGCM-1"
+)
+
 // 帧类型。
 const (
 	TypeHello       = "hello"        // 握手：自报身份
@@ -47,10 +53,13 @@ type Frame struct {
 	Port     int      `json:"port,omitempty"`     // hello：对方的监听端口（断线重连用）
 	Text     string   `json:"text,omitempty"`
 	IDs      []string `json:"ids,omitempty"` // read: 已读的消息 ID 列表
-	FileName string   `json:"fileName,omitempty"`
-	FileSize int64    `json:"fileSize,omitempty"`
-	Data     []byte   `json:"data,omitempty"`
-	Seq      int      `json:"seq,omitempty"`
+
+	ProtocolVersion int    `json:"protocolVersion,omitempty"`
+	Suite           string `json:"suite,omitempty"`
+	FileName        string `json:"fileName,omitempty"`
+	FileSize        int64  `json:"fileSize,omitempty"`
+	Data            []byte `json:"data,omitempty"`
+	Seq             int    `json:"seq,omitempty"`
 
 	// 文件夹传输（TypeFolder/TypeFileOffer）：
 	FolderID     string `json:"folderId,omitempty"`     // 一次文件夹传输的批次 ID
@@ -64,7 +73,7 @@ type Frame struct {
 	Mode   string   `json:"mode,omitempty"`   // probe: overwrite / resume（接收方的同名策略）
 	Offset int64    `json:"offset,omitempty"` // probe: 对端已有文件长度；resume: 续传起点
 	Hash   string   `json:"hash,omitempty"`   // probe: 对端已有文件的 sha256（hex）
-	Reason string   `json:"reason,omitempty"` // reject: 原因（如空间不足）
+	Reason string   `json:"reason,omitempty"` // reject / bye: 原因（如空间不足）
 	Xfers  []string `json:"xfers,omitempty"`  // xfer(state)：本机未接收完的传输任务 ID
 }
 

@@ -331,11 +331,38 @@ type inbound struct {
 	hello *proto.Frame
 }
 
+// helloFrame 构造带协议版本的本机握手帧。
+func (h *Hub) helloFrame() *proto.Frame {
+	return &proto.Frame{
+		Type:            proto.TypeHello,
+		Name:            h.Name(),
+		FP:              h.id.Fingerprint,
+		Platform:        h.platform,
+		Port:            h.Listening(),
+		ProtocolVersion: proto.ProtocolVersion,
+		Suite:           proto.CipherSuite,
+	}
+}
+
+func supportedHello(f *proto.Frame) bool {
+	return f.ProtocolVersion == proto.ProtocolVersion && f.Suite == proto.CipherSuite
+}
+
+// verifiedPeerFP 只从 TLS 已验证的叶证书取指纹，绝不信任 hello 自报值。
+func verifiedPeerFP(state tls.ConnectionState) (string, error) {
+	return identity.FingerprintOfTLS(state)
+}
+
 // acceptInbound 完成 TLS 握手并读取对方 hello，然后等待用户同意。
 func (h *Hub) acceptInbound(raw net.Conn) {
 	tlsConn := tls.Server(raw, h.id.TLSConfig("", true))
 	if err := tlsConn.Handshake(); err != nil {
 		_ = raw.Close()
+		return
+	}
+	peerFP, err := verifiedPeerFP(tlsConn.ConnectionState())
+	if err != nil {
+		_ = tlsConn.Close()
 		return
 	}
 	_ = tlsConn.SetDeadline(time.Now().Add(60 * time.Second))
@@ -345,10 +372,19 @@ func (h *Hub) acceptInbound(raw net.Conn) {
 		_ = tlsConn.Close()
 		return
 	}
+	if !supportedHello(hello) {
+		_ = proto.Write(tlsConn, &proto.Frame{Type: proto.TypeBye, Reason: "对端协议版本不受支持，请升级 BirdNet"})
+		_ = tlsConn.Close()
+		return
+	}
+	if hello.FP != peerFP {
+		_ = tlsConn.Close()
+		return
+	}
 	// 对方是本机自己（扫了自己的二维码等）：回发 bye 明确告知，不弹请求
 	// 也不建联系人。
 	if hello.FP == h.id.Fingerprint {
-		_ = proto.Write(tlsConn, &proto.Frame{Type: proto.TypeBye})
+		_ = proto.Write(tlsConn, &proto.Frame{Type: proto.TypeBye, Reason: "不能添加自己", FP: h.id.Fingerprint})
 		_ = tlsConn.Close()
 		return
 	}
@@ -400,7 +436,7 @@ func (h *Hub) Respond(id string, allow bool) error {
 	s := newSession(h, req.tls, req.hello.FP, req.hello.Name)
 	s.r = bufio.NewReaderSize(req.tls, 1<<16)
 	// 回发自己的 hello，完成双向握手（带上监听端口，方便对方日后重连）。
-	me := &proto.Frame{Type: proto.TypeHello, Name: h.Name(), FP: h.id.Fingerprint, Platform: h.platform, Port: h.Listening()}
+	me := h.helloFrame()
 	if err := s.write(me); err != nil {
 		_ = req.tls.Close()
 		return err
@@ -473,7 +509,7 @@ func (h *Hub) connect(addr string, expectFP string, consentTimeout time.Duration
 		return Contact{}, fmt.Errorf("加密握手失败: %w", err)
 	}
 	// 发送自己的 hello，再读对方的。
-	me := &proto.Frame{Type: proto.TypeHello, Name: h.Name(), FP: h.id.Fingerprint, Platform: h.platform, Port: h.Listening()}
+	me := h.helloFrame()
 	if err := proto.Write(tlsConn, me); err != nil {
 		_ = tlsConn.Close()
 		if canceled() {
@@ -498,13 +534,33 @@ func (h *Hub) connect(addr string, expectFP string, consentTimeout time.Duration
 	}
 	_ = tlsConn.SetDeadline(time.Time{})
 	// 连到了自己（IP 是本机）：对方会回发 bye。
-	if hello.Type == proto.TypeBye || hello.FP == h.id.Fingerprint {
+	if hello.Type == proto.TypeBye {
+		_ = tlsConn.Close()
+		peerFP, _ := verifiedPeerFP(tlsConn.ConnectionState())
+		if hello.Reason != "" && hello.FP != peerFP {
+			return Contact{}, errors.New("对端断开原因与证书身份不一致")
+		}
+		if hello.Reason != "" {
+			return Contact{}, errors.New(hello.Reason)
+		}
+		return Contact{}, errors.New("对方已拒绝连接")
+	}
+	if hello.FP == h.id.Fingerprint {
 		_ = tlsConn.Close()
 		return Contact{}, errors.New("不能添加自己")
 	}
 	if hello.Type != proto.TypeHello || hello.FP == "" {
 		_ = tlsConn.Close()
 		return Contact{}, errors.New("对方不是 BirdNet 或版本过旧")
+	}
+	if !supportedHello(hello) {
+		_ = tlsConn.Close()
+		return Contact{}, errors.New("对端协议版本不受支持，请升级 BirdNet")
+	}
+	peerFP, err := verifiedPeerFP(tlsConn.ConnectionState())
+	if err != nil || hello.FP != peerFP {
+		_ = tlsConn.Close()
+		return Contact{}, errors.New("对端 hello 指纹与 TLS 证书不一致")
 	}
 
 	s := newSession(h, tlsConn, hello.FP, hello.Name)

@@ -35,6 +35,9 @@
 | `TestRandomDeviceName` | 随机名不重复、重开不变、改名持久化 |
 | `TestContactPersistence` | Store 重开后联系人仍在（注意用假指纹，真指纹会被自连清理） |
 | 协议帧往返 | Frame Read/Write 往返一致 |
+| TLS 双向认证 | `internal/identity`：服务端要求客户端证书、指纹钉扎、过期证书拒绝、无证书客户端拒绝 |
+| TLS 身份绑定 | `TestInboundRejectsForgedHelloFingerprint`：伪造 `hello.FP` 被关闭且不写联系人 |
+| 协议拒绝 | `TestInboundRejectsUnsupportedProtocol`：旧版本/套件收到带原因的 `bye` |
 
 测试辅助：`newTestHub(t)` 在临时目录建自动同意的 Hub；`waitFor` 轮询条件。
 
