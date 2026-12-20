@@ -30,7 +30,13 @@ USER root
 # 满足且在架。不能钉 17：基础镜像的 Debian 是 trixie（13），openjdk-17 已
 # 下架、只剩 21/25（2026-12-20 首跑实证：E: Unable to locate package
 # openjdk-17-jdk-headless）。
-RUN apt-get update && apt-get install -y --no-install-recommends \
+# apt 源先切回官方：基础镜像构建时把 deb.debian.org 换成了 aliyun 镜像
+# （deploy/agent/Dockerfile 的 APT_MIRROR 机制），VPS 实测 aliyun 只有
+# ~190KB/s——127MB 的 JDK 光下载就要 11 分钟（2026-12-20 run 3 实证，构建
+# 层被拖长到与残留 build 并发相撞）。所有者指示走官方源；还原按烙入时的
+# 同一变换原路做（host 换回，路径不动）。
+RUN sed -i 's#https://mirrors.aliyun.com#https://deb.debian.org#g' /etc/apt/sources.list.d/debian.sources \
+    && apt-get update && apt-get install -y --no-install-recommends \
       openjdk-21-jdk-headless \
     && rm -rf /var/lib/apt/lists/*
 ENV JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64
