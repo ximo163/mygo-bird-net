@@ -1,6 +1,6 @@
 # ximo163/mygo-bird-net 的起步流水线（stack: go），由 ./dev.sh init-repo 生成，
 # 2026-12-20 按仓核对：base 改 master（本仓默认分支）、开 PR 阶段一律 ci: local
-# （私有仓）、各 TODO 按仓填写后提交。
+# （私有仓）、所有占位按仓填写完毕。
 # 刻意只有 implement 和 review 两个阶段：目标是第一个小 issue 能自己走完、
 # 开出 PR。不要一上来就抄一份五阶段的流水线——出了问题查不出是哪一段的。
 # 字段说明见编排器文档 docs/pipeline/。
