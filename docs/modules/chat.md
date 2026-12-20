@@ -19,27 +19,43 @@ BirdNet 的业务核心：`Hub` 管连接与会话，`Store` 管持久化。本�
 | `Listen(port)` | 监听并返回实际端口；`port=0` 为随机端口。占用时返回错误（由应用层弹框协商，不静默换随机） |
 | `Relisten(port)` | 换端口：先在**新端口监听成功**再关旧监听；失败时旧监听不变。返回实际端口 |
 | `StopListen()` / `Listening()` | 停止监听 / 当前监听端口 |
-| `Connect(addr, expectFP)` | 出站连接：TCP 拨号 10s 超时 → TLS 握手（`expectFP` 非空时钉扎校验指纹）→ 发 hello → 等对方同意（**无超时**）→ 建会话。读到的 hello 除版本/套件校验外，还要求 `hello.FP == TLS 已验证证书指纹`——出站方向同样绑定；会话 key、联系人身份只用证书派生 FP，不接受自报字符串 |
+| `Connect(addr, expectFP)` | 出站连接：TCP 拨号 10s 超时 → TLS 握手（`expectFP` 非空时钉扎校验指纹）→ 发 hello（携带签名的应用层密钥材料）→ 等对方同意（**无超时**）→ 校验对方 hello 与密钥材料 → **X25519 密钥协商 + 双向 key-confirm**（`establishInitiator`，15s 时限）→ 建会话。读到的 hello 除版本/套件校验外，还要求 `hello.FP == TLS 已验证证书指纹`——出站方向同样绑定；会话 key、联系人身份只用证书派生 FP，不接受自报字符串。密钥协商失败即断连，不建会话、不存联系人、不降级明文 |
 | `CancelConnect()` | 取消进行中的出站连接（关闭拨号连接，Connect 返回 `errCanceled`） |
 
 ### 同意流程
 
 入站连接（`acceptInbound`）：
 
-1. TLS 握手（服务端强制客户端证书）→ 读对方 hello（`FP`/`Name`）；版本/套件不符回带原因的 `bye`；`hello.FP` 必须等于 TLS 已验证叶证书派生的指纹，不符直接断开——**身份只认证书派生 FP**，PairRequest、会话 key、联系人全用它
+1. TLS 握手（服务端强制客户端证书）→ 读对方 hello（`FP`/`Name` + 签名的应用层密钥材料 `Hello`）；版本/套件不符回带原因的 `bye`；`hello.FP` 必须等于 TLS 已验证叶证书派生的指纹，不符直接断开——**身份只认证书派生 FP**，PairRequest、会话 key、联系人全用它。密钥材料同时验签（Ed25519 签名覆盖 bundle+nonce，验签公钥取自 TLS 证书），签名无效或 bundle 指纹与证书不符同样断开
 2. **自连拒绝**：对端证书 FP == 本机指纹 → 回发 `bye` 帧后关闭（直接关闭只会让对端报「没有完成握手」，所以显式发 bye）
 3. **已是好友**：通讯录已有该指纹 → 自动同意，直接建会话（不弹窗，联系人上线状态即时更新）
 4. 否则注册 pending → 回调 `OnPairRequest`（界面弹窗，无超时可等待）
 
 `Respond(id, allow)` 答复：
 
-- 同意：回发 hello + **保存联系人**（保证双方列表一致）→ 建会话；顺序必须是先放 pending 再答复
+- 同意：回发 hello（带本机签名密钥材料）→ **X25519 密钥协商 + 双向 key-confirm**（`establishResponder`，15s 时限，失败即断连且会话不入册）→ **保存联系人**（保证双方列表一致）→ 建会话；顺序必须是先放 pending 再答复
 - 拒绝：发 `bye` 后关闭
+
+### 应用层密钥协商与密文边界
+
+hello 互认之后、业务帧启动之前，会话必须完成 X25519 密钥协商与双向 key-confirm——**这是建会话的前置条件，失败即断连，不降级明文**（信封结构与算法见 [internal/cryptoenvelope](cryptoenvelope.md) 与[协议与流程](../protocol.md)「应用层密文信封」节）：
+
+- `establishInitiator`（出站）/ `establishResponder`（入站）：发起方发 `key-init`（32 字节 fresh ephemeral），双方各自算三个 DH、以 transcript 派生双向独立会话密钥与 sid，随后**双向 key-confirm**——各自用发送方向密钥密封常量消息、校验对端确认。两侧都是先写后读，无顺序死锁
+- **协商时限 15 秒**（`keyExchangeTimeout`，测试可替换缩短，同 `diskFree` 先例）：对端不发或拖延确认不能让用户同意后的会话永久挂起，超时按确认失败断开
+- key-confirm 校验失败、协商超时、密钥材料无效——一律断连：**会话不入册、联系人不落库**，不留下「在线但实际已死」的僵死会话（readLoop 尚未启动，没人清理它）。出站方向 `Connect` 直接把错误返回给调用方
+- 入站侧沿用 `acceptInbound` 读 hello 的同一个 reader 进会话：对端流水化发来的 `key-init` 可能已缓冲在里面，新建 reader 会丢掉这些字节、协商永远等不到
+- **联系人在 `registerSession`/`start` 之前落库**：会话一启动 readLoop 就可能处理对端的 `addr`/`rename` 帧，它们只更新已在通讯录的记录——联系人还没落库时收到的更新会被静默丢弃
+
+建会话之后，线上进入**密文边界**：
+
+- `session.write()` 是**一切业务帧的唯一出口**（文本/文件/文件夹/续传/改名/addr/已读回执/ping/xfer/bye 全部在内）：统一 `SealSession` 密封成 `envelope` 帧写出——会话密钥未建立时直接报错，不存在明文旁路；只有握手阶段的 `hello`/`key-init`/`key-confirm` 走 `writeClear` 明文帧
+- `readLoop` 是**一切输入的唯一入口**：只接受 `envelope` 帧——握手后收到任何明文业务帧立即断开（fail-closed）；信封经 `OpenSession` 校验版本/模式/sid/严格连续计数器后 AEAD 解开，篡改/重放/乱序/跨会话信封都解不开，同样立即断开、不落库；解出的内层帧若是 `hello`/`key-init`/`key-confirm`/`envelope`（嵌套信封）也视为攻击，断开
+- 因此协议层的 `text`/`file-*`/`folder` 等帧永远不会以明文出现在线上——TLS 退居第二层保护，线上字节里只有信封的 nonce/计数器/密文
 
 ### 会话管理
 
 - 每个对端一个 `session`：读循环（`readLoop`）+ ping 循环（`pingLoop`）+ 写锁；**新连接替换旧连接**（同一联系人只保留最新会话）
-- 在线判定：30s 保活 ping，90s 无帧判离线（`IsOnline` / `OnlineFPs`）
+- 在线判定：30s 保活 ping（经 `write()` 密封在信封内发出），90s 无帧判离线（`IsOnline` / `OnlineFPs`）
 - `Disconnect(fp)` 主动断开
 
 ### 自动重连
@@ -182,10 +198,10 @@ Xfer{ ID, Dir("in"/"out"), Kind("file"/"folder"), Peer, Name, Path, Size, At }
 
 - `Hub.mu` 保护：sessions、pending、accept 状态
 - `Store.mu` **只串行写事务**（SQLite 单写者）；读操作不加锁，靠 WAL 快照与写并发
-- session 写操作全部经 `write()`（互斥锁），读循环独占读端
+- session 写操作全部经 `write()`（互斥锁 + 统一 SealSession 密封，计数器在锁内递增），读循环独占读端
 - 事务里只放几条 SQL，禁止文件/网络 IO 与等用户弹窗；退出走 `Hub.Close()` 关库（见[实现约定](../conventions.md)）
 - 回调（OnMsg 等）在 goroutine 上——**禁止在回调里直接碰 UI**，界面层接线时用 `a.update` 切主线程
 
 ## 测试
 
-`hub_test.go` 是**真实 TLS 回环集成测试**：两个 Hub 在本机互连，覆盖同意流程、取消、改名同步、自动同意、自连拒绝、文件夹打包内容校验、联系人持久化等。见[测试](../testing.md)。
+`hub_test.go` 是**真实 TLS 回环集成测试**：两个 Hub 在本机互连（信封路径下），覆盖同意流程、取消、改名同步、自动同意、自连拒绝、文件夹打包内容校验、联系人持久化等。`envelope_wire_test.go` 是**应用层信封线上集成测试**：手工编写的线上对端走完整握手接入被测 Hub，做抓包面验证（线上只见 envelope、不见业务明文）与篡改/重放/乱序/跨会话/坏 key-confirm 负路径。`tls_security_test.go` 覆盖 TLS 身份绑定与协议版本拒绝。见[测试](../testing.md)。

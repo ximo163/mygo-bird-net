@@ -4,7 +4,7 @@
 
 ## 集成测试（internal/chat/hub_test.go）
 
-**真实 TLS 回环**：在测试进程内起两个 Hub，通过 127.0.0.1 互连——不是 mock，证书、握手、同意、帧编解码全走真实路径。
+**真实 TLS 回环**：在测试进程内起两个 Hub，通过 127.0.0.1 互连——不是 mock，证书、签名 hello、X25519 密钥协商、双向 key-confirm、同意、信封封解与帧编解码全走真实路径（所有业务收发都在 envelope 密封之下完成）。
 
 | 测试 | 覆盖 |
 |---|---|
@@ -43,6 +43,24 @@
 
 测试辅助：`newTestHub(t)` 在临时目录建自动同意的 Hub；`waitFor` 轮询条件。
 
+## 应用层信封线上集成测试（internal/chat/envelope_wire_test.go）
+
+`wirePeer` 是测试内手工编写的「线上对端」：用**真实 TLS + 完整握手**（签名 hello、X25519 key-init、双向 key-confirm）接入被测 Hub——不是 mock，协商路径与被测代码完全对称。它能逐行抓取 Hub 写出的原始线上字节（验证密文边界），也能注入篡改/重放/乱序/跨会话的信封与明文帧（验证 fail-closed）。
+
+| 测试 | 覆盖 |
+|---|---|
+| `TestWireCarriesOnlySealedEnvelopes` | **抓包面验证**（三向互证）：文本 + 单文件（跨多个分块）+ 文件夹（含相对路径）三条链路走完后——①握手后 Hub 写出的每一行都是 envelope 帧；②线上字节不含任何业务明文哨兵（正文/文件名/文件夹名/相对路径）；③信封逐只解开后能恢复出同样的业务字段（证明内容确实在信封内而非丢失） |
+| `TestHubRejectsPlaintextBusinessFrames` | 握手完成后注入明文业务帧 → Hub 立即断开（密文边界 fail-closed），消息不落库 |
+| `TestHubRejectsTamperedEnvelope` | 信封密文翻转一字节 → AEAD 校验失败，断开且不落库 |
+| `TestHubRejectsReplayedEnvelope` | 同一只信封字节原样重发 → 计数器不连续断开；重放不重复落库（全库恰好 1 条） |
+| `TestHubRejectsOutOfOrderEnvelope` | 扣下 seq 0 直发 seq 1 → 计数器空洞，断开，乱序消息不落库 |
+| `TestHubRejectsCrossSessionEnvelope` | 同一身份重连（新握手、新密钥、新 sid）后重放上一会话的信封 → sid 不匹配断开、不落库；并断言两次握手 sid 必不同（双方 nonce 都进 transcript） |
+| `TestHubRejectsBadKeyConfirmInbound` | 入站方向：hello 与 key-init 合法、key-confirm 是垃圾 → 确认失败即断连，会话不入册、联系人不落库 |
+| `TestHubRejectsBadKeyConfirmOutbound` | 出站方向：rogue 服务端 TLS 证书合法、密钥材料真实、key-confirm 是垃圾 → Connect 报「密钥确认」错误，不建会话、不存联系人 |
+| `TestKeyExchangeHasDeadline` | key-init 后对端沉默不再发 key-confirm：协商时限内 Hub 必须主动断开（测试把 `keyExchangeTimeout` 缩短到 1.5s，同 `diskFree` 替换先例）；无时限则连接永久挂起 |
+
+负测试统一的双重断言：**连接断开**（`expectClosed`：读最终以 EOF/对端重置收尾，超时未断即失败）+ **数据不落库/会话不入册**。
+
 ## 身份与应用层加密（internal/identity、internal/cryptoenvelope）
 
 | 测试 | 覆盖 |
@@ -54,6 +72,7 @@
 | `TestSessionHelloAndBundleRejectWrongIdentity` | 签名握手：错误证书拒绝 hello、正确证书接受；篡改 deviceId / 错误身份的 bundle 拒绝 |
 | `TestSessionHandshakeAndBidirectionalEnvelope`（cryptoenvelope） | X25519 握手 + AES-GCM 信封双向收发 |
 | `TestSessionRejectsTamperReplayAndWrongContext` / `TestKeyConfirmContextBinding` / `TestHelloRejectsTamperAndWrongIdentity` / `TestECIESRoundTripAndNegativeCases` | 密文篡改、重放、错误会话上下文、key-confirm 绑定、hello 篡改与 ECIES 负路径 |
+| `TestKeyConfirmDoesNotReuseTrafficNonce` | nonce 域分离守卫：key-confirm 与首个业务信封都发生在 seq 0、同一方向密钥——判据是 key-confirm 密文绝不能被当作 seq 0 业务信封解开（能解开即同 key 同 nonce 的灾难性 GCM 复用）；同时钉死正常路径不受影响 |
 
 ## 存储层与启动测试（store_test.go / data_dir_test.go）
 
