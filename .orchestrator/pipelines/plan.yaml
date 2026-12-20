@@ -10,6 +10,12 @@
 #   - ready_label: ""  子 issue 建好不打标签，人逐张看过再打 agent:ready
 # 两个键都可以只改其一。字段说明见编排器 docs/guide/planning.md。
 version: 1
+
+# 仓库级容器资源（所有者 2026-12-20 定值 16GB，与 pipeline.yaml 同步——
+# resources 无跨文件继承，各 yml 各自生效）。
+resources:
+  memory_mb: 16384
+
 base: master
 stages:
   - id: plan

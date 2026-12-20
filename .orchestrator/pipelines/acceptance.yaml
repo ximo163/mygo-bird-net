@@ -9,6 +9,12 @@
 # 与 research.yaml 的关系：那份把需求拆开，这份在拆分的另一头收账——
 # 不配这一份，第一个终单会被默认流水线当实现任务接走（又一个 #19）。
 version: 1
+
+# 仓库级容器资源（所有者 2026-12-20 定值 16GB，与 pipeline.yaml 同步——
+# resources 无跨文件继承，各 yml 各自生效）。
+resources:
+  memory_mb: 16384
+
 base: master
 
 stages:

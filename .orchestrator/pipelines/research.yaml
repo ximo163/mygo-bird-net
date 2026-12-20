@@ -5,6 +5,12 @@
 # 与 pipeline:plan 分工：那份是人提的大需求、等人批准；这份是 /new 的零人手流。
 # plan 阶段只读仓库、不改代码、不开 PR，所以这份流水线没有验证门。
 version: 1
+
+# 仓库级容器资源（所有者 2026-12-20 定值 16GB，与 pipeline.yaml 同步——
+# resources 无跨文件继承，各 yml 各自生效）。
+resources:
+  memory_mb: 16384
+
 base: master
 
 stages:

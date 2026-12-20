@@ -5,6 +5,12 @@
 # 只加测试、不改代码：write-tests 的 allowed_paths 在每次尝试提交后就拦住越界的
 # 改动，不用等合并前才发现；已有的测试不许改（append_only）。
 version: 1
+
+# 仓库级容器资源（所有者 2026-12-20 定值 16GB，与 pipeline.yaml 同步——
+# resources 无跨文件继承，各 yml 各自生效）。
+resources:
+  memory_mb: 16384
+
 base: master
 
 # 私有仓（所有者 2026-11-30 定规：私有仓一律不依赖 GitHub CI）：开 PR 的阶段

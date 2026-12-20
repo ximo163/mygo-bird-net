@@ -2,6 +2,12 @@
 # ./dev.sh init-repo 生成）。文档改动没有失败测试可写，所以是一个写手加一个审；
 # 代码改动走 .orchestrator/pipeline.yaml。
 version: 1
+
+# 仓库级容器资源（所有者 2026-12-20 定值 16GB，与 pipeline.yaml 同步——
+# resources 无跨文件继承，各 yml 各自生效）。
+resources:
+  memory_mb: 16384
+
 base: master
 
 # 这份流水线只许改文档：代码和配置都保护起来，只留文档层可写

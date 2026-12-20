@@ -14,6 +14,12 @@ base: master           # 本仓默认分支是 master（git ls-remote --symref �
 # 模型轮次）；agent、review、verify 容器全部跑在它里面。
 agent_dockerfile: agent.Dockerfile
 
+# 仓库级容器资源（所有者 2026-12-20 定值：4GB 不够，拉到 16GB——Android
+# Gradle 构建实测吃满 4GB 上限）。优先级：suite/阶段自己写的 > 本块 >
+# worker 默认 4096。按定规与同仓全部 yml 同步（resources 无跨文件继承）。
+resources:
+  memory_mb: 16384
+
 # agent 不能改的路径。.orchestrator/、.claude/、.mcp.json 永远受保护，不用写。
 protected:
   - .github/            # issue 模板等的改动由人来做

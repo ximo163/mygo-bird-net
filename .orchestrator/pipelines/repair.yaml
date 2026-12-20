@@ -18,6 +18,12 @@
 # 本流水线只是流水线和提示词：诊断提示词不写 FILE-FIX 路由它，它就零效果
 # （惰性无害）——开不开自动诊断是另一笔接线的事。
 version: 1
+
+# 仓库级容器资源（所有者 2026-12-20 定值 16GB，与 pipeline.yaml 同步——
+# resources 无跨文件继承，各 yml 各自生效）。
+resources:
+  memory_mb: 16384
+
 base: master            # 本仓默认分支是 master（git ls-remote --symref 核实）
 
 # 私有仓（所有者 2026-11-30 定规：私有仓一律不依赖 GitHub CI）：开 PR 的阶段
