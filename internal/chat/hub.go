@@ -108,7 +108,9 @@ type Hub struct {
 	// 后台自动重连：对方下线再上线后恢复会话。
 	reconnectMu   sync.Mutex
 	reconnecting  map[string]bool // 正在重连中的指纹，防止同一联系人并发重连
-	reconnectStop chan struct{}   // 非 nil 表示重连循环在运行
+	staleIdentity map[string]bool // 保存地址上出现新身份（指纹不匹配）的指纹：
+	// 停止对其自动重连，等用户重新确认或对方主动来连重建信任
+	reconnectStop chan struct{} // 非 nil 表示重连循环在运行
 
 	// 断点续传：重连后按对方的未完成任务表自动继续发送（见 xfer.go）。
 	resumeMu sync.Mutex
@@ -163,15 +165,16 @@ func NewHub(dataDir string, windowsDownloads ...string) (*Hub, error) {
 		return nil, err
 	}
 	h := &Hub{
-		id:           id,
-		store:        store,
-		name:         id.DeviceName,
-		platform:     runtime.GOOS,
-		sessions:     map[string]*session{},
-		pending:      map[string]*inbound{},
-		reconnecting: map[string]bool{},
-		resuming:     map[string]bool{},
-		acceptDone:   make(chan struct{}),
+		id:            id,
+		store:         store,
+		name:          id.DeviceName,
+		platform:      runtime.GOOS,
+		sessions:      map[string]*session{},
+		pending:       map[string]*inbound{},
+		reconnecting:  map[string]bool{},
+		staleIdentity: map[string]bool{},
+		resuming:      map[string]bool{},
+		acceptDone:    make(chan struct{}),
 	}
 	// 清理历史上自连产生的「自己」联系人（指纹等于本机）。
 	for _, c := range store.ListContacts() {
@@ -329,9 +332,11 @@ func (h *Hub) acceptLoop(ln net.Listener, done chan struct{}) {
 	}
 }
 
-// inbound 是等待用户同意的来路连接。
+// inbound 是等待用户同意的来路连接。fp 来自 TLS 已验证证书，
+// 全程替代 hello 自报的 FP 使用（PairRequest / 会话 key / 联系人）。
 type inbound struct {
 	id    string
+	fp    string
 	tls   *tls.Conn
 	hello *proto.Frame
 	dh    cryptoenvelope.Hello
@@ -414,28 +419,28 @@ func (h *Hub) acceptInbound(raw net.Conn) {
 	}
 	// 对方是本机自己（扫了自己的二维码等）：回发 bye 明确告知，不弹请求
 	// 也不建联系人。
-	if hello.FP == h.id.Fingerprint {
+	if peerFP == h.id.Fingerprint {
 		b := Bye{FP: peerFP, Reason: "不能添加自己"}
 		data, _ := json.Marshal(b)
 		_ = proto.Write(tlsConn, &proto.Frame{Type: proto.TypeBye, Signature: h.id.Sign(data), Bye: data})
 		_ = tlsConn.Close()
 		return
 	}
-	req := &inbound{id: newID(), tls: tlsConn, hello: hello, dh: dh}
+	req := &inbound{id: newID(), fp: peerFP, tls: tlsConn, hello: hello, dh: dh}
 	h.pendMu.Lock()
 	h.pending[req.id] = req
 	h.pendMu.Unlock()
 
 	// 自动同意钩子：测试或自动化场景使用；nil 时走界面同意流程。
 	if hook := h.ConsentHook; hook != nil {
-		allow := hook(PairRequest{ID: req.id, Name: hello.Name, FP: hello.FP, Addr: tlsConn.RemoteAddr().String()})
+		allow := hook(PairRequest{ID: req.id, Name: hello.Name, FP: peerFP, Addr: tlsConn.RemoteAddr().String()})
 		_ = h.Respond(req.id, allow)
 		return
 	}
 
 	// 已是好友：直接同意，不再重复询问（对方重连时状态也会即时更新）。
 	for _, ct := range h.store.ListContacts() {
-		if ct.FP == hello.FP {
+		if ct.FP == peerFP {
 			go h.Respond(req.id, true)
 			return
 		}
@@ -446,7 +451,7 @@ func (h *Hub) acceptInbound(raw net.Conn) {
 	_ = timer
 
 	if h.OnPairRequest != nil {
-		h.OnPairRequest(PairRequest{ID: req.id, Name: hello.Name, FP: hello.FP, Addr: tlsConn.RemoteAddr().String()})
+		h.OnPairRequest(PairRequest{ID: req.id, Name: hello.Name, FP: peerFP, Addr: tlsConn.RemoteAddr().String()})
 	}
 }
 
@@ -466,7 +471,7 @@ func (h *Hub) Respond(id string, allow bool) error {
 		return nil
 	}
 	_ = req.tls.SetDeadline(time.Time{})
-	s, err := newSession(h, req.tls, req.hello.FP, req.hello.Name)
+	s, err := newSession(h, req.tls, req.fp, req.hello.Name)
 	if err != nil {
 		_ = req.tls.Close()
 		return err
@@ -482,18 +487,20 @@ func (h *Hub) Respond(id string, allow bool) error {
 		_ = req.tls.Close()
 		return err
 	}
-	if !h.registerSession(s) {
-		return errors.New("无法注册会话")
-	}
+	// 密钥协商失败时直接断开，会话不入册：避免留下「在线但实际已死」的
+	// 僵死会话（readLoop 没启动，没人清理它）。
 	if err := s.establishResponder(req.dh, myDH); err != nil {
 		_ = req.tls.Close()
 		return err
+	}
+	if !h.registerSession(s) {
+		return errors.New("无法注册会话")
 	}
 	s.start()
 	// 同意方也保存联系人，否则对方不会出现在自己的好友列表里。
 	// 远端的拨号端口是临时的，但对方在 hello 里报了真正的监听端口，
 	// 用它拼出可重连的 ip:port；老版本对端没报端口时退回只留 IP。
-	c := Contact{FP: req.hello.FP, Name: req.hello.Name}
+	c := Contact{FP: req.fp, Name: req.hello.Name}
 	if host, _, err := net.SplitHostPort(req.tls.RemoteAddr().String()); err == nil {
 		c.Addr = peerAddr(host, req.hello.Port)
 	}
@@ -607,6 +614,17 @@ func (h *Hub) connect(addr string, expectFP string, consentTimeout time.Duration
 		_ = tlsConn.Close()
 		return Contact{}, errors.New("对端协议版本不受支持，请升级 BirdNet")
 	}
+	peerFP, err := verifiedPeerFP(tlsConn.ConnectionState())
+	if err != nil {
+		_ = tlsConn.Close()
+		return Contact{}, err
+	}
+	// 出站同样强制 hello 自报指纹 == TLS 已验证证书指纹：会话 key、
+	// 联系人身份只用证书派生 FP，不接受 hello 里自报的字符串。
+	if hello.FP != peerFP {
+		_ = tlsConn.Close()
+		return Contact{}, errors.New("对端自报身份与证书不一致")
+	}
 	if len(hello.Hello) == 0 {
 		_ = tlsConn.Close()
 		return Contact{}, errors.New("对端缺少应用层密钥材料")
@@ -616,31 +634,28 @@ func (h *Hub) connect(addr string, expectFP string, consentTimeout time.Duration
 		_ = tlsConn.Close()
 		return Contact{}, errors.New("对端密钥材料无效")
 	}
-	peerFP, err := verifiedPeerFP(tlsConn.ConnectionState())
-	if err != nil {
-		_ = tlsConn.Close()
-		return Contact{}, err
-	}
 	peerDH, err = h.id.VerifySessionHello(peerDH, tlsConn.ConnectionState().PeerCertificates[0])
 	if err != nil || peerDH.Bundle.Fingerprint != peerFP {
 		_ = tlsConn.Close()
 		return Contact{}, errors.New("对端应用层身份校验失败")
 	}
 
-	s, err := newSession(h, tlsConn, hello.FP, hello.Name)
+	s, err := newSession(h, tlsConn, peerFP, hello.Name)
 	if err != nil {
 		_ = tlsConn.Close()
 		return Contact{}, err
 	}
 	s.r = r
-	h.registerSession(s)
+	// 密钥协商失败时直接断开，会话不入册：避免留下「在线但实际已死」的
+	// 僵死会话（readLoop 没启动，没人清理它）。
 	if err := s.establishInitiator(myDH, peerDH); err != nil {
 		_ = tlsConn.Close()
 		return Contact{}, err
 	}
+	h.registerSession(s)
 	s.start()
 
-	c := Contact{FP: hello.FP, Name: hello.Name, Addr: addr}
+	c := Contact{FP: peerFP, Name: hello.Name, Addr: addr}
 	// 拨号地址就是对方的监听地址（来自二维码），已是完整 ip:port；
 	// 若对方报了监听端口则以「实际连上的 IP + 该端口」为准，更可靠。
 	if host, _, err := net.SplitHostPort(tlsConn.RemoteAddr().String()); err == nil {
@@ -652,7 +667,7 @@ func (h *Hub) connect(addr string, expectFP string, consentTimeout time.Duration
 	// 已有联系人则只更新地址。
 	found := false
 	for _, old := range h.store.ListContacts() {
-		if old.FP == hello.FP {
+		if old.FP == peerFP {
 			c.Name = old.Name
 			c.Alias = old.Alias
 			found = true
@@ -671,6 +686,11 @@ func (h *Hub) registerSession(s *session) bool {
 	old := h.sessions[s.fp]
 	h.sessions[s.fp] = s
 	h.mu.Unlock()
+	// 会话建立即代表该指纹的身份重新可信（对方携同一身份回来，
+	// 或用户已重新确认）：清除「地址上出现新身份」的停连标记，恢复自动重连。
+	h.reconnectMu.Lock()
+	delete(h.staleIdentity, s.fp)
+	h.reconnectMu.Unlock()
 	if old != nil {
 		old.closeConn()
 	}
@@ -733,26 +753,20 @@ func (h *Hub) AnnouncePort() {
 	for _, s := range sessions {
 		_ = s.write(frame)
 	}
-	// 离线好友：主动重连，hello 带新端口。与自动重连共用去重表避免并发重复。
+	// 离线好友：主动重连，hello 带新端口。与自动重连共用去重表避免并发重复，
+	// 也共用「地址上出现新身份则停连」的判定。
 	for _, ct := range h.store.ListContacts() {
 		if ct.Addr == "" || online[ct.FP] {
 			continue
 		}
 		h.reconnectMu.Lock()
-		if h.reconnecting[ct.FP] {
+		if h.reconnecting[ct.FP] || h.staleIdentity[ct.FP] {
 			h.reconnectMu.Unlock()
 			continue
 		}
 		h.reconnecting[ct.FP] = true
 		h.reconnectMu.Unlock()
-		go func(fp, addr string) {
-			defer func() {
-				h.reconnectMu.Lock()
-				delete(h.reconnecting, fp)
-				h.reconnectMu.Unlock()
-			}()
-			_, _ = h.connect(addr, fp, reconnectConsentTimeout)
-		}(ct.FP, ct.Addr)
+		go h.reconnectOnce(ct.FP, ct.Addr)
 	}
 }
 
@@ -818,6 +832,37 @@ func (h *Hub) StopAutoReconnect() {
 	}
 }
 
+// reconnectOnce 后台重连一次（自动重连与端口变更广播共用），结束后清理并发标记。
+// 指纹钉扎下发现保存的地址上出现了新身份（指纹不匹配）时：标记该联系人为
+// 「身份待确认」并停止后续自动重连，同时提示用户重新确认——同一地址出现新
+// FP 不静默反复拨号，也不静默信任。
+func (h *Hub) reconnectOnce(fp, addr string) {
+	defer func() {
+		h.reconnectMu.Lock()
+		delete(h.reconnecting, fp)
+		h.reconnectMu.Unlock()
+	}()
+	_, err := h.connect(addr, fp, reconnectConsentTimeout)
+	if !errors.Is(err, identity.ErrFingerprintMismatch) {
+		return
+	}
+	h.reconnectMu.Lock()
+	first := !h.staleIdentity[fp]
+	h.staleIdentity[fp] = true
+	h.reconnectMu.Unlock()
+	if !first {
+		return
+	}
+	name := identity.Short(fp)
+	for _, c := range h.store.ListContacts() {
+		if c.FP == fp {
+			name = displayNameFor(c)
+			break
+		}
+	}
+	h.notice(fmt.Sprintf("好友 %s 的保存地址上出现了新身份（指纹不匹配，可能换了设备或遭遇中间人），已停止自动重连：请重新扫码配对，或等对方主动连接后重新确认", name))
+}
+
 // tryReconnect 对所有离线联系人各发起一次重连尝试，同一指纹同时只跑一个。
 func (h *Hub) tryReconnect() {
 	for _, ct := range h.store.ListContacts() {
@@ -825,21 +870,14 @@ func (h *Hub) tryReconnect() {
 			continue
 		}
 		h.reconnectMu.Lock()
-		if h.reconnecting[ct.FP] {
+		if h.reconnecting[ct.FP] || h.staleIdentity[ct.FP] {
 			h.reconnectMu.Unlock()
 			continue
 		}
 		h.reconnecting[ct.FP] = true
 		h.reconnectMu.Unlock()
 
-		go func(fp, addr string) {
-			defer func() {
-				h.reconnectMu.Lock()
-				delete(h.reconnecting, fp)
-				h.reconnectMu.Unlock()
-			}()
-			_, _ = h.connect(addr, fp, reconnectConsentTimeout)
-		}(ct.FP, ct.Addr)
+		go h.reconnectOnce(ct.FP, ct.Addr)
 	}
 }
 

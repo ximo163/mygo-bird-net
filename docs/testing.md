@@ -31,15 +31,29 @@
 | `TestCancelConnectWhileWaitingConsent` | 等待同意期间取消，Connect 返回取消错误 |
 | `TestRenamePropagation` | SetName 广播 rename，对端更新 Name 且不动 Alias |
 | `TestKnownContactAutoAccept` | 已是好友重连：自动同意，不再弹请求，状态即时上线 |
+| `TestReconnectStopsOnFingerprintChange` | 同一保存地址出现新身份：自动重连撞上指纹不匹配 → 提示重新确认恰好一次并停止反复拨号、绝不与新身份建会话、原联系人保留待确认 |
 | `TestSelfConnectRejected` | 连自己：报「不能添加自己」，不建联系人 |
 | `TestRandomDeviceName` | 随机名不重复、重开不变、改名持久化 |
 | `TestContactPersistence` | Store 重开后联系人仍在（注意用假指纹，真指纹会被自连清理） |
 | 协议帧往返 | Frame Read/Write 往返一致 |
 | TLS 双向认证 | `internal/identity`：服务端要求客户端证书、指纹钉扎、过期证书拒绝、无证书客户端拒绝 |
-| TLS 身份绑定 | `TestInboundRejectsForgedHelloFingerprint`：伪造 `hello.FP` 被关闭且不写联系人 |
+| TLS 身份绑定（入站） | `TestInboundRejectsForgedHelloFingerprint`：伪造 `hello.FP` 被关闭且不写联系人 |
+| TLS 身份绑定（出站） | `TestOutboundRejectsForgedHelloFingerprint`：rogue 服务端证书合法、密钥材料真实但 `hello.FP` 撒谎 → 出站直接拒绝（报「自报身份与证书不一致」）、不进入密钥协商（对方收不到 key-init）、伪造指纹不进联系人 |
 | 协议拒绝 | `TestInboundRejectsUnsupportedProtocol`：旧版本/套件收到带原因的 `bye` |
 
 测试辅助：`newTestHub(t)` 在临时目录建自动同意的 Hub；`waitFor` 轮询条件。
+
+## 身份与应用层加密（internal/identity、internal/cryptoenvelope）
+
+| 测试 | 覆盖 |
+|---|---|
+| `TestTLSConfigRequiresClientCertificateOnServer` / `TestTLSServerRejectsClientWithoutCertificate` | 服务端强制客户端证书，无证书连接被拒 |
+| `TestTLSConfigRejectsMissingCertificateAndInvalidFingerprint` / `TestTLSConfigRejectsExpiredCertificate` / `TestTLSMutualAuthentication` | 指纹钉扎与双向认证：无证书、指纹不符（`ErrFingerprintMismatch`）、过期证书全部拒绝 |
+| `TestIdentityPersistsPrivateKey` | identity.json 持久化与重载一致 |
+| `TestIdentityRetainsPreviousPrekeyAfterRotation` | 预密钥轮换：剩余不足 24h 换新、未过期上一把仍可取、未知/过期 prekey 必须拒绝、有效期持久化 |
+| `TestSessionHelloAndBundleRejectWrongIdentity` | 签名握手：错误证书拒绝 hello、正确证书接受；篡改 deviceId / 错误身份的 bundle 拒绝 |
+| `TestSessionHandshakeAndBidirectionalEnvelope`（cryptoenvelope） | X25519 握手 + AES-GCM 信封双向收发 |
+| `TestSessionRejectsTamperReplayAndWrongContext` / `TestKeyConfirmContextBinding` / `TestHelloRejectsTamperAndWrongIdentity` / `TestECIESRoundTripAndNegativeCases` | 密文篡改、重放、错误会话上下文、key-confirm 绑定、hello 篡改与 ECIES 负路径 |
 
 ## 存储层与启动测试（store_test.go / data_dir_test.go）
 

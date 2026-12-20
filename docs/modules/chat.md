@@ -19,15 +19,15 @@ BirdNet 的业务核心：`Hub` 管连接与会话，`Store` 管持久化。本�
 | `Listen(port)` | 监听并返回实际端口；`port=0` 为随机端口。占用时返回错误（由应用层弹框协商，不静默换随机） |
 | `Relisten(port)` | 换端口：先在**新端口监听成功**再关旧监听；失败时旧监听不变。返回实际端口 |
 | `StopListen()` / `Listening()` | 停止监听 / 当前监听端口 |
-| `Connect(addr, expectFP)` | 出站连接：TCP 拨号 10s 超时 → TLS 握手（`expectFP` 非空时钉扎校验指纹）→ 发 hello → 等对方同意（**无超时**）→ 建会话 |
+| `Connect(addr, expectFP)` | 出站连接：TCP 拨号 10s 超时 → TLS 握手（`expectFP` 非空时钉扎校验指纹）→ 发 hello → 等对方同意（**无超时**）→ 建会话。读到的 hello 除版本/套件校验外，还要求 `hello.FP == TLS 已验证证书指纹`——出站方向同样绑定；会话 key、联系人身份只用证书派生 FP，不接受自报字符串 |
 | `CancelConnect()` | 取消进行中的出站连接（关闭拨号连接，Connect 返回 `errCanceled`） |
 
 ### 同意流程
 
 入站连接（`acceptInbound`）：
 
-1. TLS 握手 → 读对方 hello（`FP`/`Name`）
-2. **自连拒绝**：hello.FP == 本机指纹 → 回发 `bye` 帧后关闭（直接关闭只会让对端报「没有完成握手」，所以显式发 bye）
+1. TLS 握手（服务端强制客户端证书）→ 读对方 hello（`FP`/`Name`）；版本/套件不符回带原因的 `bye`；`hello.FP` 必须等于 TLS 已验证叶证书派生的指纹，不符直接断开——**身份只认证书派生 FP**，PairRequest、会话 key、联系人全用它
+2. **自连拒绝**：对端证书 FP == 本机指纹 → 回发 `bye` 帧后关闭（直接关闭只会让对端报「没有完成握手」，所以显式发 bye）
 3. **已是好友**：通讯录已有该指纹 → 自动同意，直接建会话（不弹窗，联系人上线状态即时更新）
 4. 否则注册 pending → 回调 `OnPairRequest`（界面弹窗，无超时可等待）
 
@@ -47,6 +47,7 @@ BirdNet 的业务核心：`Hub` 管连接与会话，`Store` 管持久化。本�
 - 握手 hello 交换 `Port`（监听端口）；保存联系人时用「对端 IP + 该端口」得到可重连 `ip:port`，老版本对端退回只存 IP / 拨号地址
 - `StartAutoReconnect(interval)` / `StopAutoReconnect()`：后台定时（默认 4s）对离线联系人用保存地址重新拨号，已是好友自动同意、无弹窗
 - 同一指纹并发只跑一个重连；等待同意 8s 超时；后台重连不占用 `CancelConnect` 的目标，且传 `expectFP` 做指纹钉扎
+- **同一保存地址出现新身份即停连**：重连撞上指纹不匹配（`identity.ErrFingerprintMismatch`，`errors.Is` 识别）时把联系人记入 `staleIdentity`，提示一次重新确认并停止后续拨号——不静默重试、不静默信任；`registerSession` 在该指纹的会话重新建立时清除标记（对方携同一身份回来或重新配对成功后恢复自动重连）
 - 应用层在端口协商（`startListening`）成功后才调用 `StartAutoReconnect`，确保握手 `hello.Port` 是实际端口
 
 ### 端口固定与地址同步

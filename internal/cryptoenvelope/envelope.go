@@ -95,7 +95,10 @@ func (h Hello) signingBytes() ([]byte, error) {
 	return out, nil
 }
 
-// VerifyHello 验证 hello nonce 签名；调用方负责绑定 TLS 证书与 bundle 指纹。
+// VerifyHello 验证 hello 签名。hello 的签名覆盖「去除签名域的完整 bundle +
+// nonce」，bundle 内不再单独携带离线签名——该签名已认证 bundle 的全部字段
+// （指纹、deviceId、两把 X25519 公钥、过期时间），比单独的 bundle 签名绑得更多。
+// 调用方负责把 TLS 证书公钥传进来；这里另外钉住 bundle 自报指纹与签名公钥一致。
 func VerifyHello(h Hello, pub ed25519.PublicKey) (Hello, error) {
 	data, err := h.signingBytes()
 	if err != nil {
@@ -110,8 +113,9 @@ func VerifyHello(h Hello, pub ed25519.PublicKey) (Hello, error) {
 	if h.Bundle.Fingerprint == "" || h.Bundle.DeviceID == "" {
 		return Hello{}, errors.New("hello 身份字段不完整")
 	}
-	if _, err := VerifyBundle(h.Bundle, "", pub); err != nil {
-		return Hello{}, err
+	sum := sha256.Sum256(pub)
+	if h.Bundle.Fingerprint != fmt.Sprintf("%x", sum) {
+		return Hello{}, errors.New("bundle 指纹与身份公钥不一致")
 	}
 	return h, nil
 }
