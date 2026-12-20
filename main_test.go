@@ -98,6 +98,41 @@ func TestFileRowReveal(t *testing.T) {
 	}
 }
 
+// TestFileRowCopyPath 文件气泡上「打开所在文件夹」旁并排有「复制路径」按钮
+// （收发双方都有）：点击把该文件的完整路径写进剪贴板，并出「已复制」提示。
+func TestFileRowCopyPath(t *testing.T) {
+	dir := t.TempDir()
+	hub, err := chat.NewHub(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(hub.Close)
+	a := &application{hub: hub, isMobile: false}
+	a.current = "ab" + strings.Repeat("0", 62)
+	recvPath := `C:\temp\报表.xlsx`
+	a.msgs = []msgView{
+		{Msg: chat.Msg{Dir: "in", Kind: "file", Name: "报表.xlsx", Path: recvPath, Size: 123, At: time.Now().Format(time.RFC3339)}, id: 1},
+		{Msg: chat.Msg{Dir: "out", Kind: "file", Name: "原稿.pdf", Path: `C:\docs\原稿.pdf`, Size: 456, At: time.Now().Format(time.RFC3339)}, id: 2},
+	}
+	tt := ui.NewTester(a.view, 800, 600)
+	for _, want := range []string{"报表.xlsx", "原稿.pdf", "复制路径", "打开所在文件夹"} {
+		if !tt.HasText(want) {
+			t.Errorf("缺少文本/标签 %q，实际 %q", want, tt.Texts())
+		}
+	}
+	// 点渲染在最前的那条（收到的报表.xlsx）的「复制路径」：完整路径应进剪贴板。
+	if err := tt.Click("复制路径"); err != nil {
+		t.Fatalf("点击复制路径失败: %v", err)
+	}
+	tt.Frame()
+	if got := tt.Clipboard(); got != recvPath {
+		t.Errorf("剪贴板应为完整路径 %q，实际 %q", recvPath, got)
+	}
+	if !tt.HasText("已复制") {
+		t.Errorf("点击后应有「已复制」提示，实际 %q", tt.Texts())
+	}
+}
+
 // TestMessageTimeAndDateChip 消息显示时分秒，且每天第一条上方有年月日胶囊。
 func TestMessageTimeAndDateChip(t *testing.T) {
 	if got := timeLabel("2026-11-23T09:05:07+08:00"); got != "09:05:07" {

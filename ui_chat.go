@@ -253,11 +253,18 @@ func (a *application) msgRow(c *ui.Context, i int, p palette) {
 						ui.Text(c, "已保存到 "+m.Path).FontSize(11).TextColor(muted)
 					}
 					// 「打开所在文件夹」收进气泡内部当文字按钮：不再挤在
-					// 气泡外导致对不齐，且写明用途，一眼能懂。
+					// 气泡外导致对不齐，且写明用途，一眼能懂。「复制路径」
+					// 并排放它旁边：完整路径直接进剪贴板（发给对方、粘到
+					// 命令行、写文档引用），不用先开资源管理器抄地址栏。
 					if m.Path != "" && !m.Pending && !m.Failed && !a.isMobile {
-						if bubbleTextButton(c.Key(fmt.Sprintf("reveal-%d", a.msgs[i].id)), iconFolderOpen, "打开所在文件夹", muted) {
-							a.revealPath(m.Path)
-						}
+						ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
+							if bubbleTextButton(c.Key(fmt.Sprintf("reveal-%d", a.msgs[i].id)), iconFolderOpen, "打开所在文件夹", muted) {
+								a.revealPath(m.Path)
+							}
+							if bubbleTextButton(c.Key(fmt.Sprintf("copy-path-%d", a.msgs[i].id)), iconCopy, "复制路径", muted) {
+								a.copyPath(c, m.Path)
+							}
+						})
 					}
 				default:
 					ui.Text(c, m.Text)

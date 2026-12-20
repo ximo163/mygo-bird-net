@@ -135,7 +135,7 @@ Windows 由 `data_dir.go` 的 `dataDir()` 通过 `os.Executable()` 获取 exe �
 {"id":"...","dir":"out","kind":"file","name":"报表.xlsx","size":12345,"path":"D:\\原路径","at":"..."}
 ```
 
-导入时按文件行序插入，`seq` 递增，与旧版 `History` 的返回顺序一致。接收的文件消息 `path` = 保存位置（downloads 下）；发送的 = 原文件路径——「打开所在文件夹」按钮依赖它。每条消息都有 `id`（双方一致，已读回执对账键）。
+导入时按文件行序插入，`seq` 递增，与旧版 `History` 的返回顺序一致。接收的文件消息 `path` = 保存位置（downloads 下）；发送的 = 原文件路径——「打开所在文件夹」「复制路径」按钮依赖它。每条消息都有 `id`（双方一致，已读回执对账键）。
 
 ### downloads/
 
