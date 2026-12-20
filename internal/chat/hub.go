@@ -115,6 +115,12 @@ type Hub struct {
 	// 断点续传：重连后按对方的未完成任务表自动继续发送（见 xfer.go）。
 	resumeMu sync.Mutex
 	resuming map[string]bool // 正在续传中的指纹，防止多条状态帧并发续传
+
+	// 密文中继（阶段 3）：轮询本机邮箱 + 离线投递队列的后台循环，见 relay.go。
+	relayMu   sync.Mutex
+	relayStop chan struct{} // 非 nil 表示中继循环在运行
+	relayWG   sync.WaitGroup
+	relayConn interface{ Close() } // 轮询长连接，停止时强制中断阻塞中的 Poll
 }
 
 // CancelConnect 取消正在进行中的出站连接（等待对方同意时用户点「取消」）。
@@ -181,6 +187,10 @@ func NewHub(dataDir string, windowsDownloads ...string) (*Hub, error) {
 		if c.FP == id.Fingerprint {
 			_ = store.RemoveContact(c.FP)
 		}
+	}
+	// 已配置中继收件地址：重启后继续轮询邮箱与投递离线队列。
+	if _, ok := store.RelayConfig(); ok {
+		h.startRelayLoops()
 	}
 	return h, nil
 }
@@ -302,6 +312,7 @@ func (h *Hub) StopListen() {
 func (h *Hub) Close() {
 	h.StopAutoReconnect()
 	h.StopListen()
+	h.stopRelayLoops()
 	if h.store != nil {
 		_ = h.store.Close()
 	}
@@ -699,6 +710,9 @@ func (h *Hub) registerSession(s *session) bool {
 	h.reconnectMu.Lock()
 	delete(h.staleIdentity, s.fp)
 	h.reconnectMu.Unlock()
+	// 缓存对端的离线加密材料（公钥/deviceId/签名 bundle）：离线私聊的
+	// ECIES 密封目标与验签材料只在直连握手时刷新（轮换预密钥会过期）。
+	h.cachePeerCrypto(s)
 	if old != nil {
 		old.closeConn()
 	}
@@ -893,16 +907,19 @@ func (h *Hub) tryReconnect() {
 
 // SendText 发送文本消息并记录。消息带 ID，对方查看会话后回执，本机把
 // 对应记录标成已读（气泡上的单对钩变双对钩）。
+// 对方不在线时：若手头有它的中继收件地址与加密材料，消息经 ECIES 信封密封后
+// 投进它的中继邮箱（中继只见密文）；否则报「对方不在线」。私聊中继是可选项，
+// 在线时永远优先直连。
 func (h *Hub) SendText(fp, text string) (Msg, error) {
 	text = strings.TrimSpace(text)
 	if text == "" {
 		return Msg{}, errors.New("消息不能为空")
 	}
+	id := newID()
 	s := h.sessionOf(fp)
 	if s == nil {
-		return Msg{}, errors.New("对方不在线，请先连接")
+		return h.sendTextOffline(fp, id, text)
 	}
-	id := newID()
 	if err := s.write(&proto.Frame{Type: proto.TypeText, ID: id, Text: text}); err != nil {
 		return Msg{}, err
 	}
@@ -1515,6 +1532,8 @@ func (s *session) start() {
 	// 握手一完成就把「本机没接收完的任务」告诉对方：对方据此自动续传，
 	// 不需要用户重新点发送（见 xfer.go）。
 	go s.announceXfers()
+	// 已配置中继：顺便公告本机的离线收件地址（密文会话内传输，未配置是空操作）。
+	go s.announceRelayInfo()
 	if s.hub.OnConnState != nil {
 		s.hub.OnConnState(ConnState{FP: s.fp, Name: s.name, Online: true})
 	}
@@ -1703,6 +1722,9 @@ func (s *session) handleFrame(frame *proto.Frame) {
 		s.handleFolder(frame)
 	case proto.TypeXfer:
 		s.handleXfer(frame)
+	case proto.TypeRelayInfo:
+		// 对端公告它在中继上的离线收件地址（密文会话内，身份已认证）。
+		s.handleRelayInfo(frame)
 	case proto.TypeRename:
 		// 对端改了设备名：更新本机记录（保留备注），刷新界面。
 		if frame.Name != "" && frame.Name != s.name {

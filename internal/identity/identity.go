@@ -241,6 +241,15 @@ func (id *Identity) PublicKey() ed25519.PublicKey {
 	return id.priv.Public().(ed25519.PublicKey)
 }
 
+// CertificateDER 返回本机自签证书（叶证书）的 DER 编码。
+// 中继服务用它计算客户端钉扎的 SPKI SHA-256 pin。
+func (id *Identity) CertificateDER() []byte {
+	if len(id.cert.Certificate) == 0 {
+		return nil
+	}
+	return id.cert.Certificate[0]
+}
+
 // Sign 用设备 Ed25519 身份签名。
 func (id *Identity) Sign(data []byte) []byte {
 	return ed25519.Sign(id.priv, data)
