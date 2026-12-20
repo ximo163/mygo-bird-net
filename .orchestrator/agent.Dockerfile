@@ -26,11 +26,14 @@ ARG AGENT_IMAGE
 FROM ${AGENT_IMAGE}
 USER root
 
-# JDK 17：AGP 8.12 的硬要求，Gradle 运行其上
+# JDK 21：AGP 8.x 要求 17+、mygo doctor 检查「JDK 17 or later」，21 是 LTS
+# 满足且在架。不能钉 17：基础镜像的 Debian 是 trixie（13），openjdk-17 已
+# 下架、只剩 21/25（2026-12-20 首跑实证：E: Unable to locate package
+# openjdk-17-jdk-headless）。
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      openjdk-17-jdk-headless \
+      openjdk-21-jdk-headless \
     && rm -rf /var/lib/apt/lists/*
-ENV JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64
+ENV JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64
 
 # Android SDK + NDK。mygo 的要求（findAndroidSDK 要求 ANDROID_HOME 下存在
 # platforms/ 子目录；findAndroidNDK 取 ndk/ 下最新一版）：
