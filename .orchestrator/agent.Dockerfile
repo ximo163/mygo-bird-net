@@ -26,20 +26,27 @@ ARG AGENT_IMAGE
 FROM ${AGENT_IMAGE}
 USER root
 
-# JDK 21：AGP 8.x 要求 17+、mygo doctor 检查「JDK 17 or later」，21 是 LTS
-# 满足且在架。不能钉 17：基础镜像的 Debian 是 trixie（13），openjdk-17 已
-# 下架、只剩 21/25（2026-12-20 首跑实证：E: Unable to locate package
-# openjdk-17-jdk-headless）。
-# apt 源先切回官方：基础镜像构建时把 deb.debian.org 换成了 aliyun 镜像
-# （deploy/agent/Dockerfile 的 APT_MIRROR 机制），VPS 实测 aliyun 只有
-# ~190KB/s——127MB 的 JDK 光下载就要 11 分钟（2026-12-20 run 3 实证，构建
-# 层被拖长到与残留 build 并发相撞）。所有者指示走官方源；还原按烙入时的
-# 同一变换原路做（host 换回，路径不动）。
+# 基础镜像的 apt 源是 build-agent 时 APT_MIRROR 烙进去的 aliyun（VPS 实测
+# ~190KB/s）——切回官方源（所有者指示；还原 = 烙入变换的逆：host 换回
+# deb.debian.org、路径不动）。apt 只装 unzip（SDK zip 解包用，2026-12-20
+# 首跑实证基础镜像不带它）。
 RUN sed -i 's#https://mirrors.aliyun.com#https://deb.debian.org#g' /etc/apt/sources.list.d/debian.sources \
-    && apt-get update && apt-get install -y --no-install-recommends \
-      unzip openjdk-21-jdk-headless \
+    && apt-get update && apt-get install -y --no-install-recommends unzip \
     && rm -rf /var/lib/apt/lists/*
-ENV JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64
+
+# JDK 17（Temurin tarball）：mygo 内嵌 Gradle 工程的 AGP 8 把 Java 编译的
+# toolchain 钉在 languageVersion=17——**精确匹配**，「17+」不成立（2026-12-20
+# 首跑实证：JDK 21 能起 Gradle daemon、编译死于 "Cannot find a Java
+# installation ... matching: {languageVersion=17}"）。Debian trixie 的 apt 已
+# 无 openjdk-17（包面只剩 21/25），故从 Adoptium 拉 17 tarball 落进 /usr/lib/jvm
+# （Gradle toolchain 自动探测的标准路径），JAVA_HOME 指它——daemon 运行、
+# toolchain 编译、mygo doctor（「17 or later」）三者同一套 17。
+RUN curl -fsSL -o /tmp/jdk17.tar.gz \
+      "https://api.adoptium.net/v3/binary/latest/17/ga/linux/x64/jdk/hotspot/normal/eclipse" \
+    && tar -xzf /tmp/jdk17.tar.gz -C /usr/lib/jvm/ \
+    && mv /usr/lib/jvm/jdk-17.* /usr/lib/jvm/java-17-temurin \
+    && rm /tmp/jdk17.tar.gz
+ENV JAVA_HOME=/usr/lib/jvm/java-17-temurin
 
 # Android SDK + NDK。mygo 的要求（findAndroidSDK 要求 ANDROID_HOME 下存在
 # platforms/ 子目录；findAndroidNDK 取 ndk/ 下最新一版）：
