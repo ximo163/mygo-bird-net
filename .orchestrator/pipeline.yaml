@@ -7,6 +7,13 @@
 version: 1
 base: master           # 本仓默认分支是 master（git ls-remote --symref 核实）
 
+# 项目自带镜像（私有仓 CI 本地进行的一部分，所有者 2026-12-20 授权引入
+# SDK/NDK）：Windows exe 纯 Go 交叉编译、基础镜像就能编；Android APK 要
+# JDK17 + Android SDK + NDK + Gradle，全在 .orchestrator/agent.Dockerfile
+# 里装。worker 在首个任务启动前自动构建派生镜像（无凭据构建、失败即停不烧
+# 模型轮次）；agent、review、verify 容器全部跑在它里面。
+agent_dockerfile: agent.Dockerfile
+
 # agent 不能改的路径。.orchestrator/、.claude/、.mcp.json 永远受保护，不用写。
 protected:
   - .github/            # issue 模板等的改动由人来做
@@ -25,9 +32,12 @@ protected:
 
 # 依赖只下载一次：缓存放进按仓库分的卷，agent 和检查容器共用
 # （清空用 ./dev.sh cache-clean）。需要 build-agent 构建的新镜像，旧镜像会忽略它。
+# GRADLE_USER_HOME：Android suite 的 Gradle 发行版 + AGP 依赖落这里（首跑
+# 下载约 700MB，之后走缓存卷不再下）——cache 段对任意环境变量通用。
 cache:
   GOMODCACHE: gomod
   GOCACHE: gobuild
+  GRADLE_USER_HOME: gradle
 
 # 每次 agent 跑完、提交之前格式化一遍：格式问题不值得烧一次尝试。
 format: gofmt -w .
@@ -57,6 +67,21 @@ suites:
       fi;
       done < <(git diff --name-only -z --diff-filter=A "$mb" HEAD);
       exit "$bad"
+  # 双平台产物门（私有仓 CI 本地化）：本仓是 Windows / Android 双端产品，
+  # 「把 Android 打包链编坏」必须在合并前被拦。两个 suite 走 mygo 真实构建
+  # 路径（不是裸 go build——裸编译已由 build 覆盖）：
+  #   windows：-H=windowsgui + 纯 Go .syso 资源（图标/版本/manifest），纯
+  #   Go 交叉编译，任何有 Go 工具链的容器都跑得动；-skip-installer 跳过
+  #   NSIS 安装包（Linux 容器没有 NSIS，产物树也不需要它）。
+  #   android：单 ABI（arm64-v8a）保时延——真发布跑 `go tool mygo build
+  #   android` 全 ABI。产物落 build/（gitignore，不进提交面，blobs 门不受
+  #   影响）。exclusive: true——Gradle 吃内存（2-4GB），不让它和其他
+  #   verify 检查挤一台宿主机。
+  windows: { cmd: "go tool mygo build -platform windows/amd64 -skip-installer", timeout: 15m }
+  android:
+    cmd: "go tool mygo build -platform android/arm64"
+    timeout: 30m          # 首跑含 Gradle 发行版 + AGP 依赖下载（走 GRADLE_USER_HOME 缓存卷，此后不再付）；暖跑约 2-4 分钟
+    exclusive: true       # 重型套件独占 worker：gradle 构建期间不再并行其他 verify
   # test suite（go test ./...）：本仓测试不依赖任何外部服务（SQLite 用 modernc.org/sqlite
   # 纯 Go 无 cgo、集成测试是 TLS 回环、视图测试 ui.NewTester headless），Linux 容器里
   # 跑得动（GOOS=linux 交叉编译已验证）。但截至接线时（2026-12-20）main 上
@@ -66,16 +91,21 @@ suites:
   #   test: { cmd: "go test ./...", timeout: 30m }
   # 并把 implement 的 verify 改成 [build, vet, test, blobs]。
 
+# 任务开始前的检查：build/vet/windows/android 都在 base 上跑（通过的
+# preflight 结果会被复用，重复任务启动不重跑）。main 的打包链红时任务在
+# 第一个 agent 跑之前就停、评论贴失败输出——不在别人的半成品上烧尝试。
+preflight: [build, vet, windows, android]
+
 # 下一步（每加一步，单独跑通一个 issue 再加下一步；完整顺序见编排器文档
 # docs/guide/onboarding.md）：
-#   1. 上面说的 go test suite（条件：三包在库测试转绿）；
-#   2. docs suite（python -m mkdocs build --strict）：先确认 agent 镜像里有 python3
-#      和 requirements.txt 要的 mkdocs-material（镜像为编排器自家 docs 装的是
-#      mkdocs + jieba，material 未验证），缺就先落镜像层再落 yaml；
+#   1. go test suite（条件：internal/chat、cryptoenvelope、identity 三包
+#      在库测试转绿——挂法见上面 test suite 注释）；
+#   2. docs suite（python -m mkdocs build --strict）：先确认派生镜像里有
+#      python3 和 requirements.txt 要的 mkdocs-material（基础镜像为编排器
+#      自家 docs 装的是 mkdocs + jieba，material 未验证），缺就先在
+#      agent.Dockerfile 加层、再落 yaml；
 #   3. 服务（mysql、redis……）：本仓不需要——无外部依赖，集成测试全部回环；
-#   4. Android / Windows 打包 suite：经 agent.Dockerfile 引入 SDK / NDK 后加
-#      （所有者已授权引入；先镜像后 yaml）；
-#   5. 跑顺之后加 kind: merge 阶段自动合并（它必须是最后一个阶段，前面要有开 PR
+#   4. 跑顺之后加 kind: merge 阶段自动合并（它必须是最后一个阶段，前面要有开 PR
 #      的 agent 阶段——implement 的 ci: local 已满足）。
 stages:
   - id: implement
@@ -84,7 +114,7 @@ stages:
     prompt: prompts/implement.md  # 每个阶段的提示词，按这个仓库改
     max_turns: 80
     timeout: 45m                  # 大仓库第一次全量编译慢，按需调大
-    verify: [build, vet, blobs]   # 每次 attempt 之后跑：至少证明编译得过，且没把构建产物带进提交
+    verify: [build, vet, windows, android, blobs]   # 每轮跑：编译 + 双平台打包链 + 体积门
     ci: local                     # 开 PR 但不等 GitHub CI：私有仓，verify 是唯一的验证门
     attempts: 3
   - id: review

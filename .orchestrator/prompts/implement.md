@@ -15,7 +15,10 @@
   docs/index.md 导航表、README 三处登记；协议帧变更同步 docs/protocol.md 与
   docs/modules/proto.md 两处帧表。
 - 结束前把 .orchestrator/pipeline.yaml 里 implement 挂的检查（verify 里的
-  suites：build、vet、blobs）跑一遍，全绿了才算做完。测试判定按「不新增红」：
+  suites：build、vet、windows、android、blobs）跑一遍，全绿了才算做完。
+  windows/android 是双平台打包门（go tool mygo build 交叉编译 exe / 单 ABI
+  APK），跑不过＝改动把某端的打包链编坏了；产物落 build/（gitignore），不会
+  污染提交。测试判定按「不新增红」：
   main 的 internal/chat、internal/cryptoenvelope、internal/identity 在库测试
   红是密文中继 WIP 的现状（go test ./... 全绿当前不可能）——动手前先跑
   `go test ./<你将改的包>/...` 记基线，收尾时同包对比：新增失败是你的问题；
