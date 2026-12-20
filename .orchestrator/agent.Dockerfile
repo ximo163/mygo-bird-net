@@ -37,7 +37,7 @@ USER root
 # 同一变换原路做（host 换回，路径不动）。
 RUN sed -i 's#https://mirrors.aliyun.com#https://deb.debian.org#g' /etc/apt/sources.list.d/debian.sources \
     && apt-get update && apt-get install -y --no-install-recommends \
-      openjdk-21-jdk-headless \
+      unzip openjdk-21-jdk-headless \
     && rm -rf /var/lib/apt/lists/*
 ENV JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64
 
