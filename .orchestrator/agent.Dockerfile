@@ -65,9 +65,15 @@ RUN mkdir -p ${ANDROID_HOME}/cmdline-tools \
          "platforms;android-36" "build-tools;36.0.0" "ndk;27.1.12297006" \
          >/dev/null
 
+# AGP 8.13 的 AGP-to-BuildTools 映射默认要求 build-tools;35.0.0（首跑实证：
+# minifyReleaseWithR8 解析时 sdkmanager 自动装 35——镜像里预装的 36 不满足
+# 它的映射），运行期它可能还要往 SDK 目录装别的增量组件：SDK 目录必须对
+# agent 可写（chmod a+w；首跑实证「The SDK directory is not writable」死于此）。
+# 切回 agent 用户前 chown + chmod 一并做掉。
+RUN chmod -R a+w ${ANDROID_HOME}
+
 # Gradle 本体不装：mygo 生成 gradlew（wrapper 8.14.3），首跑从
 # services.gradle.org 下载发行版、从 maven.google.com / maven central 拉
 # AGP 依赖——落在 GRADLE_USER_HOME（pipeline.yaml 的 cache 段把它指进
-# 编排器缓存卷，跨任务复用）。SDK 目录对 agent 只读，Gradle 的全部写入
-# 落在工程目录与 GRADLE_USER_HOME。
+# 编排器缓存卷，跨任务复用）。Gradle 的其余写入落工程目录与 GRADLE_USER_HOME。
 USER agent
