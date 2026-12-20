@@ -48,6 +48,7 @@ nav:
       - main 包（界面层）: modules/main.md
       - internal/chat（核心枢纽）: modules/chat.md
       - internal/identity（身份与加密）: modules/identity.md
+      - internal/cryptoenvelope（应用层密文信封）: modules/cryptoenvelope.md
       - internal/proto（传输帧）: modules/proto.md
   - 协议与流程: protocol.md
   - 数据存储: storage.md

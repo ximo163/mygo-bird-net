@@ -16,9 +16,10 @@ import (
 const Suite = "X25519-HKDF-SHA256-AES-256-GCM"
 
 var (
-	domainHello = []byte("BirdNet hello v1\x00")
-	domainNonce = []byte("BNv")
-	nowUnix     = func() int64 { return time.Now().Unix() }
+	domainHello   = []byte("BirdNet hello v1\x00")
+	domainNonce   = []byte("BNv")
+	domainConfirm = []byte("BNc")
+	nowUnix       = func() int64 { return time.Now().Unix() }
 )
 
 // Bundle 是设备公开的长期密钥与签名预密钥。

@@ -2,25 +2,31 @@
 
 应用层协议的编解码：**一行 JSON 经 TLS 收发，换行分隔**（JSONL over TLS）。文件分块的二进制数据由 JSON 序列化自动 base64。本包只有三个函数和一个结构体，无状态。
 
+帧分两层：**握手帧**（`hello` / `key-init` / `key-confirm`，明文但 hello 携带签名密钥材料）与**信封帧**（`envelope`，握手完成后一切业务帧的唯一载体——业务帧密封后线上不再单独出现，详见[协议与流程](../protocol.md)的「应用层密文信封」节）。
+
 ## Frame 结构
 
 ```go
 type Frame struct {
     Type     string `json:"type"`                // 帧类型，见下表
-    ID       string `json:"id,omitempty"`        // 文件传输会话 ID（随机 hex）
+    ID       string `json:"id,omitempty"`        // 消息/传输 ID（随机 hex）
     Name     string `json:"name,omitempty"`      // hello: 设备名 / rename: 新名字 / file: 文件名
     FP       string `json:"fp,omitempty"`        // hello: 本机指纹
     Platform string `json:"platform,omitempty"`  // hello: GOOS
     Port     int    `json:"port,omitempty"`      // hello / addr: 本机监听端口（重连 + 地址变更通知）
     ProtocolVersion int `json:"protocolVersion,omitempty"` // 当前为 2
     Suite string `json:"suite,omitempty"` // 固定 BN-X25519-AESGCM-1
-    Reason string `json:"reason,omitempty"` // bye / reject 原因
+    Hello    json.RawMessage `json:"hello,omitempty"`   // hello: 签名的应用层密钥材料（bundle+nonce）
+    Envelope json.RawMessage `json:"envelope,omitempty"` // envelope: 密文信封（见 cryptoenvelope.Envelope）
+    Signature []byte `json:"signature,omitempty"` // bye: 对 Bye JSON 的 ed25519 签名
+    Bye      json.RawMessage `json:"bye,omitempty"`     // bye: 断开原因（FP/Reason）
+    Reason string `json:"reason,omitempty"` // reject 原因
     Text     string `json:"text,omitempty"`      // text: 消息内容
     IDs      []string `json:"ids,omitempty"`    // read: 已读的消息 ID 列表
     FileName string `json:"fileName,omitempty"`  // file-offer: 文件名
     FileSize int64  `json:"fileSize,omitempty"`  // file-offer: 字节数
     Seq      int    `json:"seq,omitempty"`       // file-chunk: 块序号
-    Data     []byte `json:"data,omitempty"`      // file-chunk: 分块数据（JSON 自动 base64）
+    Data     []byte `json:"data,omitempty"`      // file-chunk: 分块数据 / key-init: ephemeral / key-confirm: 认证标签
     // 文件夹传输：
     FolderID     string `json:"folderId,omitempty"`     // 批次 ID
     FolderName   string `json:"folderName,omitempty"`   // 文件夹名
@@ -32,7 +38,6 @@ type Frame struct {
     Mode       string `json:"mode,omitempty"`       // probe: overwrite / resume
     Offset     int64  `json:"offset,omitempty"`     // probe: 对端已有长度；resume: 续传起点
     Hash       string `json:"hash,omitempty"`       // probe: 对端文件 sha256（hex）
-    Reason     string `json:"reason,omitempty"`     // reject: 原因
     Xfers      []string `json:"xfers,omitempty"`    // xfer(state): 本机未接收完的任务 ID
 }
 ```
@@ -41,7 +46,10 @@ type Frame struct {
 
 | Type | 方向 | 含义 | 关键字段 |
 |---|---|---|---|
-| `hello` | 双向 | 握手自报家门（同意后双向各发一次） | Name / FP / Platform / Port / ProtocolVersion / Suite |
+| `hello` | 双向 | 握手自报家门（同意后双向各发一次） | Name / FP / Platform / Port / ProtocolVersion / Suite / Hello |
+| `key-init` | 发起方 → 响应方 | X25519 密钥协商：32 字节 fresh ephemeral 公钥 | Data |
+| `key-confirm` | 双向 | 应用层密钥确认：各自发送方向密钥密封的认证标签 | Data |
+| `envelope` | 双向 | 应用层密文信封：握手后一切业务帧的唯一载体 | Envelope（version/mode/sid/seq/nonce/data） |
 | `addr` | → 对端 | 本机端口变了，对方用连接 IP + Port 更新通讯录地址（好友自动信任） | Port |
 | `rename` | → 对端 | 本机改了设备名，对方更新联系人 Name（不动备注） | Name |
 | `text` | → 对端 | 文本消息（带 ID，回执按它对账） | ID / Text |
@@ -55,12 +63,14 @@ type Frame struct {
 | `folder` | → 对端 | 文件夹传输控制：begin / dir / end，按 RelPath 还原目录结构 | ID / FolderName / FolderAction / RelPath / TotalSize |
 | `folder-reply` | ← 接收方 | 文件夹预检应答：send / reject（空间不足整包拒绝） | ID / Action / Reason |
 | `xfer` | 双向 | 握手后交换未完成任务表：本机没接收完的传输 ID 列表，对端据此自动续传 | Action(state) / Xfers |
-| `bye` | 双向 | 断开 / 拒绝同意 / 「对方是自己」信号 | — |
+| `bye` | 双向 | 断开 / 拒绝同意 / 「对方是自己」信号（Bye 带签名） | Bye / Signature / Reason |
 | `ping` | → 对端 | 30s 保活（90s 无帧判离线） | — |
+
+> 自 `addr` 起的业务帧在线上**只作为 `envelope` 帧的密文载荷出现**；本表描述的是信封内层帧的语义。握手后收到明文业务帧即断开，不降级。
 
 ## 限制
 
-当前协议版本 `2`，固定套件 `BN-X25519-AESGCM-1`。不支持的版本/套件必须关闭连接，不静默降级。
+当前协议版本 `2`，固定套件 `BN-X25519-AESGCM-1`。不支持的版本/套件必须关闭连接，不静默降级。协议 v2 与信封出现之前的旧客户端**完全不互通**：旧客户端没有密钥材料，握手在 hello 校验处即失败。
 
 | 项 | 值 |
 |---|---|

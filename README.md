@@ -11,6 +11,7 @@ UI 标准遵循官方 [mygo-music](https://github.com/egoist/mygo) 示例实践�
 - **点对点直连**：不扫描网段，凭对方提供的 `ip:端口` 直接连接
 - **连接需同意**：首次连接对方必须点「同意」，已是好友自动通过（不重复弹窗）
 - **全程加密**：所有帧经 TLS 1.2+ 传输，ed25519 身份 + 指纹校验（详见[安全模型](#安全模型)）
+- **应用层密文信封**：业务帧在 TLS 之上再经 X25519 协商 + AES-256-GCM 密封，传输路径上只见密文（正文、文件名、路径不出现在线上字节里）；篡改/重放/乱序即断连，不降级明文
 - **文本 + 文件**：聊天式收发文本与任意文件；支持多选、拖拽文件进窗口发送
 - **文件夹发送**：按原目录结构发送（空目录也保留、跳过符号链接）
 - **空间预检 + 断点续传**：接收前按总量检查磁盘，不足整包拒绝；中断的半成品保留，重传只补缺口；**对方关机/断线再上线后自动继续传**（不需要重新点发送，文件夹同样支持）
@@ -29,6 +30,7 @@ UI 标准遵循官方 [mygo-music](https://github.com/egoist/mygo) 示例实践�
 | 身份 | 每台设备一对 ed25519 密钥，持久化在 `identity.json` |
 | 指纹 | 公钥 SHA-256 的 64 位十六进制，二维码里携带、UI 里展示 |
 | 传输 | TLS 1.2+，证书为密钥自签发；跳过系统 CA，改由指纹校验对端 |
+| 应用层信封 | TLS 之上第二层：X25519（长期密钥 + 轮换预密钥 + fresh ephemeral）+ AES-256-GCM，业务帧全部密封，计数器严格连续，握手后明文帧即断开 |
 | 中间人防护 | 扫码连接时校验对端指纹 == 二维码内指纹，不符即断开并提示 |
 | 首次信任 | 面对面扫码 / 双方核对指纹；之后指纹变化会触发重新确认 |
 
@@ -50,8 +52,15 @@ UI 标准遵循官方 [mygo-music](https://github.com/egoist/mygo) 示例实践�
 │ internal/      │   │ internal/proto   │   │ identity.json /    │
 │ identity       │   │ TLS 上的 JSON 行 │   │ birdnet.db (WAL) / │
 │ ed25519+证书   │   │ 帧编解码          │   │ downloads/         │
-└────────────────┘   └──────────────────┘   └────────────────────┘
+└──────┬─────────┘   └────────┬─────────┘   └────────────────────┘
+       │                      │
+┌──────▼──────────────────────▼─────────┐
+│ internal/cryptoenvelope               │
+│ X25519 协商 + AES-GCM 信封 + 签名握手  │
+└───────────────────────────────────────┘
 ```
+
+加密分层：业务帧经 cryptoenvelope 密封成 `envelope` 帧（AES-256-GCM），帧行再经 TLS 传输——TLS 是第二层保护，传输路径上每跳只见密文。
 
 **线程模型**：`Hub` 的回调全部在 goroutine 上触发；界面层通过 `win.Update(fn)` 切回主线程修改 `application` 状态。视图每帧直接读状态，**视图代码里绝不做系统调用**（见[实现约定](#关键实现约定)）。
 
@@ -74,14 +83,15 @@ mygo-bird-net/
 ├── icon/icon.png            # 应用图标（1024×1024）
 ├── build/                   # mygo 构建产物（重建会清空；需保留数据时先把 exe 复制到长期使用目录）
 └── internal/
-    ├── identity/identity.go # ed25519 密钥、自签证书、指纹、设备名
+    ├── identity/identity.go # ed25519 密钥、自签证书、指纹、设备名、应用层 X25519 密钥材料
     ├── proto/proto.go       # 传输帧定义与编解码
+    ├── cryptoenvelope/      # 应用层密文信封：envelope.go（协商/签名/ECIES）+ session.go（会话密钥与密封）
     └── chat/
         ├── hub.go           # Hub 核心：监听/拨号/同意/会话/收发
         ├── store.go         # Store：SQLite 单库（联系人/消息/设置/传输状态）+ 收件目录
         ├── legacy.go        # 旧 JSON/JSONL 一次性导入与归档
         ├── xfer.go          # 传输任务表：断点续传（transfers 表 + 重连对账）
-        └── store_test.go / hub_test.go # 存储层单测 / 真实 TLS 回环集成测试
+        └── store_test.go / hub_test.go / envelope_wire_test.go # 存储层单测 / 真实 TLS 回环集成测试 / 信封线上集成测试
 ```
 
 ## 模块详解
@@ -101,17 +111,21 @@ mygo-bird-net/
 
 ### internal/identity —— 身份与加密
 
-- `Load(dir)`：读取/生成 `identity.json`（PKCS#8 PEM 私钥 + 设备名）；设备名缺失时随机生成（`RandomName`：形容词-名词-编号）
+- `Load(dir)`：读取/生成 `identity.json`（PKCS#8 PEM 私钥 + 设备名 + 应用层 X25519 长期密钥/轮换签名预密钥/deviceId）；设备名缺失时随机生成（`RandomName`：形容词-名词-编号）；缺失的 X25519/prekey/deviceId 字段自动补齐写回
 - `TLSConfig(expectFP, isServer)`：TLS 配置；`VerifyPeerCertificate` 用 ed25519 公钥重算指纹并与 `expectFP` 比对（扫码连接时必填）
+- `SignedBundle` / `SessionHello` / `VerifySessionHello` / `PrekeySecrets`：应用层密钥协商的签名材料供给与验签（bundle + 每次连接随机 nonce，签名覆盖整体防重放）
 - `SetDeviceName`：改名并持久化
 
 ### internal/proto —— 传输帧
 
-一行 JSON 经 TLS 收发，换行分隔；文件分块的 `Data` 由 JSON 自动 base64。帧上限 4 MiB，文件分块 64 KiB。
+一行 JSON 经 TLS 收发，换行分隔；文件分块的 `Data` 由 JSON 自动 base64。帧上限 4 MiB，文件分块 64 KiB。帧分两层：**握手帧**（`hello` / `key-init` / `key-confirm`，明文但 hello 携带签名密钥材料）与**信封帧**（`envelope`，握手完成后一切业务帧的唯一载体——业务帧密封后线上不再单独出现，正文、文件名、路径、指纹只见于信封内部的密文）。
 
 | Type | 方向 | 含义 |
 |---|---|---|
-| `hello` | 双向 | 握手自报：Name / FP / Platform / Port（监听端口，供重连） |
+| `hello` | 双向 | 握手自报：Name / FP / Platform / Port（监听端口，供重连）、ProtocolVersion / Suite / Hello（签名的应用层密钥材料） |
+| `key-init` | 发起方 → 响应方 | X25519 密钥协商：32 字节 fresh ephemeral 公钥（明文帧，仅握手阶段允许） |
+| `key-confirm` | 双向 | 应用层密钥确认：用各自发送方向密钥密封的认证标签（明文帧，仅握手阶段允许） |
+| `envelope` | 双向 | 应用层密文信封：握手后**一切业务帧**的唯一载体（version/mode/sid/seq/nonce/data） |
 | `addr` | → 对端 | 本机端口变了：对方用连接 IP + Port 更新通讯录地址（好友直接信任） |
 | `rename` | → 对端 | 本机改了设备名，对方更新联系人 Name（不动备注） |
 | `text` | → 对端 | 文本消息（带 ID，回执按它对账） |
@@ -124,8 +138,21 @@ mygo-bird-net/
 | `file-end` | → 对端 | 传输完成 |
 | `folder` | → 对端 | 文件夹传输：begin / dir / end（按 RelPath 还原结构） |
 | `folder-reply` | ← 接收方 | 文件夹预检应答：send / reject（空间不足整包拒绝） |
-| `bye` | 双向 | 断开 / 拒绝 / 「对方是自己」信号 |
+| `xfer` | 双向 | 未完成任务表：握手后双方各发一次，供断线自动续传对账 |
+| `bye` | 双向 | 断开 / 拒绝 / 「对方是自己」信号（带签名，密封在信封内；握手前的协议版本拒绝例外，走明文） |
 | `ping` | → 对端 | 30s 保活（90s 无帧判离线） |
+
+> 表中 `addr` 及以下的业务帧**不会以明文出现在线上**：握手完成后它们全部被密封进 `envelope` 帧，表格描述的是信封内层载荷的语义；握手后收到明文业务帧即断开，不降级。当前协议版本 `2`、固定套件 `BN-X25519-AESGCM-1`，版本或套件不符立即拒绝，与信封出现之前的旧客户端不互通。
+
+### internal/cryptoenvelope —— 应用层密文信封
+
+TLS 之上的**第二层应用层加密**：X25519 密钥协商 + HKDF-SHA256 派生双向会话密钥 + AES-256-GCM 信封 + Ed25519 签名握手。纯算法包，无网络、无状态持久化；密钥材料来自 internal/identity，接线在 internal/chat。
+
+- **密钥协商**：hello 携带签名的密钥 bundle（指纹/deviceId/长期 X25519 公钥/轮换签名预密钥）+ 每次连接随机 nonce；发起方再出 fresh ephemeral，三个 DH 拼合后以 transcript 哈希为 salt 经 HKDF 派生 **A>B / B>A 两个方向独立密钥**与会话 ID（sid）——每次连接密钥全新，跨会话重放必然失败
+- `EstablishInitiator` / `EstablishResponder`：协商两侧入口（生成 ephemeral、验证签名 hello、算 DH、派生密钥与 sid）
+- `SealSession` / `OpenSession`：业务帧 canonical JSON → AES-256-GCM 密封/解开；nonce 由严格连续计数器派生（`"BNv"` 域），AAD 绑定发送者/接收者指纹 + sid + seq——篡改、重放、乱序、跨会话一律拒绝
+- `KeyConfirm` / `CheckConfirm`：握手后的双向密钥确认（独立 `"BNc"` nonce 域，杜绝与业务帧同 key 同 nonce 的 GCM 复用）
+- `SealECIES` / `OpenECIES`：离线单条消息信封（fresh ephemeral + 发送者签名），为规划中的密文中继预留，在线路径未使用
 
 ### internal/chat —— 核心枢纽
 
@@ -133,6 +160,7 @@ mygo-bird-net/
 
 - `Listen(port)` 监听（占用返回错误，由应用层弹框协商）、`Relisten(port)` 换端口（先在新端口监听成功再关旧的，失败不影响旧服务）；`Connect(addr, expectFP)` 拨号（TCP 10s 超时；握手/发 hello 30s；**等待对方同意无超时**，用户可 `CancelConnect` 取消）
 - 同意流程：入站先注册 pending 再回调 `OnPairRequest` 等界面答复；`Respond(id, allow)` 同意路径回发 hello + 保存联系人，保证双方列表一致
+- **应用层密钥协商**：hello 互认后经 `key-init` + 双向 `key-confirm`（15 秒时限）用 cryptoenvelope 派生双向会话密钥；失败/版本不认/超时即断连，不降级明文。协商通过后 `session.write` / 读循环统一 `SealSession`/`OpenSession`——线上业务帧只见 envelope 密文，篡改/重放/乱序/明文帧一律断开且不落库
 - **已是好友自动同意**：通讯录里已有对端指纹则跳过询问（对方重连即自动上线）
 - **禁止自连**：入站发现对端指纹 == 本机 → 回 `bye`；出站收到 `bye` 或本机指纹 → 报「不能添加自己」；启动时清理历史自连联系人
 - 发送：`SendText`（消息带 ID）；`SendFile` / `SendFolder`（先经 `file-reply`/`folder-reply` 做空间与同名预检，再发分块；文件夹按原结构、空目录也还原、跳过符号链接）；相同文件直接复用、半成品可断点续传；300ms 节流的进度回调（文件夹按整体汇总）
@@ -160,7 +188,7 @@ mygo-bird-net/
 ```
 A 生成二维码 birdnet://ip1,ip2,...:port/<指纹64>/<设备名>
 B 扫码解析 → 依次尝试各地址 TCP 连接 → TLS 握手（校验指纹）
-A 弹「连接请求」（已是好友则自动同意）→ 同意 → 双向 hello → 会话建立
+A 弹「连接请求」（已是好友则自动同意）→ 同意 → 双向 hello → X25519 密钥协商 + 双向 key-confirm → 会话建立（此后线上只有 envelope 密文帧）
 ```
 
 **发文件**：`file-offer(ID/name/size)` → 接收方立即创建下载文件 → `file-chunk×N` → `file-end` → 双方各自记入聊天记录（接收方记 `Path`，发送方记原路径）。
@@ -222,7 +250,8 @@ BirdNet 是 immediate-mode UI，以下纪律直接决定性能与正确性：
 
 ## 测试
 
-- `internal/chat/hub_test.go`：**真实回环集成测试**——两个 Hub 通过 TLS 回环连接，覆盖文本/文件/文件夹传输、同意流程、取消连接、改名同步、自动同意、自连拒绝、随机命名、联系人持久化、协议帧往返
+- `internal/chat/hub_test.go`：**真实回环集成测试**——两个 Hub 通过 TLS 回环连接（完整信封握手），覆盖文本/文件/文件夹传输、同意流程、取消连接、改名同步、自动同意、自连拒绝、随机命名、联系人持久化、协议帧往返
+- `internal/chat/envelope_wire_test.go`：**信封线上集成测试**——手工编写的线上对端经真实 TLS + 完整协商接入 Hub，断言线上字节只有密文信封（不含正文/文件名/指纹），并注入篡改/重放/乱序/跨会话信封与明文帧验证 fail-closed（断开且不落库）
 - `main_test.go` 等：`ui.NewTester` headless 视图测试，覆盖界面渲染、文件气泡定位按钮、拖放接收、回车发送后焦点保持
 - 运行：`go test ./...`
 

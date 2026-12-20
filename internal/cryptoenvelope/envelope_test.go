@@ -173,6 +173,35 @@ func TestKeyConfirmContextBinding(t *testing.T) {
 	}
 }
 
+// TestKeyConfirmDoesNotReuseTrafficNonce key-confirm 与首个业务信封都发生在
+// 会话 seq 0、使用同一个方向密钥：两者必须落在不同的 nonce 空间，否则同 key
+// 同 nonce 加密不同明文是灾难性的 GCM nonce 复用（明文异或泄露 + 认证密钥
+// 可恢复、后续帧可伪造）。判据：key-confirm 的密文绝不能被当作 seq 0 的
+// 业务信封解开——能解开即证明两者同 nonce 同 AAD。
+func TestKeyConfirmDoesNotReuseTrafficNonce(t *testing.T) {
+	key := bytes.Repeat([]byte{7}, 32)
+	tag, err := KeyConfirm(key, "sid", "a", "b", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sk := &SessionKey{SendKey: key, RecvKey: key}
+	asFrame := &Envelope{Version: Version, Mode: "session", SID: "sid", Seq: 0, Nonce: makeNonce(0), Data: tag}
+	if _, err := OpenSession(sk, "sid", "a", "b", asFrame); err == nil {
+		t.Fatal("key-confirm 与业务信封共用 seq 0 nonce：AES-GCM nonce 复用")
+	}
+	// 正常路径不受影响：confirm 可校验、seq 0 业务信封照常开合。
+	if err := CheckConfirm(key, "sid", "a", "b", 0, tag); err != nil {
+		t.Fatal(err)
+	}
+	env, err := SealSession(sk, "sid", "a", "b", "traffic")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenSession(sk, "sid", "a", "b", env); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestHelloRejectsTamperAndWrongIdentity(t *testing.T) {
 	p := newTestParty(t, 5)
 	bad := p.hello
