@@ -29,9 +29,13 @@ AGENTS.md）；架构总览与线程模型见 `docs/architecture.md`。
 
     go build ./...            # 纯 Go 无 cgo，Linux 容器可编译（接线时已验证）
     go vet ./...
-    go tool mygo vet ./...    # mygo 框架 vet（依赖经 go.mod tool 指令自带）
     go test ./...             # 不依赖任何外部服务：SQLite 纯 Go、集成测试
                               # 是 TLS 回环（127.0.0.1 互连）、视图测试 headless
+    go tool mygo vet          # mygo 框架 vet（依赖经 go.mod tool 指令自带）。
+                              # ⚠️ 参数是「app 目录」不是包模式：mygo vet ./...
+                              # 把 ./... 当目录 chdir——Linux 上确定性失败
+                              # （issue #3），Windows 上「能跑」是 chdir 平台
+                              # 怪癖（吞错、等效当前目录），不是正确用法。
 
 正式产物用 `go tool mygo build`（Windows 上 = `build.cmd`：带图标、无控制台窗口，
 产物在 `build/windows-amd64/`，**重建会清空该目录**——要保留数据先把 exe 复制到

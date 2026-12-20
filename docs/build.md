@@ -57,7 +57,7 @@ print(subsys)   # 2=GUI（无命令行窗口），3=console
 ```bash
 gofmt -l .                   # 格式检查
 go vet ./...                 # 标准 vet
-go tool mygo vet ./...       # mygo 框架的额外检查
+go tool mygo vet            # mygo 框架的额外检查（参数是 app 目录，不是包模式）
 go test ./...                # 全部测试
 ```
 
@@ -107,6 +107,6 @@ go tool mygo build android   # 产物在 build/ 下
 
 ## 本机验证清单（发布前）
 
-1. `gofmt -l .` 无输出、`go vet` / `mygo vet` / `go test ./...` 全绿
+1. `gofmt -l .` 无输出、`go vet ./...` / `go tool mygo vet` / `go test ./...` 全绿
 2. 把 exe 复制到临时冒烟目录后启动 6–8s，`tasklist` 确认进程存在，`taskkill //F //IM BirdNet.exe` 清理
 3. 把 `BirdNet.exe` 复制到长期使用目录后启动，确认 `BirdNetData/identity.json` 与 `BirdNetData/birdnet.db` 出现在 exe 同级 `BirdNetData/`、下载目录为 exe 同级 `downloads/`，且 `%APPDATA%\BirdNet` 没有生成数据

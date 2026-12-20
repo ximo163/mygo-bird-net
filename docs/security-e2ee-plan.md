@@ -177,7 +177,7 @@ Android：等用户安装 NDK 后，为 `arm64-v8a` 配置 `CC=<ndk>/toolchains/
 - 两个真实 Hub 完成扫码式 E2EE：文本、文件、文件夹、空目录、隐藏名、已读、同名策略、断线/重启续传全部通过。
 - 隔离目录运行 GUI，确认 `BirdNetData/birdnet.db` 为加密文件、下载仍落 exe 同级 `downloads/`，`%APPDATA%` 无数据。
 - Windows cgo GUI exe 构建成功；Android NDK 就绪后完成 arm64 构建和真机验证。
-- `gofmt -l .`、`go vet ./...`、`go test ./...`、`go tool mygo vet ./...` 全绿，并按项目规则提交文档和代码。
+- `gofmt -l .`、`go vet ./...`、`go test ./...`、`go tool mygo vet` 全绿，并按项目规则提交文档和代码。
 
 ## 主要风险
 
