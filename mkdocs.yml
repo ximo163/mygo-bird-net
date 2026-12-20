@@ -50,7 +50,10 @@ nav:
       - internal/identity（身份与加密）: modules/identity.md
       - internal/cryptoenvelope（应用层密文信封）: modules/cryptoenvelope.md
       - internal/proto（传输帧）: modules/proto.md
+      - internal/relay（密文中继服务）: modules/relay.md
+      - internal/relayclient（中继客户端）: modules/relayclient.md
   - 协议与流程: protocol.md
+  - 中继部署: relay-deploy.md
   - 数据存储: storage.md
   - 构建与部署: build.md
   - 实现约定: conventions.md

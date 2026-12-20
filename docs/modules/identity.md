@@ -1,6 +1,6 @@
 # internal/identity（身份与加密）
 
-每台设备的长期身份：一对 **ed25519** 密钥 + 自签 TLS 证书 + 设备名，外加应用层加密（在线直连密文信封，已启用；离线密文中继规划见 `plans/`）用的 **长期 X25519 私钥**、**轮换签名预密钥**与持久 `deviceId`，全部持久化在 `identity.json`。本包无外部依赖，被 internal/chat 与 main 包共同使用。
+每台设备的长期身份：一对 **ed25519** 密钥 + 自签 TLS 证书 + 设备名，外加应用层加密（在线直连密文信封与离线 ECIES 信封，均已启用——后者承载密文中继的离线私聊，见[协议与流程](../protocol.md)）用的 **长期 X25519 私钥**、**轮换签名预密钥**与持久 `deviceId`，全部持久化在 `identity.json`。本包无外部依赖，被 internal/chat、internal/relay（中继服务身份）与 main 包共同使用。
 
 ## identity.json
 
@@ -46,6 +46,7 @@
 | `(id) SessionHello()` / `VerifySessionHello(h, cert)` | 生成 / 验证一次连接的握手材料：bundle + 32 字节随机 nonce，签名覆盖「bundle + nonce」整体，防重放 |
 | `(id) SessionSecrets()` | 长期 X25519 私钥（会话 ECDH 用） |
 | `(id) PrekeySecrets(keyID)` | 按 ID 取当前或上一把（未过期）签名预密钥；已过期则拒绝 |
+| `(id) CertificateDER()` | 本机自签证书（叶证书）的 DER 编码——中继服务用它计算客户端钉扎的 SPKI SHA-256 pin（见 [internal/relay](relay.md)） |
 | `(id) Sign/Verify/VerifyPeer` | ed25519 签名与验签（VerifyPeer 用对端证书内公钥） |
 | `FingerprintOfCert/FingerprintOfTLS(cert)` | 从已验证证书派生设备指纹（公钥 SHA-256 hex），是会话/联系人身份的唯一来源 |
 | `ErrFingerprintMismatch` | 指纹不匹配哨兵错误：`TLSConfig` 钉扎失败时用 `%w` 包装，上层 `errors.Is` 识别后停止自动重连 |

@@ -4,6 +4,7 @@ package chat
 // 在线配对交换 relay-info → 断开 → 离线文本经密文信封投递 → 对端轮询解密落库。
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"

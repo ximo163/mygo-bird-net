@@ -18,6 +18,12 @@
 | 数据目录禁止放网盘同步盘 / 网络共享 | WAL 依赖 `-shm` 共享内存与本地文件锁，同步客户端中途复制 `.db` 而忽略 `-wal` 会损坏库；`instance.lock` 只能挡多进程，挡不住外部同步 |
 | Android 完整构建仍需 NDK | `go tool mygo build android` 需要 Android Studio / NDK；裸 `GOOS=android GOARCH=arm64 go build ./...` 会失败在 mygo 框架自身的 `purego`/`internal/mobile` 依赖（**SQLite 驱动本身已验证纯 Go 可交叉编译**） |
 | 群聊 / BT 的表已建但未启用 | `conversation_members` / `read_receipts` / `files` / `transfer_pieces` 为后续阶段预留，当前版本不写入 |
+| 中继三表是临时结构 | `relay_config` / `relay_peers` / `relay_outbox` 直接建在 `dbSchema` 里，待阶段 4 的 schema 迁移框架并入正式迁移链 |
+| 中继只见密文但见元数据 | 中继观察得到路由关系（谁投递到哪个邮箱）、IP、时间与密文大小；对元数据敏感的用户应自建中继。恶意中继可延迟/丢弃消息（可用性），但读不到内容也伪造不了通过端到端认证的信封 |
+| 离线私聊仅文本 | 阶段 3 的离线通道只受理文本消息；文件/文件夹不在离线通道受理（对端上线后直连发送） |
+| 离线投递需先直连过一次 | 对端的离线加密材料（公钥/签名 bundle）只在直连握手时缓存——从未直连过的联系人无法离线投递；轮换预密钥过期后长期不再直连的联系人同样失效 |
+| 离线消息无送达回执 | 「已投到本机发件队列」不代表对方已收到；离线消息没有已读回执链路 |
+| 中继配置暂无 GUI | `ConfigureRelay`/`ClearRelay` 是核心层 API，界面层的配置弹窗在后续 UI 阶段落地 |
 | 消息列表仍是固定 200 条窗口 | 数据库已支持索引分页，但 UI 还没做「向上滚动加载更多」 |
 
 ## 可能的改进方向

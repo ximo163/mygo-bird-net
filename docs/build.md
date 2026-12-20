@@ -52,6 +52,16 @@ subsys = struct.unpack_from('<H', data, pe+24+68)[0]
 print(subsys)   # 2=GUI（无命令行窗口），3=console
 ```
 
+## 中继服务（birdnet-relay）
+
+中继是**独立控制台程序**（`cmd/birdnet-relay`），不走 mygo 打包（无图标、无安装器），普通 `go build` 即可：
+
+```bash
+go build -o /path/to/relaydir/birdnet-relay ./cmd/birdnet-relay   # Windows 加 .exe
+```
+
+数据目录在中继 exe 同级 `BirdNetData/`（与客户端同一硬性布局）。启动参数、pin 分发、配额与备份见[中继部署](relay-deploy.md)。
+
 ## 静态检查与测试
 
 ```bash

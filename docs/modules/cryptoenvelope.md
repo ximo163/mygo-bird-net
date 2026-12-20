@@ -1,6 +1,6 @@
 # internal/cryptoenvelope（应用层密文信封）
 
-TLS 之上的**第二层应用层加密**：X25519 密钥协商 + HKDF-SHA256 派生双向会话密钥 + AES-256-GCM 信封 + Ed25519 签名握手。在线直连的业务帧经它密封后线上只剩 nonce/计数器/密文（接线与流程见[协议与流程](../protocol.md)「应用层密文信封」节）；离线 ECIES 信封为中继阶段的离线私聊预留（`SealECIES`/`OpenECIES`，当前在线路径未使用）。本包纯算法、无网络、无状态持久化，密钥材料来自 [internal/identity](identity.md)。
+TLS 之上的**第二层应用层加密**：X25519 密钥协商 + HKDF-SHA256 派生双向会话密钥 + AES-256-GCM 信封 + Ed25519 签名握手。在线直连的业务帧经它密封后线上只剩 nonce/计数器/密文（接线与流程见[协议与流程](../protocol.md)「应用层密文信封」节）；离线 ECIES 信封（`SealECIES`/`OpenECIES`）承载密文中继的离线私聊（见[协议与流程](../protocol.md)「密文中继协议」节）。本包纯算法、无网络、无状态持久化，密钥材料来自 [internal/identity](identity.md)。
 
 ## 密钥协商（在线会话）
 
@@ -38,7 +38,7 @@ type Envelope struct { Version, Mode, SID, Seq, Nonce, Data, MAC, Ephemeral, Sig
 | `KeyConfirm` / `CheckConfirm` | 密钥确认：常量消息经 seq 0 密封/校验；nonce 用**独立域 `"BNc"`**——与业务帧 nonce 域分离，杜绝同 key 同 nonce 的 GCM 复用（见下） |
 | `NewInitiator` / `EstablishInitiator` / `EstablishResponder` | 协商两侧入口：生成 ephemeral、验证签名 hello、算 DH、派生双向密钥与 sid |
 | `VerifyHello` / `HelloSigningBytes` / `VerifyBundle` / `BundleSigningBytes` | 签名握手/离线 bundle 的规范化签名输入与验签 |
-| `SealECIES` / `OpenECIES` | 离线单条消息信封（fresh ephemeral + 发送者 Ed25519 签名 + MAC），为中继离线私聊预留 |
+| `SealECIES` / `OpenECIES` | 离线单条消息信封（fresh ephemeral + 发送者 Ed25519 签名 + MAC），密文中继的离线私聊载体：`Seq` 字段携带目标预密钥 ID，接收方按它取预密钥试解密；AEAD 认证失败即拒绝（不进入验签） |
 
 ## 安全纪律
 

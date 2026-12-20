@@ -12,6 +12,7 @@ UI 标准遵循官方 [mygo-music](https://github.com/egoist/mygo) 示例实践�
 - **连接需同意**：首次连接对方必须点「同意」，已是好友自动通过（不重复弹窗）
 - **全程加密**：所有帧经 TLS 1.2+ 传输，ed25519 身份 + 指纹校验（详见[安全模型](#安全模型)）
 - **应用层密文信封**：业务帧在 TLS 之上再经 X25519 协商 + AES-256-GCM 密封，传输路径上只见密文（正文、文件名、路径不出现在线上字节里）；篡改/重放/乱序即断连，不降级明文
+- **离线私聊（密文中继）**：可选配置独立中继服务后，对方不在线也能发文本——消息经 ECIES 信封密封后投进对方的中继邮箱（中继只见密文，明文业务帧协议层拒绝），对方上线后轮询取回、验签解密落库；pin 钉扎禁止静默 TOFU，at-least-once 投递 + 幂等去重，不丢不重
 - **文本 + 文件**：聊天式收发文本与任意文件；支持多选、拖拽文件进窗口发送
 - **文件夹发送**：按原目录结构发送（空目录也保留、跳过符号链接）
 - **空间预检 + 断点续传**：接收前按总量检查磁盘，不足整包拒绝；中断的半成品保留，重传只补缺口；**对方关机/断线再上线后自动继续传**（不需要重新点发送，文件夹同样支持）
@@ -33,6 +34,7 @@ UI 标准遵循官方 [mygo-music](https://github.com/egoist/mygo) 示例实践�
 | 应用层信封 | TLS 之上第二层：X25519（长期密钥 + 轮换预密钥 + fresh ephemeral）+ AES-256-GCM，业务帧全部密封，计数器严格连续，握手后明文帧即断开 |
 | 中间人防护 | 扫码连接时校验对端指纹 == 二维码内指纹，不符即断开并提示 |
 | 首次信任 | 面对面扫码 / 双方核对指纹；之后指纹变化会触发重新确认 |
+| 中继（可选） | 离线消息经 ECIES 信封密封后投递，中继只见密文；客户端钉扎中继证书 SPKI pin（禁止静默 TOFU）；邮箱 secret/capability 中继只存哈希，认证用 HMAC 挑战应答 |
 
 ## 架构总览
 
@@ -58,9 +60,19 @@ UI 标准遵循官方 [mygo-music](https://github.com/egoist/mygo) 示例实践�
 │ internal/cryptoenvelope               │
 │ X25519 协商 + AES-GCM 信封 + 签名握手  │
 └───────────────────────────────────────┘
+
+┌── cmd/birdnet-relay（独立中继进程） ──┐
+│  internal/relay：TLS 服务 + 邮箱/能力  │
+│  认证 + 密文队列（TTL/配额/限流）      │
+└───────────────────────────────────────┘
+        ▲ TLS + pin 钉扎（禁止静默 TOFU）
+┌───────┴───────────────────────────────┐
+│ internal/relayclient（chat 的依赖）    │
+│ 注册/认证/提交/轮询/ACK + 断线退避     │
+└───────────────────────────────────────┘
 ```
 
-加密分层：业务帧经 cryptoenvelope 密封成 `envelope` 帧（AES-256-GCM），帧行再经 TLS 传输——TLS 是第二层保护，传输路径上每跳只见密文。
+加密分层：业务帧经 cryptoenvelope 密封成 `envelope` 帧（AES-256-GCM），帧行再经 TLS 传输——TLS 是第二层保护，传输路径上每跳（包括中继）只见密文。中继是独立进程，只存储/转发已密封信封：它能看到路由句柄、时间与密文大小，看不到正文、文件名、路径或群名。
 
 **线程模型**：`Hub` 的回调全部在 goroutine 上触发；界面层通过 `win.Update(fn)` 切回主线程修改 `application` 状态。视图每帧直接读状态，**视图代码里绝不做系统调用**（见[实现约定](#关键实现约定)）。
 
@@ -86,12 +98,17 @@ mygo-bird-net/
     ├── identity/identity.go # ed25519 密钥、自签证书、指纹、设备名、应用层 X25519 密钥材料
     ├── proto/proto.go       # 传输帧定义与编解码
     ├── cryptoenvelope/      # 应用层密文信封：envelope.go（协商/签名/ECIES）+ session.go（会话密钥与密封）
+    ├── relay/               # 密文中继服务：TLS 服务 + 邮箱/能力认证 + 密文队列（TTL/配额/限流）+ 信封白名单
+    ├── relayclient/         # 中继客户端：pin 钉扎、注册/认证、提交/轮询/ACK、断线退避
     └── chat/
         ├── hub.go           # Hub 核心：监听/拨号/同意/会话/收发
-        ├── store.go         # Store：SQLite 单库（联系人/消息/设置/传输状态）+ 收件目录
+        ├── store.go         # Store：SQLite 单库（联系人/消息/设置/传输状态/中继三表）+ 收件目录
         ├── legacy.go        # 旧 JSON/JSONL 一次性导入与归档
         ├── xfer.go          # 传输任务表：断点续传（transfers 表 + 重连对账）
-        └── store_test.go / hub_test.go / envelope_wire_test.go # 存储层单测 / 真实 TLS 回环集成测试 / 信封线上集成测试
+        ├── relay.go         # 密文中继接线：离线私聊密封/投递/轮询/幂等落库
+        └── store_test.go / hub_test.go / envelope_wire_test.go / relay_e2e_test.go # 存储层单测 / 真实 TLS 回环集成测试 / 信封线上集成测试 / 中继端到端测试
+
+cmd/birdnet-relay/           # 独立中继服务（控制台程序）：main.go + data_dir.go（exe 同级 BirdNetData/）
 ```
 
 ## 模块详解
@@ -139,6 +156,7 @@ mygo-bird-net/
 | `folder` | → 对端 | 文件夹传输：begin / dir / end（按 RelPath 还原结构） |
 | `folder-reply` | ← 接收方 | 文件夹预检应答：send / reject（空间不足整包拒绝） |
 | `xfer` | 双向 | 未完成任务表：握手后双方各发一次，供断线自动续传对账 |
+| `relay-info` | → 对端 | 本机中继收件地址公告：RelayURL / RelayPin / RelayHandle / RelayCapability（只经密文会话传输） |
 | `bye` | 双向 | 断开 / 拒绝 / 「对方是自己」信号（带签名，密封在信封内；握手前的协议版本拒绝例外，走明文） |
 | `ping` | → 对端 | 30s 保活（90s 无帧判离线） |
 
@@ -152,7 +170,7 @@ TLS 之上的**第二层应用层加密**：X25519 密钥协商 + HKDF-SHA256 �
 - `EstablishInitiator` / `EstablishResponder`：协商两侧入口（生成 ephemeral、验证签名 hello、算 DH、派生密钥与 sid）
 - `SealSession` / `OpenSession`：业务帧 canonical JSON → AES-256-GCM 密封/解开；nonce 由严格连续计数器派生（`"BNv"` 域），AAD 绑定发送者/接收者指纹 + sid + seq——篡改、重放、乱序、跨会话一律拒绝
 - `KeyConfirm` / `CheckConfirm`：握手后的双向密钥确认（独立 `"BNc"` nonce 域，杜绝与业务帧同 key 同 nonce 的 GCM 复用）
-- `SealECIES` / `OpenECIES`：离线单条消息信封（fresh ephemeral + 发送者签名），为规划中的密文中继预留，在线路径未使用
+- `SealECIES` / `OpenECIES`：离线单条消息信封（fresh ephemeral + 发送者签名 + MAC），密文中继的离线私聊载体——`Seq` 携带目标预密钥 ID，接收方按它取预密钥试解密
 
 ### internal/chat —— 核心枢纽
 
@@ -178,9 +196,31 @@ TLS 之上的**第二层应用层加密**：X25519 密钥协商 + HKDF-SHA256 �
 | `conv_state` | 每个会话的未读数（打开清零，重启保留） |
 | `settings` | 同名处理策略（suffix / ask）+ 固定监听端口（`listen_port`） |
 | `transfers` | 未完成的传输任务（ID/方向/对端/路径/大小），重连后据此自动续传，完成即删，7 天过期；`files` / `transfer_pieces` 为 BT 预留 |
+| `relay_config` / `relay_peers` / `relay_outbox` | 中继三表（临时结构，阶段 4 并入正式迁移）：本机中继配置与邮箱凭证 / 每个联系人的离线加密材料与投递地址 / 待投递的密封信封队列（入队幂等 + 退避重试） |
 | `downloads/` | 收到的文件（重名加 ` (1)`）；文件夹按原结构落盘（同名加 `.年月日时分秒`）；点开头的隐藏名（`.cargo`）加尾缀后仍保留原名；半成品保留供续传。**文件本体不入库**，库里只存路径与大小 |
 
 首次启动由 `legacy.go` 在**一个事务**里导入旧 `contacts.json` / `history/*.jsonl` / `unread.json` / `settings.json` / `transfers.json`，成功后归档到 `legacy-backup/`（保留不删）；失败回滚下次重试。详见[数据存储](docs/storage.md)。
+
+### internal/relay —— 密文中继服务
+
+独立控制台程序 `cmd/birdnet-relay`（不塞进 GUI 进程）：TLS 服务（自签 Ed25519 证书，同数据目录重启 pin 不变）+ 邮箱/能力认证 + 密文队列。协议为 TLS 上的 JSONL（无 WebSocket）：`register-inbox` / `auth-challenge` / `auth-response` / `submit` / `poll` / `ack` / `cancel` / `revoke` / `ping`（`group-admin` 待群聊阶段启用，当前显式返回未启用）。
+
+- **只见密文**：信封白名单校验拒绝一切明文业务帧（text/file-offer/folder 等）；表只存句柄/哈希/密文 BLOB/摘要/大小/过期时间；`secure_delete=ON`（不宣称 forensic 擦除 WAL/free-page）
+- **邮箱/能力认证**：handle/secret/capability 三元组由客户端随机生成，中继只存 SHA-256 哈希；认证是 HMAC 挑战应答（`HMAC-SHA256(key=SHA256(secret), 域+handle+nonce)`），secret 永不上线；读写分离——poll/ack/revoke 需邮箱认证，submit/cancel 只需 scoped capability
+- **配额与 TTL**：默认每邮箱 64 MiB / 10,000 条、TTL 7 天、信封上限 4 MiB、每 IP 令牌桶限流——全部命令行可配
+- **at-least-once**：poll 不删除，ack 才删；重复提交同 `(handle,msgId)` 幂等
+- 部署与运维（pin 分发、备份、滥用防护）见手册[中继部署](docs/relay-deploy.md)
+
+### internal/relayclient —— 中继客户端
+
+- **pin 纪律**：`New(addr, pin)` 的 pin 必填（SPKI SHA-256，64 hex）——不存在无 pin 的连接路径，禁止静默 TOFU；TLS 跳过系统 CA 改由 SPKI pin 钉扎，证书有效期仍校验；地址可变，pin 不可静默变
+- `Register`（幂等注册）/ `Connect`（认证长连接）/ `Poll` / `Ack`（幂等）/ `Submit` / `Cancel` / `Ping` / `RotateCapability` / `DeleteInbox`；同连接请求串行对账，单次往返限 30 秒
+- `NewBackoff`：断线退避（翻倍封顶，成功归零）
+- `bnrelay://主机:端口/<pin>` URL：`ParseURL` / `FormatURL`——中继启动时打印，由运维分发给用户粘贴
+
+### internal/chat 的中继接线（relay.go）
+
+私聊中继为可选：在线永远优先直连；对方不在线时，文本消息经 ECIES 信封密封后投递到对方的中继邮箱（`relay-info` 帧在密文会话里交换收件地址，对端加密材料在每次直连握手时缓存）。离线消息立即记入本机发件（语义：已投到本机发件队列）+ 入 `relay_outbox` 退避重试队列；接收侧长连接轮询取回，逐只试解密验签落库（按消息 ID 幂等去重）后 ack。阶段 3 只支持离线文本。
 
 ## 通信流程
 
@@ -231,6 +271,10 @@ go test ./...
 
 # Android：需 Android Studio / NDK
 go tool mygo build android   # 产物在 build/ 下
+
+# 中继服务（独立控制台程序，不走 mygo 打包）
+go build -o /path/to/relaydir/birdnet-relay ./cmd/birdnet-relay
+# 部署与 pin 分发见手册「中继部署」页
 ```
 
 > 注意：普通 `go build` 编出的 exe **没有图标且带命令行窗口**——图标等 Windows 资源
@@ -252,6 +296,9 @@ BirdNet 是 immediate-mode UI，以下纪律直接决定性能与正确性：
 
 - `internal/chat/hub_test.go`：**真实回环集成测试**——两个 Hub 通过 TLS 回环连接（完整信封握手），覆盖文本/文件/文件夹传输、同意流程、取消连接、改名同步、自动同意、自连拒绝、随机命名、联系人持久化、协议帧往返
 - `internal/chat/envelope_wire_test.go`：**信封线上集成测试**——手工编写的线上对端经真实 TLS + 完整协商接入 Hub，断言线上字节只有密文信封（不含正文/文件名/指纹），并注入篡改/重放/乱序/跨会话信封与明文帧验证 fail-closed（断开且不落库）
+- `internal/chat/relay_e2e_test.go`：**中继离线私聊端到端测试**——真实中继服务 + 两个真实 Hub，覆盖离线文本全链路（含中继库明文哨兵扫描）、幂等去重、outbox 退避补投、pin 纪律
+- `internal/relay/`：**中继服务测试**——真实 TLS 回环端到端：全链路、明文业务帧显式拒绝、密文存储哨兵验证、认证失败、错误 pin 全失败路径、配额/TTL/限流/撤回/吊销
+- `internal/relayclient/`：URL 解析、pin 必填纪律、凭证生成、退避序列
 - `main_test.go` 等：`ui.NewTester` headless 视图测试，覆盖界面渲染、文件气泡定位按钮、拖放接收、回车发送后焦点保持
 - 运行：`go test ./...`
 

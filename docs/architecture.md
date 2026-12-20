@@ -26,11 +26,24 @@ BirdNet 是单项目双端应用（Windows + Android 共用同一份 Go 代码�
 │ internal/cryptoenvelope               │
 │ X25519 协商 + AES-GCM 信封 + 签名握手  │
 └───────────────────────────────────────┘
+
+┌── cmd/birdnet-relay（独立中继进程） ──┐
+│  internal/relay：TLS 服务 + 邮箱/能力  │
+│  认证 + 密文队列（TTL/配额/限流）      │
+└───────────────────────────────────────┘
+        ▲ TLS + pin 钉扎
+        │ （bnrelay:// URL，禁止静默 TOFU）
+┌───────┴───────────────────────────────┐
+│ internal/relayclient（chat 的依赖）    │
+│ 注册/认证/提交/轮询/ACK + 断线退避     │
+└───────────────────────────────────────┘
 ```
 
-依赖方向严格单向：main → chat → {identity, proto, cryptoenvelope}；identity → cryptoenvelope（bundle/hello 结构）。cryptoenvelope、identity 和 proto 不依赖任何上层包。
+依赖方向严格单向：main → chat → {identity, proto, cryptoenvelope, relayclient}；relayclient → relay（共享帧定义）；relay → identity（中继身份复用同一套证书体系）；identity → cryptoenvelope（bundle/hello 结构）。cryptoenvelope、identity 和 proto 不依赖任何上层包。
 
-加密分层：业务帧经 cryptoenvelope 密封成 `envelope` 帧（AES-256-GCM），帧行再经 TLS 传输——TLS 是第二层保护，传输路径上每跳只见密文。
+**中继是独立进程**（`cmd/birdnet-relay` 控制台程序），不在 GUI 进程内：它只存储/转发已密封的信封，只见路由句柄与密文大小，看不到正文/文件名/路径/群名。离线私聊的路径是：发送方 ECIES 密封 → relayclient 投递 → 中继密文队列 → 接收方轮询取回验签解密（见[协议与流程](protocol.md)「密文中继协议」节）。
+
+加密分层：业务帧经 cryptoenvelope 密封成 `envelope` 帧（AES-256-GCM），帧行再经 TLS 传输——TLS 是第二层保护，传输路径上每跳（包括中继）只见密文。
 
 ## 线程模型
 
@@ -56,8 +69,9 @@ goroutine（网络）                     主线程（UI 帧循环）
 | 窗口、draft、聊天滚动、弹窗开关、二维码勾选、IP 缓存、toast、传输进度 | `application`（main 包） | 进程内 |
 | 会话、pending 同意请求、监听端口 | `Hub`（chat 包） | 进程内 |
 | 身份、设备名 | `Identity`（identity 包） | 持久化 `identity.json` |
-| 联系人、聊天记录、设置、传输任务 | `Store`（chat 包） | 持久化 `birdnet.db`（WAL） |
+| 联系人、聊天记录、设置、传输任务、中继配置/对端材料/离线投递队列 | `Store`（chat 包） | 持久化 `birdnet.db`（WAL） |
 | 收到的文件 | `downloads/`（文件系统） | 持久化；库里只存路径与大小 |
+| 中继密文队列、中继身份 | `relay` 包的 `relay.db` / `identity.json`（独立中继进程，exe 同级 `BirdNetData/`） | 持久化；TTL 过期即清 |
 | 实例锁 | `instance.lock`（main 包） | 进程内持有，退出删除 |
 
 ## 关键事件流

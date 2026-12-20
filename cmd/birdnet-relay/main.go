@@ -12,30 +12,12 @@ import (
 	"log"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"syscall"
 	"time"
 
 	"birdnet/internal/relay"
 	"birdnet/internal/relayclient"
 )
-
-// dataDir 返回中继的数据目录：正在运行的 exe 同级的 BirdNetData/
-// （与 Windows 客户端同一硬性布局规则；relay.db 与 identity.json 都在里面）。
-func dataDir() (string, error) {
-	exe, err := os.Executable()
-	if err != nil {
-		return "", fmt.Errorf("获取程序所在目录失败: %w", err)
-	}
-	if real, err := filepath.EvalSymlinks(exe); err == nil {
-		exe = real
-	}
-	base := filepath.Join(filepath.Dir(exe), "BirdNetData")
-	if err := os.MkdirAll(base, 0o755); err != nil {
-		return "", fmt.Errorf("创建数据目录失败: %w", err)
-	}
-	return base, nil
-}
 
 func main() {
 	var (

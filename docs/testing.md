@@ -61,6 +61,45 @@
 
 负测试统一的双重断言：**连接断开**（`expectClosed`：读最终以 EOF/对端重置收尾，超时未断即失败）+ **数据不落库/会话不入册**。
 
+## 中继离线私聊端到端测试（internal/chat/relay_e2e_test.go）
+
+**真实中继服务 + 两个真实 Hub**：中继是 TLS 回环上的完整 `internal/relay` 服务，客户端两端的配对、信封握手、relay-info 交换、ECIES 密封、投递、轮询、解密、落库全走真实路径。
+
+| 测试 | 覆盖 |
+|---|---|
+| `TestRelayOfflineTextE2E` | **验收主测**：在线配对交换 relay-info → 断开 → 离线文本经中继全链路送达（密封→outbox→submit→poll→解密→落库→ack）；随后扫描中继 relay.db/WAL——明文哨兵与邮箱 secret/capability **绝不可出现**（密文存储验证） |
+| `TestRelayOfflineDedupe` | 同一离线消息处理两次：按消息 ID 幂等去重只落一次库（at-least-once 的接收端兜底） |
+| `TestRelayOfflineNoRoute` | 对方没有中继材料时离线发送报清晰错误（含「中继」），不静默丢消息、不落库 |
+| `TestRelayOutboxRetry` | 中继不可达时消息留在 outbox 退避重试；同数据目录重启中继（pin 不变）后补投成功送达 |
+| `TestConfigureRelayPinImmutable` | pin 纪律：换 pin 重配必须显式拒绝；同地址重配沿用原邮箱；显式清除后可换中继并生成新邮箱 |
+| `TestRelayInfoFrameShape` | 未配置中继不产生 relay-info 帧；配置后帧携带 pin/handle/capability |
+
+## 中继服务测试（internal/relay）
+
+`relay_internal_test.go`（存储层单测，`nowFunc` 假时钟）+ `relay_e2e_test.go`（真实 TLS 回环端到端，明文拒绝测试按验收要求独立成测）：
+
+| 测试 | 覆盖 |
+|---|---|
+| `TestValidateEnvelope` | 信封白名单：合法信封放行；明文业务帧（text/file-offer/folder/relPath）、缺版本/模式、nonce 长度错、空密文、超体积全部拒绝 |
+| `TestStoreSubmitPollAck` / `TestStoreDuplicateSubmit` | 提交→取出字节一致→ack 删除；未 ack 重复取出（at-least-once）；同 msgID 重复提交队列仍只有一条 |
+| `TestStoreQuotas` / `TestStoreTTLExpiry` | 条数/字节配额拒绝超限；假时钟推进过 TTL 后过期消息清掉、配额释放 |
+| `TestStoreCancel` / `TestStoreRegisterIdempotent` / `TestStoreAuth` / `TestStoreRotateCapability` / `TestStoreDeleteInbox` | 撤回窗口（投递后不可撤）、注册幂等与撞号拒绝、挑战应答正误、能力轮换旧令牌即失效、删邮箱连消息清除 |
+| `TestAuthHMACVectors` | 挑战应答域分隔与 handle 绑定：换 handle 应答失效、跨连接 nonce 不同应答不同 |
+| `TestE2EHappyPath` | 注册→认证→投递→拉取→确认全链路（含幂等重注册/重提交/重 ack） |
+| `TestE2ERejectsPlaintextBusinessFrames` | **中继显式拒绝明文业务帧**：text/file-offer/folder/带路径帧全部被拒且不入队 |
+| `TestE2ECiphertextOnlyStorage` | **密文存储验证**：投递密文 + 尝试明文后扫描 relay.db/WAL——secret/capability/正文/文件名/路径/群名哨兵全部不得出现；反向佐证密文摘要确实在库（扫描有效） |
+| `TestE2EAuthFailure` | 错误 secret、未注册邮箱认证失败；未认证 poll/ack/revoke 协议层拒绝（裸连接验证服务端防线） |
+| `TestE2EWrongPin` | **错误 pin 全失败路径**：Ping/Register/Connect/Submit 全部在建连阶段失败（`ErrPinMismatch`），正确 pin 对照组能通 |
+| `TestE2EWrongCapability` / `TestE2EQuota` / `TestE2ETTL` / `TestE2ECancelAndRevoke` / `TestE2EGroupAdminUnimplemented` / `TestE2ERateLimit` / `TestE2EPinStableAcrossRestart` | 错误 capability 拒绝、服务端配额生效、短 TTL 过期取不出、撤回与吊销全路径、group-admin 显式未启用、限流令牌桶、同数据目录重启 pin 不变 |
+
+## 中继客户端测试（internal/relayclient/client_test.go）
+
+| 测试 | 覆盖 |
+|---|---|
+| `TestParseURL` / `TestFormatURLRoundTrip` | `bnrelay://` URL 解析校验（无 pin/非法 pin 拒绝）与拼接往返 |
+| `TestNewRequiresPin` | **pin 纪律核心断言**：不存在无 pin 的连接路径——空 pin、短 pin、非法 hex 构造即报错 |
+| `TestGenerateCredentials` / `TestBackoff` | 凭证随机唯一；退避从 min 翻倍封顶 max、Reset 归零 |
+
 ## 身份与应用层加密（internal/identity、internal/cryptoenvelope）
 
 | 测试 | 覆盖 |
