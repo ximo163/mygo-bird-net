@@ -1,0 +1,95 @@
+# ximo163/mygo-bird-net 的起步流水线（stack: go），由 ./dev.sh init-repo 生成，
+# 2026-12-20 按仓核对：base 改 master（本仓默认分支）、开 PR 阶段一律 ci: local
+# （私有仓）、各 TODO 按仓填写后提交。
+# 刻意只有 implement 和 review 两个阶段：目标是第一个小 issue 能自己走完、
+# 开出 PR。不要一上来就抄一份五阶段的流水线——出了问题查不出是哪一段的。
+# 字段说明见编排器文档 docs/pipeline/。
+version: 1
+base: master           # 本仓默认分支是 master（git ls-remote --symref 核实）
+
+# agent 不能改的路径。.orchestrator/、.claude/、.mcp.json 永远受保护，不用写。
+protected:
+  - .github/            # issue 模板等的改动由人来做
+  - go.mod              # 加依赖是人做的决定
+  - go.sum
+  - CLAUDE.md           # 给所有 agent 的说明：人填好、人来改
+  - AGENTS.md           # 本仓对一切 AI 助手的强制约定（含 Windows 数据目录硬规则）：同 CLAUDE.md，人维护
+
+# 私有仓（所有者 2026-11-30 定规：私有仓一律不依赖 GitHub CI，本地 CI 接入时同样
+# 适用）：开 PR 的阶段一律 ci: local——本地 verify 就是唯一验证门，不等任何
+# GitHub Actions，required_checks 因此不写（写了也不起作用）。这不是「没有 CI
+# 所以空着」的临时形状，是永久形状；将来要补 Android / Windows 打包验证，一律
+# 落进镜像层再落 suite（agent.Dockerfile 引入 SDK / NDK——所有者 2026-12-20 已
+# 授权「可引入 SDK、NDK」；先镜像后 yaml，openfl-farm #7 的 exit 127 教训），
+# 不走 GitHub Actions。
+
+# 依赖只下载一次：缓存放进按仓库分的卷，agent 和检查容器共用
+# （清空用 ./dev.sh cache-clean）。需要 build-agent 构建的新镜像，旧镜像会忽略它。
+cache:
+  GOMODCACHE: gomod
+  GOCACHE: gobuild
+
+# 每次 agent 跑完、提交之前格式化一遍：格式问题不值得烧一次尝试。
+format: gofmt -w .
+
+suites:
+  build: { cmd: "go build ./...", timeout: 15m }
+  vet:   { cmd: "go vet ./...", timeout: 15m }
+  # blobs：体积门——本任务新增的文件任何一个超过 10 MB 即红。只看新增
+  # （--diff-filter=A、对 merge-base 而不是移动的 base 头）：仓内既有的大文件
+  # （openfl-farm 的 swf.xml 8.4MB、teamgram 的 codec_schema.tl.pb.go 7.1MB——
+  # 这类文件随仓长大）不是任何任务引入的，全树扫描会让那种仓的每个任务全红，
+  # 那个误伤正是只看新增的原因，别「简化」成全树扫描。撞上它的解法不是调阈值：
+  # 构建产物本来就不属于仓内——编译检查别往仓里掉产物，要单个二进制就构建到仓外
+  # （如 -o /tmp/...）。提交面的引擎硬门（push 阶段）拦的是同一规矩，这里是
+  # verify 期更便宜的拦截。
+  blobs:
+    timeout: 2m
+    cmd: >
+      mb=$(git merge-base "refs/remotes/origin/$BASE" HEAD) || { echo "cannot compute the merge-base with origin/$BASE — the gate cannot tell what the task added"; exit 1; };
+      bad=0;
+      while IFS= read -r -d '' f; do
+      s=$(stat -c %s "$f" 2>/dev/null || echo 0);
+      case "$s" in ""|*[!0-9]*) s=0 ;; esac;
+      if [ "$s" -gt 10485760 ]; then
+      echo "$f is $s bytes — a build artifact over 10 MB the task added; build artifacts belong outside the repository";
+      bad=1;
+      fi;
+      done < <(git diff --name-only -z --diff-filter=A "$mb" HEAD);
+      exit "$bad"
+  # test suite（go test ./...）：本仓测试不依赖任何外部服务（SQLite 用 modernc.org/sqlite
+  # 纯 Go 无 cgo、集成测试是 TLS 回环、视图测试 ui.NewTester headless），Linux 容器里
+  # 跑得动（GOOS=linux 交叉编译已验证）。但截至接线时（2026-12-20）main 上
+  # internal/chat、internal/cryptoenvelope、internal/identity 的在库测试红（密文中继
+  # WIP，见 plans/resilient-shimmying-steele.md）——现在挂进 verify 等于让每个任务在
+  # 别人的半成品上烧尝试次数（onboarding「main 是红的」坑）。三包转绿后加：
+  #   test: { cmd: "go test ./...", timeout: 30m }
+  # 并把 implement 的 verify 改成 [build, vet, test, blobs]。
+
+# 下一步（每加一步，单独跑通一个 issue 再加下一步；完整顺序见编排器文档
+# docs/guide/onboarding.md）：
+#   1. 上面说的 go test suite（条件：三包在库测试转绿）；
+#   2. docs suite（python -m mkdocs build --strict）：先确认 agent 镜像里有 python3
+#      和 requirements.txt 要的 mkdocs-material（镜像为编排器自家 docs 装的是
+#      mkdocs + jieba，material 未验证），缺就先落镜像层再落 yaml；
+#   3. 服务（mysql、redis……）：本仓不需要——无外部依赖，集成测试全部回环；
+#   4. Android / Windows 打包 suite：经 agent.Dockerfile 引入 SDK / NDK 后加
+#      （所有者已授权引入；先镜像后 yaml）；
+#   5. 跑顺之后加 kind: merge 阶段自动合并（它必须是最后一个阶段，前面要有开 PR
+#      的 agent 阶段——implement 的 ci: local 已满足）。
+stages:
+  - id: implement
+    kind: agent
+    model: strong                 # 符号名：要在 worker 的 AGENT_MODELS 里有映射
+    prompt: prompts/implement.md  # 每个阶段的提示词，按这个仓库改
+    max_turns: 80
+    timeout: 45m                  # 大仓库第一次全量编译慢，按需调大
+    verify: [build, vet, blobs]   # 每次 attempt 之后跑：至少证明编译得过，且没把构建产物带进提交
+    ci: local                     # 开 PR 但不等 GitHub CI：私有仓，verify 是唯一的验证门
+    attempts: 3
+  - id: review
+    kind: review
+    model: judge                  # 审核尽量用和实现不同的模型
+    prompt: prompts/review.md
+    max_rejects: 3
+    on_reject: implement          # 驳回的理由回到 implement 重做

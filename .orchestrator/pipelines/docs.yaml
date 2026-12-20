@@ -1,0 +1,39 @@
+# 只改文档的任务：issue 打 pipeline:docs 标签走这一份（ximo163/mygo-bird-net，由
+# ./dev.sh init-repo 生成）。文档改动没有失败测试可写，所以是一个写手加一个审；
+# 代码改动走 .orchestrator/pipeline.yaml。
+version: 1
+base: master
+
+# 这份流水线只许改文档：代码和配置都保护起来，只留文档层可写
+# （docs/ 手册、README.md、mkdocs.yml、requirements.txt、plans/ 实施计划）。
+# mkdocs.yml 必须可写：AGENTS.md 规则二要求新模块分册在 nav 里登记。
+protected:
+  - .github/
+  - CLAUDE.md
+  - AGENTS.md
+  - go.mod
+  - go.sum
+  - mygo.json              # 应用配置（名称/标识/图标/Android 权限）
+  - icon/
+  - tools/
+  - internal/
+  - "*.go"                 # 不带斜杠的通配匹配任意目录下的 go 文件
+
+# 私有仓（所有者 2026-11-30 定规：私有仓一律不依赖 GitHub CI）：开 PR 的阶段
+# 一律 ci: local——本地不配 suites（mkdocs suite 等镜像层有了 python3 +
+# mkdocs-material 再落，见 pipeline.yaml 的「下一步」），PR 没有 CI 可等，
+# required_checks 不写；把关 = review-docs + 人工合并。
+stages:
+  - id: write-docs
+    kind: agent
+    model: cheap            # 符号名：要在 worker 的 AGENT_MODELS 里有映射
+    prompt: prompts/docs.md
+    max_turns: 60
+    ci: local               # 文档的 PR 也从这里开出来（不等 GitHub CI：私有仓）
+    attempts: 3
+  - id: review-docs
+    kind: review
+    model: judge            # 审核尽量用和写作不同的模型
+    prompt: prompts/review-docs.md
+    max_rejects: 3
+    on_reject: write-docs   # 驳回的理由回到写手

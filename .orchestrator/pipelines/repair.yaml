@@ -1,0 +1,90 @@
+# ximo163/mygo-bird-net 的修复流水线（pipeline:repair），由 ./dev.sh init-repo 生成。
+# 自动诊断（diagnose.yaml 那一族，默认不进起步集、由人后补接线）判
+# {"verdict":"file-fix","pipeline":"repair","files":[…]} 时，修复 issue 打 agent:ready +
+# pipeline:repair 走这一份：诊断报告是修复 issue 的正文（spec），implement 照它
+# 动手，review 审核「是否恰好是报告点名的方案」，merge 按自己的白名单决定自动
+# 合并还是停人工合并位。真正修不了的仍走原路：.orchestrator/、.claude/、.mcp.json
+# 是编排器内置的 AlwaysProtected，任何流水线都开不了写面——落点在那里的
+# FILE-FIX 由编排器的写面对照自动落 needs-owner 递人工。
+#
+# 这份模板照 openfl-farm 的参照实现（.orchestrator/pipelines/repair.yaml，
+# 2026-12-06 落地）写，它的四条设计下面都有注释——它们看着像可裁剪的配置，
+# 裁掉任何一条修复通道都不再成立：
+#   1. implement 的写面只开合同层 + 引用其数值的文档（已按仓填，见 implement 的
+#      allowed_paths 注释）；
+#   2. merge 的白名单故意不含合同层——可写、不可自动落地；
+#   3. 没有 suites、没有 preflight：修复流水线不能死在它要修的闸上；
+#   4. merge 的规模上限收紧成外科手术保险丝（200 行 / 10 文件）。
+# 本流水线只是流水线和提示词：诊断提示词不写 FILE-FIX 路由它，它就零效果
+# （惰性无害）——开不开自动诊断是另一笔接线的事。
+version: 1
+base: master            # 本仓默认分支是 master（git ls-remote --symref 核实）
+
+# 私有仓（所有者 2026-11-30 定规：私有仓一律不依赖 GitHub CI）：开 PR 的阶段
+# 一律 ci: local——本地不挂 suites 是本流水线的设计三（见下），PR 没有 CI 可等，
+# required_checks 不写。修复的把关只剩 review 和人工合并位——合同层的修复本来恒停
+# 人工（见 merge 的注释），这与「不在容器里复刻验证」的设计一致。
+
+# 上限类调整（resources、行数/文件数）按所有者定规同仓各 yml 一起同步：
+# 起步 pipeline.yaml 不写 resources（用 worker 默认），这份也不写；哪天给
+# pipeline.yaml 写了，同一天把同样的值抄进这里和仓里的其它流水线。
+#
+# 不写 protected：写面已经是白名单（implement 的 allowed_paths），白名单接不住
+# 的本来就写不了。.github/ 这类在其它流水线里受保护的路径，正是本流水线收进来
+# 的写面——两条清单的分工因此不同：别线「受保护、不可写」，本线「可写、不可
+# 自动落地」。
+
+stages:
+  - id: implement
+    kind: agent
+    model: strong                 # 符号名：要在 worker 的 AGENT_MODELS 里有映射
+    prompt: prompts/repair.md
+    # 设计一：写面只开合同层 + 引用其数值的文档。本仓的合同层（按 docs/guide/watch.md
+    # 自动诊断节的口径核对）：
+    #   - .github/ —— issue 模板（agent 任务流契约）；
+    #   - AGENTS.md —— 本仓对一切 AI 助手的强制约定，与 CLAUDE.md 同层、人工维护；
+    #     修复通道是它的唯一可写例外（可写、不可自动落地，见 merge 白名单）。
+    #   CLAUDE.md 恒不进写面（「人填好、人来改」）；.orchestrator/ 任何流水线都开不了
+    #   写面——套件/验收数值本体落在那里的 FILE-FIX 由编排器自动落 needs-owner 递人工。
+    # 引用合同层数值的文档：docs/（MkDocs 手册——构建命令、协议帧表与数值、数据
+    # 目录布局、测试登记都在手册里）+ README.md（快速摘要）+ mkdocs.yml 与
+    # requirements.txt（手册构建的配置面）。修复不动源码、测试和规格——那些归默认
+    # 流水线和各自的专用流水线，本线只收「其它流水线的写面都接不住」的合同层落点。
+    allowed_paths: [".github/", "AGENTS.md", "docs/", "README.md", "mkdocs.yml", "requirements.txt"]
+    # 设计三：没有 suites、没有 preflight（与 diagnose.yaml 同一条「不死于它修的
+    # 闸」原则）——修复对象可能正是 main 的红检查本身（检查配置坏了，任何
+    # preflight 先死），修复流水线不能死在它要修的闸上。本仓私有、CI 全在编排器
+    # 容器的 suites（.orchestrator/ 里、本线写不到），PR 没有自己的 CI 可当真验针
+    # ——不烧 attempts 于复刻验证。
+    ci: local                      # 开 PR 但不等 GitHub CI：私有仓，与设计三配套
+    max_turns: 160
+    timeout: 60m
+    attempts: 3
+    # 参照实现还带 escalate（失败后换更强的模型），但写的是它自己的符号名
+    # strong2/judge2——新仓的 AGENT_MODELS 只映射 strong 和 judge，写上未映射的
+    # 名字，第一个修复任务就会在启动时停下。要升级通道，先在 AGENT_MODELS 里
+    # 配好符号名再来加。
+  - id: review
+    kind: review
+    model: judge                  # 审核尽量用和实现不同的模型
+    prompt: prompts/review-repair.md
+    max_turns: 120
+    timeout: 60m
+    max_rejects: 3
+    on_reject: implement          # 驳回的理由回到 implement 重做
+  - id: merge
+    kind: merge
+    method: squash
+    # 设计二：合并白名单故意不含合同层（与 implement 的写面对齐：白名单只留纯文档
+    # 内容修复）——合同层（.github/ 模板、AGENTS.md）的修复恒停人工合并位，人审过
+    # 才落地；mkdocs.yml 与 requirements.txt 是手册构建的配置面，也停人工位过目。
+    # 自动合并的只有纯文档内容（docs/ 手册页、README 摘要——改了数值、引用行跟着
+    # 改对的那批）。写「故意」是因为这看着像漏配：它不是漏，是本流水线与别线的
+    # 分工——别线「合同层受保护、agent 不可写」，本线「可写、不可自动落地」。
+    allowed_paths: ["docs/", "README.md"]
+    require_distinct_reviewer: false
+    # 设计四：修复必须是外科手术——超过这个规模的合同层改动说明修复夹带或方向
+    # 不对（修复的验收标准是「恰好是诊断点名的方案」，不是行数），停人工合并位
+    # 由人看。这两个数照抄参照实现，是保险丝不是配额，别当默认值随手放大。
+    max_changed_lines: 200
+    max_changed_files: 10
