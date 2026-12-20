@@ -86,7 +86,7 @@ func KeyConfirm(key []byte, sid, sender, recipient string, seq uint64) ([]byte, 
 	if err != nil {
 		return nil, err
 	}
-	nonce := makeNonce(seq)
+	nonce := confirmNonce(seq)
 	return aead.Seal(nil, nonce, []byte("BirdNet key confirm v1"), sessionAAD(sid, sender, recipient, seq)), nil
 }
 
@@ -96,7 +96,7 @@ func CheckConfirm(key []byte, sid, sender, recipient string, seq uint64, tag []b
 	if err != nil {
 		return err
 	}
-	nonce := makeNonce(seq)
+	nonce := confirmNonce(seq)
 	_, err = aead.Open(nil, nonce, tag, sessionAAD(sid, sender, recipient, seq))
 	if err != nil {
 		return errors.New("对端应用层密钥确认失败")
@@ -133,6 +133,17 @@ func newAEAD(key []byte) (cipher.AEAD, error) {
 func makeNonce(seq uint64) []byte {
 	nonce := make([]byte, 12)
 	copy(nonce, domainNonce)
+	binary.BigEndian.PutUint64(nonce[4:], seq)
+	return nonce
+}
+
+// confirmNonce 是 key-confirm 专用的 nonce 空间。AES-GCM 的 nonce 在同一密钥下
+// 绝不能重复：key-confirm 与首个业务信封都发生在会话 seq 0，若与业务帧共用
+// 同一 nonce（同 key 同 nonce、不同明文），密文异或会泄露明文关系并摧毁 GCM
+// 的认证密钥（可伪造后续帧）。confirm 域与业务帧 nonce 域分离，互不碰撞。
+func confirmNonce(seq uint64) []byte {
+	nonce := make([]byte, 12)
+	copy(nonce, domainConfirm)
 	binary.BigEndian.PutUint64(nonce[4:], seq)
 	return nonce
 }

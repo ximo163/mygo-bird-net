@@ -338,6 +338,7 @@ type inbound struct {
 	id    string
 	fp    string
 	tls   *tls.Conn
+	r     *bufio.Reader // 读 hello 用的 reader：其中可能已缓冲对端流水发来的 key-init，必须带进会话
 	hello *proto.Frame
 	dh    cryptoenvelope.Hello
 }
@@ -426,7 +427,7 @@ func (h *Hub) acceptInbound(raw net.Conn) {
 		_ = tlsConn.Close()
 		return
 	}
-	req := &inbound{id: newID(), fp: peerFP, tls: tlsConn, hello: hello, dh: dh}
+	req := &inbound{id: newID(), fp: peerFP, tls: tlsConn, r: r, hello: hello, dh: dh}
 	h.pendMu.Lock()
 	h.pending[req.id] = req
 	h.pendMu.Unlock()
@@ -476,7 +477,9 @@ func (h *Hub) Respond(id string, allow bool) error {
 		_ = req.tls.Close()
 		return err
 	}
-	s.r = bufio.NewReaderSize(req.tls, 1<<16)
+	// 沿用 acceptInbound 的 reader：对端流水发来的 key-init 可能已缓冲在里面，
+	// 新建 reader 会把这些字节丢掉，密钥协商永远等不到。
+	s.r = req.r
 	// 回发自己的 hello，完成双向握手（带上监听端口，方便对方日后重连）。
 	me, myDH, err := h.helloFrame()
 	if err != nil {
@@ -493,13 +496,12 @@ func (h *Hub) Respond(id string, allow bool) error {
 		_ = req.tls.Close()
 		return err
 	}
-	if !h.registerSession(s) {
-		return errors.New("无法注册会话")
-	}
-	s.start()
 	// 同意方也保存联系人，否则对方不会出现在自己的好友列表里。
 	// 远端的拨号端口是临时的，但对方在 hello 里报了真正的监听端口，
 	// 用它拼出可重连的 ip:port；老版本对端没报端口时退回只留 IP。
+	// 必须在 registerSession/start 之前落库：会话一启动 readLoop 就可能
+	// 处理对端的 addr 帧，updatePeerAddr 只更新已在通讯录的记录——
+	// 联系人还没落库时收到的地址更新会被静默丢弃。
 	c := Contact{FP: req.fp, Name: req.hello.Name}
 	if host, _, err := net.SplitHostPort(req.tls.RemoteAddr().String()); err == nil {
 		c.Addr = peerAddr(host, req.hello.Port)
@@ -512,6 +514,10 @@ func (h *Hub) Respond(id string, allow bool) error {
 		}
 	}
 	_ = h.store.SaveContact(c)
+	if !h.registerSession(s) {
+		return errors.New("无法注册会话")
+	}
+	s.start()
 	return nil
 }
 
@@ -652,9 +658,6 @@ func (h *Hub) connect(addr string, expectFP string, consentTimeout time.Duration
 		_ = tlsConn.Close()
 		return Contact{}, err
 	}
-	h.registerSession(s)
-	s.start()
-
 	c := Contact{FP: peerFP, Name: hello.Name, Addr: addr}
 	// 拨号地址就是对方的监听地址（来自二维码），已是完整 ip:port；
 	// 若对方报了监听端口则以「实际连上的 IP + 该端口」为准，更可靠。
@@ -676,7 +679,12 @@ func (h *Hub) connect(addr string, expectFP string, consentTimeout time.Duration
 	if !found && hello.Name != "" {
 		c.Name = hello.Name
 	}
+	// 必须在 registerSession/start 之前落库：会话一启动 readLoop 就可能
+	// 处理对端的 addr/rename 帧，它们只更新已在通讯录的记录——
+	// 联系人还没落库时收到的更新会被静默丢弃。
 	_ = h.store.SaveContact(c)
+	h.registerSession(s)
+	s.start()
 	return c, nil
 }
 
@@ -1399,9 +1407,16 @@ func newSession(h *Hub, conn *tls.Conn, fp, name string) (*session, error) {
 	}, nil
 }
 
+// keyExchangeTimeout 是密钥协商（key-init/key-confirm 交换）的时限：
+// 对端不发或拖延确认不能让用户同意后的会话永久挂起——超时按确认失败处理，断开。
+// 测试里可替换缩短（同 diskFree 先例）。
+var keyExchangeTimeout = 15 * time.Second
+
 // establishInitiator / establishResponder 在业务帧启动前完成 X25519 握手与
 // 双向 key-confirm；失败即关闭，不允许明文业务帧进入会话。
 func (s *session) establishInitiator(myHello, peerHello cryptoenvelope.Hello) error {
+	_ = s.tls.SetDeadline(time.Now().Add(keyExchangeTimeout))
+	defer s.tls.SetDeadline(time.Time{})
 	in, ephemeral, err := cryptoenvelope.NewInitiator(s.identityKey, s.hub.id.PublicKey(), peerHello.Bundle)
 	if err != nil {
 		return err
@@ -1436,6 +1451,8 @@ func (s *session) establishInitiator(myHello, peerHello cryptoenvelope.Hello) er
 }
 
 func (s *session) establishResponder(initHello, myHello cryptoenvelope.Hello) error {
+	_ = s.tls.SetDeadline(time.Now().Add(keyExchangeTimeout))
+	defer s.tls.SetDeadline(time.Time{})
 	prekey, err := s.hub.id.PrekeySecrets(myHello.Bundle.PrekeyID)
 	if err != nil {
 		return err

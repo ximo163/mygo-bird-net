@@ -20,10 +20,17 @@ BirdNet 是单项目双端应用（Windows + Android 共用同一份 Go 代码�
 │ internal/      │   │ internal/proto   │   │ identity.json /    │
 │ identity       │   │ TLS 上的 JSON 行 │   │ birdnet.db (WAL) / │
 │ ed25519+证书   │   │ 帧编解码          │   │ downloads/         │
-└────────────────┘   └──────────────────┘   └────────────────────┘
+└──────┬─────────┘   └────────┬─────────┘   └────────────────────┘
+       │                      │
+┌──────▼──────────────────────▼─────────┐
+│ internal/cryptoenvelope               │
+│ X25519 协商 + AES-GCM 信封 + 签名握手  │
+└───────────────────────────────────────┘
 ```
 
-依赖方向严格单向：main → chat → {identity, proto}。identity 和 proto 不依赖任何上层包。
+依赖方向严格单向：main → chat → {identity, proto, cryptoenvelope}；identity → cryptoenvelope（bundle/hello 结构）。cryptoenvelope、identity 和 proto 不依赖任何上层包。
+
+加密分层：业务帧经 cryptoenvelope 密封成 `envelope` 帧（AES-256-GCM），帧行再经 TLS 传输——TLS 是第二层保护，传输路径上每跳只见密文。
 
 ## 线程模型
 
