@@ -43,6 +43,7 @@ RUN sed -i 's#https://mirrors.aliyun.com#https://deb.debian.org#g' /etc/apt/sour
 # toolchain 编译、mygo doctor（「17 or later」）三者同一套 17。
 RUN curl -fsSL -o /tmp/jdk17.tar.gz \
       "https://api.adoptium.net/v3/binary/latest/17/ga/linux/x64/jdk/hotspot/normal/eclipse" \
+    && mkdir -p /usr/lib/jvm \
     && tar -xzf /tmp/jdk17.tar.gz -C /usr/lib/jvm/ \
     && mv /usr/lib/jvm/jdk-17.* /usr/lib/jvm/java-17-temurin \
     && rm /tmp/jdk17.tar.gz
