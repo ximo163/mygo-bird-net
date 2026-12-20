@@ -459,6 +459,84 @@ func TestAutoReconnectAfterPeerRestart(t *testing.T) {
 	}
 }
 
+// TestReconnectStopsOnFingerprintChange 同一 IP/端口出现新身份时：
+// 后台自动重连撞上指纹不匹配，必须停止对该联系人的反复拨号并提示用户
+// 重新确认（不静默重试，更不静默信任新身份）；原联系人记录保留待确认。
+func TestReconnectStopsOnFingerprintChange(t *testing.T) {
+	alice, _ := newTestHub(t)
+	bob, _ := newTestHub(t)
+	bobPort, err := bob.Listen(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := alice.Connect(fmt.Sprintf("127.0.0.1:%d", bobPort), bob.Fingerprint()); err != nil {
+		t.Fatalf("首次连接失败: %v", err)
+	}
+	waitFor(t, 5*time.Second, func() bool { return alice.IsOnline(bob.Fingerprint()) }, "首次上线")
+
+	// Bob「关机」，同一端口换一个全新身份的设备上线（相当于重装/换机）。
+	bobFP := bob.Fingerprint()
+	bob.Close()
+	bob.Disconnect(alice.Fingerprint())
+	waitFor(t, 5*time.Second, func() bool { return !alice.IsOnline(bobFP) }, "未见离线")
+	newcomer, _ := newTestHub(t)
+	if newcomer.Fingerprint() == bobFP {
+		t.Fatal("新身份竟与旧指纹相同")
+	}
+	if _, err := newcomer.Listen(bobPort); err != nil {
+		t.Fatalf("新设备监听失败: %v", err)
+	}
+
+	// 自动重连撞上指纹不匹配：应提示一次重新确认，然后停止拨号。
+	var mu sync.Mutex
+	var notices []string
+	alice.OnNotice = func(text string) {
+		mu.Lock()
+		notices = append(notices, text)
+		mu.Unlock()
+	}
+	alice.StartAutoReconnect(100 * time.Millisecond)
+	defer alice.StopAutoReconnect()
+
+	waitFor(t, 10*time.Second, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, n := range notices {
+			if strings.Contains(n, "指纹不匹配") {
+				return true
+			}
+		}
+		return false
+	}, "新身份出现时应提示重新确认")
+
+	// 静止等待多个重连周期：提示只来一次，说明已经停止反复拨号；
+	// 伪造身份的设备绝不能被当成旧好友建立会话。
+	time.Sleep(700 * time.Millisecond)
+	mu.Lock()
+	hits := 0
+	for _, n := range notices {
+		if strings.Contains(n, "指纹不匹配") {
+			hits++
+		}
+	}
+	mu.Unlock()
+	if hits != 1 {
+		t.Fatalf("停连提示应恰好一次（重复拨号会反复提示），实际 %d 次", hits)
+	}
+	if alice.IsOnline(bobFP) {
+		t.Fatal("绝不能与新身份建立旧指纹的会话")
+	}
+	found := false
+	for _, c := range alice.Store().ListContacts() {
+		if c.FP == bobFP {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("原联系人应保留，等待用户重新确认或删除")
+	}
+}
+
 func TestSendFolder(t *testing.T) {
 	alice, _ := newTestHub(t)
 	bob, _ := newTestHub(t)

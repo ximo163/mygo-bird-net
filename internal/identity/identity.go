@@ -324,6 +324,11 @@ func FingerprintOfTLS(state tls.ConnectionState) (string, error) {
 	return FingerprintOfCert(state.PeerCertificates[0])
 }
 
+// ErrFingerprintMismatch 是对端证书指纹与期望不符的哨兵错误：
+// 同一地址出现了新身份（换设备）或遭遇中间人。上层用 errors.Is 识别，
+// 后台自动重连据此停止反复拨号并提示用户重新确认。
+var ErrFingerprintMismatch = errors.New("对端指纹不匹配")
+
 // TLSConfig 返回用于连接的 TLS 配置。跳过系统证书校验，
 // 改由上层用指纹校验对端（expectFP 非空时必须匹配）。
 func (id *Identity) TLSConfig(expectFP string, isServer bool) *tls.Config {
@@ -353,7 +358,7 @@ func (id *Identity) TLSConfig(expectFP string, isServer bool) *tls.Config {
 				return err
 			}
 			if expectFP != "" && peerFP != expectFP {
-				return fmt.Errorf("对端指纹不匹配：期望 %s，实际 %s（可能遭遇中间人）", Short(expectFP), Short(peerFP))
+				return fmt.Errorf("%w：期望 %s，实际 %s（可能遭遇中间人）", ErrFingerprintMismatch, Short(expectFP), Short(peerFP))
 			}
 			return nil
 		},
