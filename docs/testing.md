@@ -65,6 +65,7 @@
 |---|---|
 | `TestViewSidebar` | 侧栏渲染（随机设备名出现）、空状态文案 |
 | `TestFileRowReveal` | 文件气泡显示「打开所在文件夹」、发送文件夹入口存在、消息区可接收拖放 |
+| `TestFileRowCopyPath` | 文件气泡「复制路径」按钮存在且可点：点击后完整路径进剪贴板（`Tester.Clipboard`）、「已复制」提示出现 |
 | `TestDropWithoutContact` | 未选联系人时拖放不崩溃（`Tester.DropFiles` headless 模拟） |
 | `TestFocusAfterEnterSend` | 聚焦输入框 → 输入 → 回车发送 → 再输入，断言焦点仍在（输入元素不重建） |
 | `TestAnimatedModalsRender` | 全部弹窗能渲染、同名弹窗三个按钮点击能回话 |

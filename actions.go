@@ -307,6 +307,19 @@ func (a *application) revealPath(path string) {
 	}()
 }
 
+// copyPath 把文件的完整路径写进系统剪贴板并提示「已复制」：把位置发给
+// 对方、粘到命令行、写文档引用，不必先开资源管理器抄地址栏。
+// 剪贴板走 ui.Context 的写通道——与侧栏「复制地址」、右键气泡「复制消息」
+// 同一条；不用模块级 mygo.Clipboard（它要求 App 已运行的平台后端，
+// headless 测试接不上线，点击复制也用不到它的跨 goroutine 能力）。
+func (a *application) copyPath(c *ui.Context, path string) {
+	if path == "" {
+		return
+	}
+	c.WriteClipboard(path)
+	a.toast = "已复制"
+}
+
 func (a *application) saveSettings() {
 	if name := strings.TrimSpace(a.nick); name != "" {
 		a.hub.SetName(name)
