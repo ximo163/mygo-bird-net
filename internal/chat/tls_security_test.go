@@ -3,6 +3,7 @@ package chat
 import (
 	"bufio"
 	"crypto/tls"
+	"encoding/json"
 	"fmt"
 	"net"
 	"strings"
@@ -74,7 +75,9 @@ func TestInboundRejectsUnsupportedProtocol(t *testing.T) {
 	}
 	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
 	f, err := proto.Read(bufio.NewReader(conn))
-	if err != nil || f.Type != proto.TypeBye || !strings.Contains(f.Reason, "升级") {
+	var bye Bye
+	decodeErr := json.Unmarshal(f.Bye, &bye)
+	if err != nil || f.Type != proto.TypeBye || decodeErr != nil || !strings.Contains(bye.Reason, "升级") || !clientID.VerifyPeer(conn.ConnectionState().PeerCertificates[0], f.Bye, f.Signature) {
 		t.Fatalf("旧协议应收到明确 bye，实际 f=%+v err=%v", f, err)
 	}
 }

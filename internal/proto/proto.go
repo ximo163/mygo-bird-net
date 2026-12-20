@@ -19,6 +19,9 @@ const (
 
 // 帧类型。
 const (
+	TypeKeyInit     = "key-init"
+	TypeKeyConfirm  = "key-confirm"
+	TypeEnvelope    = "envelope"
 	TypeHello       = "hello"        // 握手：自报身份
 	TypeAddr        = "addr"         // 对端监听地址变更（主动通知好友更新 ip:port）
 	TypeRename      = "rename"       // 对端改了设备名
@@ -54,12 +57,16 @@ type Frame struct {
 	Text     string   `json:"text,omitempty"`
 	IDs      []string `json:"ids,omitempty"` // read: 已读的消息 ID 列表
 
-	ProtocolVersion int    `json:"protocolVersion,omitempty"`
-	Suite           string `json:"suite,omitempty"`
-	FileName        string `json:"fileName,omitempty"`
-	FileSize        int64  `json:"fileSize,omitempty"`
-	Data            []byte `json:"data,omitempty"`
-	Seq             int    `json:"seq,omitempty"`
+	ProtocolVersion int             `json:"protocolVersion,omitempty"`
+	Suite           string          `json:"suite,omitempty"`
+	Hello           json.RawMessage `json:"hello,omitempty"`
+	Envelope        json.RawMessage `json:"envelope,omitempty"`
+	Signature       []byte          `json:"signature,omitempty"`
+	Bye             json.RawMessage `json:"bye,omitempty"`
+	FileName        string          `json:"fileName,omitempty"`
+	FileSize        int64           `json:"fileSize,omitempty"`
+	Data            []byte          `json:"data,omitempty"`
+	Seq             int             `json:"seq,omitempty"`
 
 	// 文件夹传输（TypeFolder/TypeFileOffer）：
 	FolderID     string `json:"folderId,omitempty"`     // 一次文件夹传输的批次 ID

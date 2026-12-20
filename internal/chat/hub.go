@@ -2,10 +2,14 @@ package chat
 
 import (
 	"bufio"
+	"crypto/ecdh"
+	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -20,6 +24,7 @@ import (
 	"sync"
 	"time"
 
+	"birdnet/internal/cryptoenvelope"
 	"birdnet/internal/identity"
 	"birdnet/internal/proto"
 )
@@ -329,10 +334,19 @@ type inbound struct {
 	id    string
 	tls   *tls.Conn
 	hello *proto.Frame
+	dh    cryptoenvelope.Hello
 }
 
-// helloFrame 构造带协议版本的本机握手帧。
-func (h *Hub) helloFrame() *proto.Frame {
+// helloFrame 构造带协议版本与签名密钥材料的本机握手帧。
+func (h *Hub) helloFrame() (*proto.Frame, cryptoenvelope.Hello, error) {
+	dh, err := h.id.SessionHello()
+	if err != nil {
+		return nil, cryptoenvelope.Hello{}, err
+	}
+	data, err := json.Marshal(dh)
+	if err != nil {
+		return nil, cryptoenvelope.Hello{}, err
+	}
 	return &proto.Frame{
 		Type:            proto.TypeHello,
 		Name:            h.Name(),
@@ -341,7 +355,8 @@ func (h *Hub) helloFrame() *proto.Frame {
 		Port:            h.Listening(),
 		ProtocolVersion: proto.ProtocolVersion,
 		Suite:           proto.CipherSuite,
-	}
+		Hello:           data,
+	}, dh, nil
 }
 
 func supportedHello(f *proto.Frame) bool {
@@ -373,7 +388,9 @@ func (h *Hub) acceptInbound(raw net.Conn) {
 		return
 	}
 	if !supportedHello(hello) {
-		_ = proto.Write(tlsConn, &proto.Frame{Type: proto.TypeBye, Reason: "对端协议版本不受支持，请升级 BirdNet"})
+		b := Bye{FP: peerFP, Reason: "对端协议版本不受支持，请升级 BirdNet"}
+		data, _ := json.Marshal(b)
+		_ = proto.Write(tlsConn, &proto.Frame{Type: proto.TypeBye, Signature: h.id.Sign(data), Bye: data})
 		_ = tlsConn.Close()
 		return
 	}
@@ -381,14 +398,30 @@ func (h *Hub) acceptInbound(raw net.Conn) {
 		_ = tlsConn.Close()
 		return
 	}
-	// 对方是本机自己（扫了自己的二维码等）：回发 bye 明确告知，不弹请求
-	// 也不建联系人。
-	if hello.FP == h.id.Fingerprint {
-		_ = proto.Write(tlsConn, &proto.Frame{Type: proto.TypeBye, Reason: "不能添加自己", FP: h.id.Fingerprint})
+	var dh cryptoenvelope.Hello
+	if len(hello.Hello) == 0 {
 		_ = tlsConn.Close()
 		return
 	}
-	req := &inbound{id: newID(), tls: tlsConn, hello: hello}
+	if err := json.Unmarshal(hello.Hello, &dh); err != nil {
+		_ = tlsConn.Close()
+		return
+	}
+	dh, err = h.id.VerifySessionHello(dh, tlsConn.ConnectionState().PeerCertificates[0])
+	if err != nil || dh.Bundle.Fingerprint != peerFP {
+		_ = tlsConn.Close()
+		return
+	}
+	// 对方是本机自己（扫了自己的二维码等）：回发 bye 明确告知，不弹请求
+	// 也不建联系人。
+	if hello.FP == h.id.Fingerprint {
+		b := Bye{FP: peerFP, Reason: "不能添加自己"}
+		data, _ := json.Marshal(b)
+		_ = proto.Write(tlsConn, &proto.Frame{Type: proto.TypeBye, Signature: h.id.Sign(data), Bye: data})
+		_ = tlsConn.Close()
+		return
+	}
+	req := &inbound{id: newID(), tls: tlsConn, hello: hello, dh: dh}
 	h.pendMu.Lock()
 	h.pending[req.id] = req
 	h.pendMu.Unlock()
@@ -433,16 +466,28 @@ func (h *Hub) Respond(id string, allow bool) error {
 		return nil
 	}
 	_ = req.tls.SetDeadline(time.Time{})
-	s := newSession(h, req.tls, req.hello.FP, req.hello.Name)
+	s, err := newSession(h, req.tls, req.hello.FP, req.hello.Name)
+	if err != nil {
+		_ = req.tls.Close()
+		return err
+	}
 	s.r = bufio.NewReaderSize(req.tls, 1<<16)
 	// 回发自己的 hello，完成双向握手（带上监听端口，方便对方日后重连）。
-	me := h.helloFrame()
-	if err := s.write(me); err != nil {
+	me, myDH, err := h.helloFrame()
+	if err != nil {
+		_ = req.tls.Close()
+		return err
+	}
+	if err := s.writeClear(me); err != nil {
 		_ = req.tls.Close()
 		return err
 	}
 	if !h.registerSession(s) {
 		return errors.New("无法注册会话")
+	}
+	if err := s.establishResponder(req.dh, myDH); err != nil {
+		_ = req.tls.Close()
+		return err
 	}
 	s.start()
 	// 同意方也保存联系人，否则对方不会出现在自己的好友列表里。
@@ -509,7 +554,11 @@ func (h *Hub) connect(addr string, expectFP string, consentTimeout time.Duration
 		return Contact{}, fmt.Errorf("加密握手失败: %w", err)
 	}
 	// 发送自己的 hello，再读对方的。
-	me := h.helloFrame()
+	me, myDH, err := h.helloFrame()
+	if err != nil {
+		_ = tlsConn.Close()
+		return Contact{}, err
+	}
 	if err := proto.Write(tlsConn, me); err != nil {
 		_ = tlsConn.Close()
 		if canceled() {
@@ -537,11 +586,12 @@ func (h *Hub) connect(addr string, expectFP string, consentTimeout time.Duration
 	if hello.Type == proto.TypeBye {
 		_ = tlsConn.Close()
 		peerFP, _ := verifiedPeerFP(tlsConn.ConnectionState())
-		if hello.Reason != "" && hello.FP != peerFP {
+		var b Bye
+		if len(hello.Bye) == 0 || json.Unmarshal(hello.Bye, &b) != nil || b.FP != peerFP || !h.id.VerifyPeer(tlsConn.ConnectionState().PeerCertificates[0], hello.Bye, hello.Signature) {
 			return Contact{}, errors.New("对端断开原因与证书身份不一致")
 		}
-		if hello.Reason != "" {
-			return Contact{}, errors.New(hello.Reason)
+		if b.Reason != "" {
+			return Contact{}, errors.New(b.Reason)
 		}
 		return Contact{}, errors.New("对方已拒绝连接")
 	}
@@ -557,15 +607,37 @@ func (h *Hub) connect(addr string, expectFP string, consentTimeout time.Duration
 		_ = tlsConn.Close()
 		return Contact{}, errors.New("对端协议版本不受支持，请升级 BirdNet")
 	}
-	peerFP, err := verifiedPeerFP(tlsConn.ConnectionState())
-	if err != nil || hello.FP != peerFP {
+	if len(hello.Hello) == 0 {
 		_ = tlsConn.Close()
-		return Contact{}, errors.New("对端 hello 指纹与 TLS 证书不一致")
+		return Contact{}, errors.New("对端缺少应用层密钥材料")
+	}
+	var peerDH cryptoenvelope.Hello
+	if err := json.Unmarshal(hello.Hello, &peerDH); err != nil {
+		_ = tlsConn.Close()
+		return Contact{}, errors.New("对端密钥材料无效")
+	}
+	peerFP, err := verifiedPeerFP(tlsConn.ConnectionState())
+	if err != nil {
+		_ = tlsConn.Close()
+		return Contact{}, err
+	}
+	peerDH, err = h.id.VerifySessionHello(peerDH, tlsConn.ConnectionState().PeerCertificates[0])
+	if err != nil || peerDH.Bundle.Fingerprint != peerFP {
+		_ = tlsConn.Close()
+		return Contact{}, errors.New("对端应用层身份校验失败")
 	}
 
-	s := newSession(h, tlsConn, hello.FP, hello.Name)
+	s, err := newSession(h, tlsConn, hello.FP, hello.Name)
+	if err != nil {
+		_ = tlsConn.Close()
+		return Contact{}, err
+	}
 	s.r = r
 	h.registerSession(s)
+	if err := s.establishInitiator(myDH, peerDH); err != nil {
+		_ = tlsConn.Close()
+		return Contact{}, err
+	}
 	s.start()
 
 	c := Contact{FP: hello.FP, Name: hello.Name, Addr: addr}
@@ -1214,12 +1286,18 @@ func (h *Hub) sessionOf(fp string) *session {
 // ---- 会话 ----
 
 type session struct {
-	hub  *Hub
-	fp   string
-	name string
-	tls  *tls.Conn
-	r    *bufio.Reader
-	wmu  sync.Mutex
+	hub          *Hub
+	fp           string
+	name         string
+	tls          *tls.Conn
+	r            *bufio.Reader
+	wmu          sync.Mutex
+	cryptoMu     sync.Mutex
+	crypto       *cryptoenvelope.SessionKey
+	sessionID    string
+	peerHello    cryptoenvelope.Hello
+	peerDeviceID string
+	identityKey  *ecdh.PrivateKey
 
 	closed    bool
 	done      chan struct{} // 连接关闭时关闭，唤醒等待应答的发送方
@@ -1269,14 +1347,111 @@ func (rd *recvDir) progress() int64 {
 	return v
 }
 
-func newSession(h *Hub, conn *tls.Conn, fp, name string) *session {
+func newSession(h *Hub, conn *tls.Conn, fp, name string) (*session, error) {
+	id, err := h.id.SessionSecrets()
+	if err != nil {
+		return nil, err
+	}
 	return &session{
-		hub: h, tls: conn, fp: fp, name: name,
+		hub: h, tls: conn, fp: fp, name: name, identityKey: id,
 		recvFiles: map[string]*recvFile{},
 		recvDirs:  map[string]*recvDir{},
 		replies:   map[string]chan *proto.Frame{},
 		done:      make(chan struct{}),
+	}, nil
+}
+
+// establishInitiator / establishResponder 在业务帧启动前完成 X25519 握手与
+// 双向 key-confirm；失败即关闭，不允许明文业务帧进入会话。
+func (s *session) establishInitiator(myHello, peerHello cryptoenvelope.Hello) error {
+	in, ephemeral, err := cryptoenvelope.NewInitiator(s.identityKey, s.hub.id.PublicKey(), peerHello.Bundle)
+	if err != nil {
+		return err
 	}
+	if err := s.writeClear(&proto.Frame{Type: proto.TypeKeyInit, Data: ephemeral}); err != nil {
+		return err
+	}
+	key, sid, err := cryptoenvelope.EstablishInitiator(myHello, peerHello, *in)
+	if err != nil {
+		return err
+	}
+	s.peerHello, s.crypto, s.sessionID = peerHello, key, sid
+	mine, err := cryptoenvelope.KeyConfirm(key.SendKey, sid, s.hub.id.Fingerprint, s.fp, 0)
+	if err != nil {
+		return err
+	}
+	if err := s.writeClear(&proto.Frame{Type: proto.TypeKeyConfirm, Data: mine}); err != nil {
+		return err
+	}
+	theirs, err := proto.Read(s.r)
+	if err != nil {
+		return fmt.Errorf("读取对端密钥确认失败: %w", err)
+	}
+	if theirs.Type != proto.TypeKeyConfirm {
+		return fmt.Errorf("对端密钥确认类型错误: %s", theirs.Type)
+	}
+	if err := cryptoenvelope.CheckConfirm(key.RecvKey, sid, s.fp, s.hub.id.Fingerprint, 0, theirs.Data); err != nil {
+		return err
+	}
+	s.peerDeviceID = peerHello.Bundle.DeviceID
+	return nil
+}
+
+func (s *session) establishResponder(initHello, myHello cryptoenvelope.Hello) error {
+	prekey, err := s.hub.id.PrekeySecrets(myHello.Bundle.PrekeyID)
+	if err != nil {
+		return err
+	}
+	frame, err := proto.Read(s.r)
+	if err != nil || frame.Type != proto.TypeKeyInit || len(frame.Data) != 32 {
+		return errors.New("对端未发起应用层密钥协商")
+	}
+	peerPub := s.tls.ConnectionState().PeerCertificates[0].PublicKey.(ed25519.PublicKey)
+	key, sid, err := cryptoenvelope.EstablishResponder(initHello, myHello, frame.Data, s.identityKey, prekey, peerPub, s.hub.id.PublicKey())
+	if err != nil {
+		return err
+	}
+	s.peerHello, s.crypto, s.sessionID = initHello, key, sid
+	mine, err := cryptoenvelope.KeyConfirm(key.SendKey, sid, s.hub.id.Fingerprint, s.fp, 0)
+	if err != nil {
+		return err
+	}
+	if err := s.writeClear(&proto.Frame{Type: proto.TypeKeyConfirm, Data: mine}); err != nil {
+		return err
+	}
+	theirs, err := proto.Read(s.r)
+	if err != nil {
+		return fmt.Errorf("读取对端密钥确认失败: %w", err)
+	}
+	if theirs.Type != proto.TypeKeyConfirm {
+		return fmt.Errorf("对端密钥确认类型错误: %s", theirs.Type)
+	}
+	s.peerDeviceID = initHello.Bundle.DeviceID
+	return cryptoenvelope.CheckConfirm(key.RecvKey, sid, s.fp, s.hub.id.Fingerprint, 0, theirs.Data)
+}
+
+func (s *session) writeClear(f *proto.Frame) error {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	return proto.Write(s.tls, f)
+}
+
+func (s *session) sendBye(reason string) {
+	if s.crypto != nil {
+		b := Bye{FP: s.hub.id.Fingerprint, Reason: reason}
+		data, err := json.Marshal(b)
+		if err != nil {
+			return
+		}
+		_ = s.write(&proto.Frame{Type: proto.TypeBye, Signature: s.hub.id.Sign(data), Bye: data})
+		return
+	}
+	b := Bye{FP: s.hub.id.Fingerprint, Reason: reason}
+	data, err := json.Marshal(b)
+	if err != nil {
+		return
+	}
+	_ = s.writeClear(&proto.Frame{Type: proto.TypeBye, Signature: s.hub.id.Sign(data), Bye: data})
 }
 
 func (s *session) start() {
@@ -1293,7 +1468,20 @@ func (s *session) start() {
 func (s *session) write(f *proto.Frame) error {
 	s.wmu.Lock()
 	defer s.wmu.Unlock()
-	return proto.Write(s.tls, f)
+	if s.crypto == nil {
+		return errors.New("应用层加密会话尚未建立")
+	}
+	s.cryptoMu.Lock()
+	env, err := cryptoenvelope.SealSession(s.crypto, s.sessionID, s.hub.id.Fingerprint, s.fp, f)
+	s.cryptoMu.Unlock()
+	if err != nil {
+		return err
+	}
+	data, err := json.Marshal(env)
+	if err != nil {
+		return err
+	}
+	return proto.Write(s.tls, &proto.Frame{Type: proto.TypeEnvelope, Envelope: data})
 }
 
 func (s *session) closeConn() {
@@ -1393,60 +1581,112 @@ func (s *session) readLoop() {
 			return
 		}
 		switch frame.Type {
-		case proto.TypeText:
-			// 老版本对端不带 ID：消息照常落盘，只是没有已读回执。
-			id := frame.ID
-			if id == "" {
-				id = newID()
+		case proto.TypeEnvelope:
+			if len(frame.Envelope) == 0 {
+				return
 			}
-			m := Msg{ID: id, Dir: "in", Kind: "text", Text: frame.Text, At: time.Now().Format(time.RFC3339)}
-			s.hub.store.AppendMsg(s.fp, m)
-			if s.hub.OnMsg != nil {
-				s.hub.OnMsg(MsgEvent{FP: s.fp, Msg: m})
+			var env cryptoenvelope.Envelope
+			if err := json.Unmarshal(frame.Envelope, &env); err != nil {
+				return
 			}
-		case proto.TypeRead:
-			s.hub.recvRead(s.fp, frame.IDs)
-		case proto.TypeFileOffer:
-			s.beginRecv(frame)
-		case proto.TypeFileReply, proto.TypeFolderReply:
-			s.dispatchReply(frame)
-		case proto.TypeFileResume:
-			s.recvResume(frame)
-		case proto.TypeFileSkip:
-			s.recvSkip(frame)
-		case proto.TypeFileChunk:
-			s.recvChunk(frame)
-		case proto.TypeFileEnd:
-			s.endRecv(frame)
-		case proto.TypeFolder:
-			s.handleFolder(frame)
-		case proto.TypeXfer:
-			s.handleXfer(frame)
-		case proto.TypeRename:
-			// 对端改了设备名：更新本机记录（保留备注），刷新界面。
-			if frame.Name != "" && frame.Name != s.name {
-				s.name = frame.Name
-				c := Contact{FP: s.fp, Name: frame.Name}
-				for _, old := range s.hub.store.ListContacts() {
-					if old.FP == s.fp {
-						c.Alias = old.Alias
-						break
-					}
-				}
-				_ = s.hub.store.SaveContact(c)
-				if s.hub.OnConnState != nil {
-					s.hub.OnConnState(ConnState{FP: s.fp, Name: frame.Name, Online: true})
-				}
+			s.cryptoMu.Lock()
+			if s.crypto == nil {
+				s.cryptoMu.Unlock()
+				return
 			}
-		case proto.TypeAddr:
-			// 对端换了监听端口：用「连接里的对端 IP + 新端口」更新通讯录地址。
-			// 只有已是好友（当前会话存在即已建立信任）才接受，且保留备注/设备名。
-			s.updatePeerAddr(frame.Port)
-		case proto.TypePing, proto.TypeHello:
-			// 忽略
-		case proto.TypeBye:
+			plain, err := cryptoenvelope.OpenSession(s.crypto, s.sessionID, s.fp, s.hub.id.Fingerprint, &env)
+			s.cryptoMu.Unlock()
+			if err != nil {
+				return
+			}
+			var inner proto.Frame
+			if err := json.Unmarshal(plain, &inner); err != nil || inner.Type == proto.TypeHello || inner.Type == proto.TypeKeyInit || inner.Type == proto.TypeKeyConfirm || inner.Type == proto.TypeEnvelope {
+				return
+			}
+			s.handleFrame(&inner)
+		default:
+			// 握手后只接受密文业务帧，明文帧直接断开。
 			return
 		}
+	}
+}
+
+// Bye 是签名断开帧，接收方校验其证书身份后才显示原因。
+type Bye struct {
+	FP     string `json:"fp"`
+	Reason string `json:"reason,omitempty"`
+}
+
+func (s *session) handleFrame(frame *proto.Frame) {
+	switch frame.Type {
+	case proto.TypeText:
+		// 老版本对端不带 ID：消息照常落盘，只是没有已读回执。
+		id := frame.ID
+		if id == "" {
+			id = newID()
+		}
+		m := Msg{ID: id, Dir: "in", Kind: "text", Text: frame.Text, At: time.Now().Format(time.RFC3339)}
+		s.hub.store.AppendMsg(s.fp, m)
+		if s.hub.OnMsg != nil {
+			s.hub.OnMsg(MsgEvent{FP: s.fp, Msg: m})
+		}
+	case proto.TypeRead:
+		s.hub.recvRead(s.fp, frame.IDs)
+	case proto.TypeFileOffer:
+		s.beginRecv(frame)
+	case proto.TypeFileReply, proto.TypeFolderReply:
+		s.dispatchReply(frame)
+	case proto.TypeFileResume:
+		s.recvResume(frame)
+	case proto.TypeFileSkip:
+		s.recvSkip(frame)
+	case proto.TypeFileChunk:
+		s.recvChunk(frame)
+	case proto.TypeFileEnd:
+		s.endRecv(frame)
+	case proto.TypeFolder:
+		s.handleFolder(frame)
+	case proto.TypeXfer:
+		s.handleXfer(frame)
+	case proto.TypeRename:
+		// 对端改了设备名：更新本机记录（保留备注），刷新界面。
+		if frame.Name != "" && frame.Name != s.name {
+			s.name = frame.Name
+			c := Contact{FP: s.fp, Name: frame.Name}
+			for _, old := range s.hub.store.ListContacts() {
+				if old.FP == s.fp {
+					c.Alias = old.Alias
+					break
+				}
+			}
+			_ = s.hub.store.SaveContact(c)
+			if s.hub.OnConnState != nil {
+				s.hub.OnConnState(ConnState{FP: s.fp, Name: frame.Name, Online: true})
+			}
+		}
+	case proto.TypeAddr:
+		// 对端换了监听端口：用「连接里的对端 IP + 新端口」更新通讯录地址。
+		// 只有已是好友（当前会话存在即已建立信任）才接受，且保留备注/设备名。
+		s.updatePeerAddr(frame.Port)
+	case proto.TypePing:
+		// 保活
+	case proto.TypeBye:
+		if len(frame.Bye) == 0 || len(frame.Signature) != ed25519.SignatureSize {
+			return
+		}
+		var b Bye
+		if err := json.Unmarshal(frame.Bye, &b); err != nil || b.FP != s.fp {
+			return
+		}
+		state := s.tls.ConnectionState()
+		cert, err := x509.ParseCertificate(state.PeerCertificates[0].Raw)
+		if err != nil || !s.hub.id.VerifyPeer(cert, frame.Bye, frame.Signature) {
+			return
+		}
+		s.hub.notice(b.Reason)
+		return
+	default:
+		return
 	}
 }
 

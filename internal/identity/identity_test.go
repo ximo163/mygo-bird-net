@@ -9,6 +9,8 @@ import (
 	"net"
 	"testing"
 	"time"
+
+	"birdnet/internal/cryptoenvelope"
 )
 
 func testIdentity(t *testing.T) *Identity {
@@ -172,5 +174,90 @@ func TestIdentityPersistsPrivateKey(t *testing.T) {
 	loaded, err := Load(dir)
 	if err != nil || loaded.Fingerprint != id.Fingerprint {
 		t.Fatalf("身份重载失败: %v", err)
+	}
+	if loaded.DeviceID == "" || loaded.x25519 == nil || loaded.PrekeyID == 0 {
+		t.Fatal("身份扩展材料未持久化")
+	}
+}
+
+func TestIdentityRetainsPreviousPrekeyAfterRotation(t *testing.T) {
+	dir := t.TempDir()
+	id, err := Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldID := id.PrekeyID
+	id.PrekeyUntil = time.Now().Add(prekeyRenewAt - time.Hour)
+	if err := id.save(); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.PrekeyID == oldID {
+		t.Fatal("预密钥应轮换")
+	}
+	if _, err := loaded.PrekeySecrets(oldID); err != nil {
+		t.Fatalf("未过期的上一把预密钥应保留: %v", err)
+	}
+	if _, err := loaded.PrekeySecrets(oldID + 1); err == nil {
+		t.Fatal("未知预密钥必须拒绝")
+	}
+	loaded.PrekeyUntil = time.Now().Add(48 * time.Hour).Truncate(time.Second)
+	loaded.prevUntil = time.Now().Add(-time.Second)
+	if err := loaded.save(); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reloaded.PrekeySecrets(oldID); err == nil {
+		t.Fatal("过期上一把预密钥必须拒绝")
+	}
+	if reloaded.PrekeyUntil.Unix() != loaded.PrekeyUntil.Unix() {
+		t.Fatalf("有效期未持久化: got %s want %s", reloaded.PrekeyUntil, loaded.PrekeyUntil)
+	}
+}
+
+func TestSessionHelloAndBundleRejectWrongIdentity(t *testing.T) {
+	a, err := Load(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := Load(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	hello, err := a.SessionHello()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := x509.ParseCertificate(a.cert.Certificate[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	bcert, err := x509.ParseCertificate(b.cert.Certificate[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.VerifySessionHello(hello, bcert); err == nil {
+		t.Fatal("错误证书必须拒绝 hello")
+	}
+	if _, err := b.VerifySessionHello(hello, cert); err != nil {
+		t.Fatalf("正确证书必须接受 hello: %v", err)
+	}
+	bundle := a.SignedBundle()
+	verified, err := cryptoenvelope.VerifyBundle(bundle, a.Fingerprint, a.PublicKey())
+	if err != nil {
+		t.Fatal(err)
+	}
+	bundle.DeviceID = "tampered"
+	if _, err := cryptoenvelope.VerifyBundle(bundle, a.Fingerprint, a.PublicKey()); err == nil {
+		t.Fatal("篡改 bundle 必须拒绝")
+	}
+	if _, err := cryptoenvelope.VerifyBundle(verified, b.Fingerprint, b.PublicKey()); err == nil {
+		t.Fatal("错误身份必须拒绝 bundle")
 	}
 }
