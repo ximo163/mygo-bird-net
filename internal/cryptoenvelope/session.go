@@ -232,6 +232,9 @@ func OpenECIES(priv ECIESPrivate, senderFP, senderID, recipientFP, recipientID s
 		return nil, err
 	}
 	plain, err := aead.Open(nil, env.Nonce, env.Data, offlineAAD(senderBytes))
+	if err != nil {
+		return nil, errors.New("离线密文认证失败")
+	}
 	if !verify(senderBytes, env.Signature) {
 		return nil, errors.New("离线消息 Ed25519 签名无效")
 	}

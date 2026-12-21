@@ -153,6 +153,35 @@ CREATE TABLE IF NOT EXISTS transfer_pieces (
   state INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (transfer_id, peer_fp, idx)
 );
+CREATE TABLE IF NOT EXISTS relay_config (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  url TEXT NOT NULL DEFAULT '',
+  pin TEXT NOT NULL DEFAULT '',
+  handle TEXT NOT NULL DEFAULT '',
+  secret TEXT NOT NULL DEFAULT '',
+  capability TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS relay_peers (
+  fp TEXT PRIMARY KEY,
+  pubkey BLOB,
+  device_id TEXT NOT NULL DEFAULT '',
+  bundle BLOB,
+  relay_url TEXT NOT NULL DEFAULT '',
+  relay_pin TEXT NOT NULL DEFAULT '',
+  relay_handle TEXT NOT NULL DEFAULT '',
+  relay_cap TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS relay_outbox (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  peer TEXT NOT NULL,
+  msg_id TEXT NOT NULL,
+  envelope BLOB NOT NULL,
+  created_at TEXT NOT NULL,
+  next_retry INTEGER NOT NULL DEFAULT 0,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  UNIQUE(peer, msg_id)
+);
 `
 
 // NewStore 打开 base 下的数据库；Windows 下 downloadsDir 是 exe 同级 downloads/，

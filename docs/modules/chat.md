@@ -76,7 +76,7 @@ hello 互认之后、业务帧启动之前，会话必须完成 X25519 密钥协
 
 | API | 说明 |
 |---|---|
-| `SendText(fp, text)` | 文本消息（生成消息 ID 供已读回执）；双方各自落盘聊天记录 |
+| `SendText(fp, text)` | 文本消息（生成消息 ID 供已读回执）；在线时双方各自落盘聊天记录。对方不在线时走中继离线路径（见 relay.go 一节）：有对方中继材料则密封投递并入本机发件，没有则报「对方不在线/缺中继材料」 |
 | `SendRead(fp, ids)` | 已读回执：把已读的消息 ID 发给对方（离线/为空是空操作） |
 | `SendFile(fp, path)` | 发单个文件：`file-offer` → 等 `file-reply` → 视情况 `file-skip`/`file-resume` → 64KiB `file-chunk` × N → `file-end` |
 | `SendFolder(fp, dir)` | **按原目录结构发送**（不再 zip）：`WalkDir` 收集文件与目录 → 登记任务 → `folder/begin` → 等 `folder-reply`（空间预检）→ `folder/dir`（含空目录）→ 每个文件走 offer/reply/chunk/end（带 FolderID+RelPath）→ `folder/end`；完成才删任务，中断则留着重连自动续传 |
@@ -145,6 +145,9 @@ Msg{ ID, Dir, Kind, Text, Name, Size, Path, At, Read, Pending, Failed }
 | `conv_state` | 每会话 `unread` / `last_read_seq` / `pinned` |
 | `settings` | 单行设置（`conflict_policy` / `listen_port`） |
 | `transfers` | 未完成传输任务 |
+| `relay_config` | 本机中继配置单行（`id=1`）：URL / pin / 邮箱 handle / secret / capability（凭证只存本机，中继只存哈希） |
+| `relay_peers` | 每个联系人的中继材料：公钥 / deviceId / 签名 bundle（离线加密目标）+ 中继 URL / pin / handle / capability（投递地址） |
+| `relay_outbox` | 待投递的离线消息（密封信封 + 退避状态）；`UNIQUE(peer, msg_id)` 入队幂等 |
 | `conversation_members` / `read_receipts` / `files` / `transfer_pieces` | 群聊 / BT 预留，当前不写入 |
 | `meta` | 迁移标记 |
 
@@ -169,6 +172,23 @@ Msg{ ID, Dir, Kind, Text, Name, Size, Path, At, Read, Pending, Failed }
 `settings.json` / `unread.json` / `transfers.json` / `history/*.jsonl` 导入对应表，
 成功才写标记并把旧文件移到 `legacy-backup/`（保留不删）；失败回滚，下次启动重试。
 `pruneExpiredXfers` 在启动时清掉超过 `xferTTL`（7 天）的任务。
+
+## relay.go —— 密文中继接线（离线私聊）
+
+私聊中继是**可选项**：对端在线时永远走直连；对方不在线时，若手头有它的中继收件地址（`relay-info`）与签名密钥 bundle，文本消息用 ECIES 信封密封后投进它在中继上的邮箱。协议与部署见[协议与流程](../protocol.md)「密文中继协议」节、[中继部署](../relay-deploy.md)；客户端封装见 [internal/relayclient](relayclient.md)。
+
+存储是**临时结构**（`relay_config` / `relay_peers` / `relay_outbox` 三张表直接在 `dbSchema` 建好；阶段 4 的迁移框架会把它们并入正式 schema）。
+
+| API | 说明 |
+|---|---|
+| `Hub.ConfigureRelay(rawURL)` | 配置本机中继：用户已粘贴/扫码 `bnrelay://` URL+pin（客户端层没有无 pin 的路径）。先验证连通与 pin 再注册/复用邮箱；同地址重配沿用原邮箱，**pin 不同必须先 `ClearRelay`**（显式用户动作，pin 不可静默变）。配置后立即向全部在线好友公告 `relay-info` |
+| `Hub.ClearRelay()` / `RelayConfigured()` | 清除配置并停后台循环（中继上的存量消息由 TTL 自然过期）/ 是否已配置 |
+| `Hub.SendText` 离线路径 | 对方不在线 → `sendTextOffline`：ECIES 密封（目标=缓存的对端 bundle）→ 入 `relay_outbox` 队列 + 立即尝试一次投递。消息立即记入本机发件并上屏——语义是「已投到本机发件队列」，不代表对方已收到；无中继材料时报错不静默丢 |
+| `relayOutboxLoop` | 后台循环：扫到期的 outbox 项逐条 `Submit`；失败按指数退避（5s 翻倍封顶 30 分钟）推迟，成功删项。中继不可达不丢消息 |
+| `relayPollLoop` | 长连接轮询本机邮箱：取回的信封逐只试解密（外层无发送者身份——对通讯录每个有材料的联系人试开，验 Ed25519 签名归属）；是文本就落库上屏（**按消息 ID 幂等去重**），其余确认丢弃。所有取回消息一律 ack（解不开的永远不会变得可解，留着只占配额）。断线按退避重连 |
+| `session.announceRelayInfo` / `handleRelayInfo` | 会话建立后公告本机收件地址；对端的公告经密文会话到达（身份已认证，不是网络 TOFU），存为离线投递的目标地址 |
+
+**加密材料缓存**：每次直连握手后缓存对端公钥/deviceId/签名 bundle（`cachePeerCrypto`）——轮换预密钥会过期，在线会话是唯一的刷新渠道；从来没直连过的联系人无法离线投递。
 
 ## xfer.go —— 传输任务表（断点续传）
 
@@ -204,4 +224,4 @@ Xfer{ ID, Dir("in"/"out"), Kind("file"/"folder"), Peer, Name, Path, Size, At }
 
 ## 测试
 
-`hub_test.go` 是**真实 TLS 回环集成测试**：两个 Hub 在本机互连（信封路径下），覆盖同意流程、取消、改名同步、自动同意、自连拒绝、文件夹打包内容校验、联系人持久化等。`envelope_wire_test.go` 是**应用层信封线上集成测试**：手工编写的线上对端走完整握手接入被测 Hub，做抓包面验证（线上只见 envelope、不见业务明文）与篡改/重放/乱序/跨会话/坏 key-confirm 负路径。`tls_security_test.go` 覆盖 TLS 身份绑定与协议版本拒绝。见[测试](../testing.md)。
+`hub_test.go` 是**真实 TLS 回环集成测试**：两个 Hub 在本机互连（信封路径下），覆盖同意流程、取消、改名同步、自动同意、自连拒绝、文件夹打包内容校验、联系人持久化等。`envelope_wire_test.go` 是**应用层信封线上集成测试**：手工编写的线上对端走完整握手接入被测 Hub，做抓包面验证（线上只见 envelope、不见业务明文）与篡改/重放/乱序/跨会话/坏 key-confirm 负路径。`tls_security_test.go` 覆盖 TLS 身份绑定与协议版本拒绝。`relay_e2e_test.go` 是**中继离线私聊端到端测试**：真实中继服务 + 两个真实 Hub，覆盖离线文本全链路（含中继库哨兵扫描）、幂等去重、无路由报错、outbox 退避补投、pin 纪律。见[测试](../testing.md)。

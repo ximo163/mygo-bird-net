@@ -36,6 +36,7 @@ const (
 	TypeFolder      = "folder"       // 文件夹传输：预告 / 各文件 / 结束（按 RelPath 还原结构）
 	TypeFolderReply = "folder-reply" // 接收方对文件夹预告的应答（空间检查 / 同名策略）
 	TypeXfer        = "xfer"         // 传断点续传的任务表：本机未接收完的任务 ID（握手后交换）
+	TypeRelayInfo   = "relay-info"   // 本机的中继收件地址：离线消息可经此投递（密封信封）
 	TypeBye         = "bye"          // 对方断开
 	TypePing        = "ping"         // 保活
 )
@@ -82,6 +83,12 @@ type Frame struct {
 	Hash   string   `json:"hash,omitempty"`   // probe: 对端已有文件的 sha256（hex）
 	Reason string   `json:"reason,omitempty"` // reject / bye: 原因（如空间不足）
 	Xfers  []string `json:"xfers,omitempty"`  // xfer(state)：本机未接收完的传输任务 ID
+
+	// relay-info（中继收件地址公告，只经密文会话传输）：
+	RelayURL        string `json:"relayUrl,omitempty"`        // 中继地址（host:port）
+	RelayPin        string `json:"relayPin,omitempty"`        // 中继证书 SPKI 的 SHA-256（hex）
+	RelayHandle     string `json:"relayHandle,omitempty"`     // 对端在中继上的收件邮箱句柄
+	RelayCapability string `json:"relayCapability,omitempty"` // 向该邮箱投递的 scoped capability
 }
 
 // ErrTooLarge 表示收到了超大的帧，视为协议攻击或错乱。

@@ -39,6 +39,11 @@ type Frame struct {
     Offset     int64  `json:"offset,omitempty"`     // probe: 对端已有长度；resume: 续传起点
     Hash       string `json:"hash,omitempty"`       // probe: 对端文件 sha256（hex）
     Xfers      []string `json:"xfers,omitempty"`    // xfer(state): 本机未接收完的任务 ID
+    // relay-info（中继收件地址公告，只经密文会话传输）：
+    RelayURL        string `json:"relayUrl,omitempty"`        // 中继地址（host:port）
+    RelayPin        string `json:"relayPin,omitempty"`        // 中继证书 SPKI 的 SHA-256（hex）
+    RelayHandle     string `json:"relayHandle,omitempty"`     // 对端在中继上的收件邮箱句柄
+    RelayCapability string `json:"relayCapability,omitempty"` // 向该邮箱投递的 scoped capability
 }
 ```
 
@@ -63,6 +68,7 @@ type Frame struct {
 | `folder` | → 对端 | 文件夹传输控制：begin / dir / end，按 RelPath 还原目录结构 | ID / FolderName / FolderAction / RelPath / TotalSize |
 | `folder-reply` | ← 接收方 | 文件夹预检应答：send / reject（空间不足整包拒绝） | ID / Action / Reason |
 | `xfer` | 双向 | 握手后交换未完成任务表：本机没接收完的传输 ID 列表，对端据此自动续传 | Action(state) / Xfers |
+| `relay-info` | → 对端 | 本机中继收件地址公告（离线消息可经此投递；只经密文会话传输） | RelayURL / RelayPin / RelayHandle / RelayCapability |
 | `bye` | 双向 | 断开 / 拒绝同意 / 「对方是自己」信号（Bye 带签名） | Bye / Signature / Reason |
 | `ping` | → 对端 | 30s 保活（90s 无帧判离线） | — |
 

@@ -23,6 +23,7 @@
 | `folder` | → 对端 | 文件夹传输：begin / dir / end（带 RelPath 还原结构） |
 | `folder-reply` | ← 接收方 | 文件夹预检应答：`send` / `reject`（整包拒绝） |
 | `xfer` | 双向 | 未完成任务表：`state` + `Xfers`（本机没接收完的传输 ID），握手后双方各发一次 |
+| `relay-info` | → 对端 | 本机的中继收件地址公告：RelayURL / RelayPin / RelayHandle / RelayCapability，会话建立后与配置变更时各发一次（密封在信封内） |
 | `bye` | 双向 | 断开 / 拒绝 / 「对方是自己」（带签名，密封在信封内；握手前的协议版本拒绝例外，走明文） |
 | `ping` | → 对端 | 30s 保活（90s 无帧判离线） |
 
@@ -99,6 +100,70 @@ hello 互认之后、第一帧业务数据之前，双方完成 **X25519 密钥�
 **计数器纪律**：每方向独立、必须严格连续。重复（重放）、跳跃（乱序/空洞）、跨会话（sid 不符）、篡改密文/AAD、握手后出现的任何明文业务帧——接收方一律立即断开，消息不落库，不静默纠错。TCP 保序 + 单会话单写者使正常路径的计数器天然连续。
 
 **已知边界**：这层信封不是 Signal 级 E2EE——没有 Double Ratchet、不提供前向保密（长期 X25519 私钥泄露可解历史会话）；它保证的是「传输路径上的每一跳都只见密文」。
+
+## 密文中继协议（离线私聊）
+
+离线私聊走**独立中继服务**（`birdnet-relay`，部署见[中继部署](relay-deploy.md)）：对方不在线时，文本消息经 ECIES 信封密封后投递进对方在中继上的邮箱；对方轮询取回、验签解密落库。中继是**独立进程、独立协议**——TLS 上的 JSONL（与点对点协议同风格，无 WebSocket），帧族与点对点完全分开。实现见 [internal/relay](modules/relay.md) 与 [internal/relayclient](modules/relayclient.md)。
+
+### 中继帧族
+
+| Type | 方向 | 含义 | 关键字段 |
+|---|---|---|---|
+| `auth-challenge` | 服务端 → 客户端 | 连接建立后下发 32 字节认证随机数（每连接一次） | Nonce |
+| `register-inbox` | 客户端 → 服务端 | 注册邮箱（幂等：同 handle 同哈希重试成功，哈希不符拒绝） | Handle / SecretHash / CapHash |
+| `auth-response` | 客户端 → 服务端 | 邮箱持有者挑战应答：`HMAC-SHA256(key=SHA256(secret), 域+handle+nonce)`——secret 永不上线 | Handle / HMAC |
+| `submit` | 任何人 → 服务端 | 凭 scoped capability 投递已密封信封（**只收信封，明文业务帧协议层拒绝**）；同 `(handle,msgId)` 幂等 | Handle / Capability / MsgID / Envelope / Digest |
+| `poll` | 客户端 → 服务端 | 拉取排队消息（需先完成本连接的邮箱认证） | Handle / Limit |
+| `messages` | 服务端 → 客户端 | poll 的应答批：`{id, envelope, digest}[]` | Messages |
+| `ack` | 客户端 → 服务端 | 幂等确认已处理的消息 ID——只有 ack 才真正删除（at-least-once） | Handle / MsgIDs |
+| `cancel` | 投递者 → 服务端 | 凭 capability 撤回还没被 poll 过的消息 | Handle / Capability / MsgID |
+| `revoke` | 客户端 → 服务端 | `rotate-capability` 轮换投递能力 / `delete-inbox` 删邮箱连消息 | Handle / Action / CapHash |
+| `group-admin` | — | 群聊阶段（阶段 4）启用，当前显式返回未启用 | — |
+| `ping` | 双向 | 保活 | — |
+| `result` | 服务端 → 客户端 | 请求应答，`id` 原样带回对账；失败带 `err` | ID / OK / Err |
+
+限制：帧上限 6 MiB；信封上限 4 MiB；信封 JSON 只允许 `version/mode/sid/seq/nonce/data/mac/ephemeral/signature` 字段（白名单外一律拒绝）。
+
+### 邮箱与能力认证
+
+- 客户端生成随机三元组：**handle**（16 字节随机 hex，路由句柄，无身份含义）、**secret**（32 字节，邮箱所有权凭证）、**capability**（32 字节，scoped 投递令牌）。凭证只存客户端本地，**中继只存 SHA-256 哈希**
+- 认证是挑战应答：`HMAC-SHA256(key=SHA256(secret), "BirdNet relay auth v1\x00" + handle + "\x00" + nonce)`——线上不出现 secret，窃听者拿不到重放材料（nonce 每连接随机）
+- **读写权限分离**：poll/ack/revoke 需要邮箱认证（owner）；submit/cancel 只需 capability（投递者）。capability 经密文会话发给联系人（`relay-info` 帧），泄露了可以 rotate，不影响邮箱所有权
+- 投递方撤回窗口：消息一旦被 poll 过就不能 cancel（已经「递出去」了）
+
+### pin 钉扎（禁止静默 TOFU）
+
+- 中继 TLS 用自签 Ed25519 证书；客户端**钉扎证书 SPKI 的 SHA-256**（跳过系统 CA，有效期仍校验）
+- 首次配置必须用户粘贴/扫码 `bnrelay://主机:端口/<pin>` 并确认；**地址可变，pin 不可静默变**——重配时 pin 与已存配置不同即拒绝，必须先显式清除（用户动作）再重配
+- 同一数据目录重启 pin 不变（身份密钥持久化在 `identity.json`）；错误 pin 下注册/认证/提交/保活全部在建连阶段失败
+
+### 离线投递时序
+
+```
+Alice（发送方）                 birdnet-relay                Bob（接收方）
+│ 配置中继（粘贴 URL+pin）         │                            │ 配置中继
+│ register-inbox（幂等）          │                            │ register-inbox
+│                                │                            │ 长连接：auth → 定时 poll
+│ ◀═══ 直连会话（在线时） ════════════════════════════════════▶ │ 双方交换 relay-info
+│  （relay-info：handle+capability+对端 bundle 缓存）            │
+│                                │                            │ ── Bob 离线 ──
+│ SendText：对方不在线            │                            │
+│ ECIES 密封（对端 bundle）        │                            │
+│ ── submit(handle,cap,msgID) ──▶ │ 校验信封白名单+配额           │
+│   （失败进退避队列重试）          │ 密文入队（TTL 7 天）          │
+│                                │ ◀── poll ───────────────── │ Bob 上线轮询
+│                                │ ── messages ──────────────▶ │ 逐只试解密：验签+AEAD
+│                                │                            │ 落库（按 msgID 去重）
+│                                │ ◀── ack(msgIDs) ────────── │ 幂等确认 → 中继删除
+```
+
+要点：
+
+- **在线永远优先直连**：中继只接住离线场景；离线消息立即记入本机发件（语义：已投到本机发件队列，不代表对方已读）
+- **at-least-once + 幂等**：未 ack 的消息每次 poll 都会再取出；重复投递/重试不产生重复气泡——接收端按消息 ID 去重（`HasMsg`），重复提交同 `(handle,msgId)` 中继侧幂等成功
+- **离线信封外层无发送者身份**（中继不可见）：接收方对通讯录里每个有加密材料的联系人逐个试开，验 Ed25519 签名归属发送者；解不开的（垃圾/过期 prekey）确认丢弃，不占配额反复投递
+- **加密材料刷新**：对端公钥/deviceId/签名 bundle 只在直连握手时缓存（轮换预密钥会过期）——从来没有直连过的联系人无法离线投递，报错不含糊
+- 阶段 3 只支持离线**文本**；file-offer/folder 等业务帧不在离线通道受理
 
 ## 自连拒绝
 

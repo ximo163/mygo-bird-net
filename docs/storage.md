@@ -71,12 +71,17 @@ Windows 由 `data_dir.go` 的 `dataDir()` 通过 `os.Executable()` 获取 exe �
 | `conv_state` | 每会话的 `unread`、`last_read_seq`、`pinned` |
 | `settings` | 单行（`id=1`）：`conflict_policy` / `listen_port` |
 | `transfers` | 未完成的传输任务（断点续传锚点） |
+| `relay_config` | 本机中继配置单行（`id=1`）：URL / pin / 邮箱 `handle` / `secret` / `capability`——**凭证只存本机**，中继只存它们的哈希 |
+| `relay_peers` | 每个联系人的中继材料：公钥 / `device_id` / 签名 `bundle`（离线 ECIES 密封目标）+ 中继 `relay_url` / `relay_pin` / `relay_handle` / `relay_cap`（投递地址） |
+| `relay_outbox` | 待投递的离线消息：`peer` / `msg_id` / `envelope`（已密封信封 BLOB）/ 退避状态；`UNIQUE(peer, msg_id)` 入队幂等 |
 | `conversation_members` | **预留**：群成员与各自的已读位点 |
 | `read_receipts` | **预留**：群聊按成员的已读回执（当前单聊用 `messages.read`） |
 | `files` | **预留**：文件元数据（`sha256` / `size` / `rel_path` / `ref_count`），大 Blob 不入库 |
 | `transfer_pieces` | **预留**：BT 分片的 per-peer 状态 |
 
 预留表在本次一并建好，是为了后续群聊 / BT 不再做二次迁移；当前版本不写入。
+
+中继三表（`relay_config` / `relay_peers` / `relay_outbox`）是**临时结构**：直接在 `dbSchema` 里随库建好，阶段 4 的 schema 迁移框架落地时会把它们并入正式迁移链。`relay_outbox` 里存的是**已密封的信封 BLOB**（不是明文）——即使离线消息在队列里等待投递，本机数据库里也只有密文 + 明文在 `messages` 表的本机发件记录（与在线消息同等处理）。
 
 索引：`(conv_id, seq DESC)` 让 `History` 的分页变成 `WHERE conv_id=? ORDER BY seq DESC LIMIT ?`，只取需要的行，不再读整个历史文件；`(conv_id, msg_id)` 支撑已读回执的 `UPDATE ... WHERE msg_id IN (...)`。
 
