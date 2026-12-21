@@ -39,6 +39,7 @@ const (
 	TypeRelayInfo     = "relay-info"     // 本机的中继收件地址：离线消息可经此投递（密封信封）
 	TypeGroupEnvelope = "group-envelope" // 群密文信封经直连会话透传（Envelope 字段装群信封 JSON，外层仍是会话信封）
 	TypeGroupState    = "group-state"    // 群状态：成员快照 + epoch 群密钥（建群/邀请/移除/改名/退出公告）
+	TypeShare         = "share"          // 按需分享：分享卡广播 / 下载请求 / 请求被拒（Action 区分）
 	TypeBye           = "bye"            // 对方断开
 	TypePing          = "ping"           // 保活
 )
@@ -101,6 +102,14 @@ type Frame struct {
 	GroupOwnerless bool          `json:"groupOwnerless,omitempty"` // 创建者已退出：管理暂停
 	GroupMembers   []GroupMember `json:"groupMembers,omitempty"`   // 成员快照（含 left/removed 状态）
 	GroupKey       []byte        `json:"groupKey,omitempty"`       // epoch 群密钥（32 字节，只经点对点密封出现）
+
+	// 按需分享（阶段 5）。分享卡/下载请求只有 ID（=分享 ID）；分享驱动的传输帧
+	// （folder/begin、file-offer）ID 是按接收者派生的传输 ID，ShareID 标明所属
+	// 分享——接收方据此校验「这个分享确实由我发起下载」，并区分于普通传输。
+	// 发送者的绝对路径永远不出现在任何帧里：线上只有名称、大小与 ID，路径只
+	// 存发送者本地 manifest（shares 表）。
+	ShareID   string `json:"shareId,omitempty"`   // 所属分享 ID（分享驱动的传输帧携带）
+	ShareKind string `json:"shareKind,omitempty"` // share(card)：file / folder
 }
 
 // GroupMember 是群成员快照里的一名成员（group-state 帧与群信封负载共用）。

@@ -48,6 +48,10 @@ type Msg struct {
 	SenderFP       string `json:"senderFp,omitempty"`
 	SenderDeviceID string `json:"senderDev,omitempty"`
 	GroupEpoch     int    `json:"groupEpoch,omitempty"`
+
+	// 按需分享（阶段 5）：kind=share 的分享卡消息、以及分享驱动的
+	// file/folder 消息关联的分享 ID（messages.share_id，schema v2 预留列）。
+	ShareID string `json:"shareId,omitempty"`
 }
 
 // Store 管理本地留存：联系人、聊天记录、传输任务与收到的文件。
@@ -388,10 +392,10 @@ func (s *Store) AppendMsg(fp string, m Msg) {
 		return
 	}
 	if _, err := tx.Exec(`INSERT INTO messages
-		(conv_id, msg_id, dir, kind, text, name, path, size, at, read, pending, failed, sender_fp)
-		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		(conv_id, msg_id, dir, kind, text, name, path, size, at, read, pending, failed, sender_fp, share_id)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		fp, m.ID, m.Dir, m.Kind, m.Text, m.Name, m.Path, m.Size, m.At,
-		boolInt(m.Read), boolInt(m.Pending), boolInt(m.Failed), m.SenderFP); err != nil {
+		boolInt(m.Read), boolInt(m.Pending), boolInt(m.Failed), m.SenderFP, m.ShareID); err != nil {
 		log.Printf("追加消息失败: %v", err)
 		return
 	}
@@ -446,7 +450,7 @@ func placeholders(n int) string {
 // History 返回某会话的最近 limit 条记录（时间正序）。单聊与群聊共用：
 // conv_id 是对端指纹或群 ID。走 (conv_id, seq DESC) 索引，limit<=0 时返回全部。
 func (s *Store) History(fp string, limit int) []Msg {
-	q := `SELECT msg_id, dir, kind, text, name, path, size, at, read, pending, failed, sender_fp, sender_device_id, group_epoch
+	q := `SELECT msg_id, dir, kind, text, name, path, size, at, read, pending, failed, sender_fp, sender_device_id, group_epoch, share_id
 		FROM messages WHERE conv_id = ? ORDER BY seq DESC`
 	args := []any{fp}
 	if limit > 0 {
@@ -464,7 +468,7 @@ func (s *Store) History(fp string, limit int) []Msg {
 		var m Msg
 		var read, pending, failed int
 		if err := rows.Scan(&m.ID, &m.Dir, &m.Kind, &m.Text, &m.Name, &m.Path, &m.Size,
-			&m.At, &read, &pending, &failed, &m.SenderFP, &m.SenderDeviceID, &m.GroupEpoch); err != nil {
+			&m.At, &read, &pending, &failed, &m.SenderFP, &m.SenderDeviceID, &m.GroupEpoch, &m.ShareID); err != nil {
 			continue
 		}
 		m.Read, m.Pending, m.Failed = read != 0, pending != 0, failed != 0
