@@ -10,7 +10,7 @@ BirdNet 的业务核心：`Hub` 管连接与会话，`Store` 管持久化。本�
 |---|---|
 | `NewHub(dataDir, windowsDownloads...)` | 加载/生成身份（internal/identity）、打开 Store；Windows 可传 exe 同级 `downloads/` 作为独立下载目录；启动时清理历史遗留的自连联系人（FP==自己） |
 | `Fingerprint()` / `Name()` | 本机指纹 / 当前设备名 |
-| `SetName(name)` | 改设备名，持久化到身份文件，并向所有在线好友广播 `rename` 帧（对端只更新 Name，不动 Alias 备注） |
+| `SetName(name)` | 改设备名，持久化到身份文件，并向所有在线好友广播 `rename` 帧（对端只更新 Name，不动 Alias 备注，也绝不抹掉可重连地址 `addr`——它是自动重连唯一依赖的持久化状态） |
 
 ### 监听与拨号
 

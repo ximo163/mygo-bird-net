@@ -493,6 +493,293 @@ func TestAutoReconnectAfterPeerRestart(t *testing.T) {
 	}
 }
 
+// TestRestartSameDirRestoresBothSides 是 issue #33 场景的对照组：A 退出应用后
+// 在同一数据目录原地重启，只要通讯录地址完好，双向在线状态就该恢复，A 给 B
+// 发消息也应走直连会话正常送达——不能落进离线路径报「没有对方的中继收件地址
+// 或加密材料」（无中继部署下这句报错的前提正是 sessionOf==nil，即会话没恢复）。
+// 本测试不含任何会破坏持久化状态的操作（main 上即应通过）：它钉住「重启 →
+// 重连」机器本身无恙，从而把 TestRestartReconnectAfterRename 的失败隔离到
+// 「改名抹掉了 contacts.addr」这一层。两侧接线与 app.go startListening 完全
+// 一致：Listen(持久化端口) 成功后 AnnouncePort + StartAutoReconnect；配对完成
+// 后没有 ConsentHook，重连必须走「已是好友自动同意」。
+func TestRestartSameDirRestoresBothSides(t *testing.T) {
+	alice, aliceDir := newTestHub(t)
+	bob, _ := newTestHub(t)
+
+	// wireApp 复刻 app.go startListening 的启动顺序：监听 → 持久化端口 →
+	// 广播地址 → 启动自动重连。
+	wireApp := func(h *Hub) int {
+		port := h.Settings().ListenPort
+		if port <= 0 {
+			t.Fatalf("监听端口未持久化")
+		}
+		got, err := h.Listen(port)
+		if err != nil {
+			t.Fatalf("Listen: %v", err)
+		}
+		if s := h.Settings(); s.ListenPort != got {
+			s.ListenPort = got
+			if err := h.SaveSettings(s); err != nil {
+				t.Fatalf("SaveSettings: %v", err)
+			}
+		}
+		h.AnnouncePort()
+		h.StartAutoReconnect(100 * time.Millisecond)
+		return got
+	}
+
+	// 双方首次启动：各自监听并持久化端口（此处随机端口，与固定端口同语义）。
+	if _, err := alice.Listen(0); err != nil {
+		t.Fatalf("Alice Listen: %v", err)
+	}
+	if err := alice.SaveSettings(Settings{ConflictPolicy: ConflictSuffix, ListenPort: alice.Listening()}); err != nil {
+		t.Fatalf("Alice SaveSettings: %v", err)
+	}
+	if _, err := bob.Listen(0); err != nil {
+		t.Fatalf("Bob Listen: %v", err)
+	}
+	if err := bob.SaveSettings(Settings{ConflictPolicy: ConflictSuffix, ListenPort: bob.Listening()}); err != nil {
+		t.Fatalf("Bob SaveSettings: %v", err)
+	}
+	alice.AnnouncePort()
+	bob.AnnouncePort()
+	alice.StartAutoReconnect(100 * time.Millisecond)
+	bob.StartAutoReconnect(100 * time.Millisecond)
+
+	// 首次配对：Alice 扫 Bob 的二维码拨号（hello 带上各自的监听端口）。
+	if _, err := alice.Connect(fmt.Sprintf("127.0.0.1:%d", bob.Listening()), bob.Fingerprint()); err != nil {
+		t.Fatalf("首次连接失败: %v", err)
+	}
+	waitFor(t, waitQuick, func() bool {
+		return alice.IsOnline(bob.Fingerprint()) && bob.IsOnline(alice.Fingerprint())
+	}, "首次配对后双方应在线")
+
+	// 双方保存的可重连地址必须带端口（自动重连只认 ip:port）。
+	for _, c := range alice.Store().ListContacts() {
+		if c.FP == bob.Fingerprint() && !strings.Contains(c.Addr, ":") {
+			t.Fatalf("Alice 保存的 Bob 地址不带端口: %q", c.Addr)
+		}
+	}
+	for _, c := range bob.Store().ListContacts() {
+		if c.FP == alice.Fingerprint() && !strings.Contains(c.Addr, ":") {
+			t.Fatalf("Bob 保存的 Alice 地址不带端口: %q", c.Addr)
+		}
+	}
+
+	// 配对完成后按真实应用运行：没有 ConsentHook，重连只能走好友自动同意。
+	var prompts atomic.Int32
+	alice.ConsentHook = nil
+	bob.ConsentHook = nil
+	countPrompt := func(PairRequest) { prompts.Add(1) }
+	alice.OnPairRequest = countPrompt
+	bob.OnPairRequest = countPrompt
+
+	// 模拟 A 退出应用：停监听/关库（进程退出）并断开会话连接（socket 随进程消亡）。
+	alice.Close()
+	alice.Disconnect(bob.Fingerprint())
+	waitFor(t, waitQuick, func() bool { return !bob.IsOnline(alice.Fingerprint()) }, "B 侧应看到 A 离线")
+
+	// A 原地重启：同一数据目录、同一持久化端口，接线同 app.startListening。
+	alice2, err := NewHub(aliceDir)
+	if err != nil {
+		t.Fatalf("A 重启失败: %v", err)
+	}
+	defer alice2.Close()
+	alice2.ConsentHook = nil
+	alice2.OnPairRequest = countPrompt
+	wireApp(alice2)
+
+	// 缺陷一：双向在线状态都应恢复（B 侧显示 A 在线；A 侧显示 B 在线）。
+	waitFor(t, waitXfer, func() bool {
+		return alice2.IsOnline(bob.Fingerprint()) && bob.IsOnline(alice2.Fingerprint())
+	}, "A 重启后双向在线状态未恢复")
+
+	// 缺陷二：A 给 B 发消息应走直连会话正常送达；会话缺失时这里会报
+	// 「没有对方的中继收件地址或加密材料」——正是 issue 的第二个症状。
+	if _, err := alice2.SendText(bob.Fingerprint(), "重启后第一条"); err != nil {
+		t.Fatalf("重启后 A 发消息失败: %v", err)
+	}
+	waitFor(t, waitQuick, func() bool {
+		for _, m := range bob.Store().History(alice.Fingerprint(), 10) {
+			if m.Dir == "in" && m.Text == "重启后第一条" {
+				return true
+			}
+		}
+		return false
+	}, "B 未收到重启后 A 发的直连消息")
+
+	// 反向同样应恢复：B 给 A 发消息。
+	if _, err := bob.SendText(alice.Fingerprint(), "欢迎回来"); err != nil {
+		t.Fatalf("重启后 B 发消息失败: %v", err)
+	}
+	waitFor(t, waitQuick, func() bool {
+		for _, m := range alice2.Store().History(bob.Fingerprint(), 10) {
+			if m.Dir == "in" && m.Text == "欢迎回来" {
+				return true
+			}
+		}
+		return false
+	}, "A 未收到重启后 B 发的直连消息")
+
+	if n := prompts.Load(); n != 0 {
+		t.Fatalf("好友重连不应弹同意请求，弹了 %d 次", n)
+	}
+}
+
+// TestRestartReconnectAfterRename 复现 issue #33 的根因：对端改设备名时，本机
+// 处理 rename 帧曾用只有 Name 的联系人记录整行 UPSERT，把通讯录里唯一持久化的
+// 可重连地址 contacts.addr 抹成空。改名当下双方在线、消息照常（活动会话不依赖
+// 地址），坏处要等下次重启才爆发：自动重连与 AnnouncePort 都跳过空地址联系人，
+// 双方谁也拨不出谁——A 重启后 B 看不到 A、A 也看不到 B，双向在线状态永远卡死
+// （缺陷一）；给对方发消息因没有活动会话落进离线路径，无中继部署下报「没有对方
+// 的中继收件地址或加密材料」（缺陷二，缺陷一的下游症状）。两侧都改过名 → 两侧
+// 通讯录地址都被抹，正是双向同时卡死的路径；只一侧被抹本可由另一侧拨号自愈。
+// 修复后改名只更新 Name，地址保留，重启即恢复直连。
+func TestRestartReconnectAfterRename(t *testing.T) {
+	alice, aliceDir := newTestHub(t)
+	bob, _ := newTestHub(t)
+
+	// wireApp 复刻 app.go startListening 的启动顺序：监听 → 持久化端口 →
+	// 广播地址 → 启动自动重连。
+	wireApp := func(h *Hub) int {
+		port := h.Settings().ListenPort
+		if port <= 0 {
+			t.Fatalf("监听端口未持久化")
+		}
+		got, err := h.Listen(port)
+		if err != nil {
+			t.Fatalf("Listen: %v", err)
+		}
+		if s := h.Settings(); s.ListenPort != got {
+			s.ListenPort = got
+			if err := h.SaveSettings(s); err != nil {
+				t.Fatalf("SaveSettings: %v", err)
+			}
+		}
+		h.AnnouncePort()
+		h.StartAutoReconnect(100 * time.Millisecond)
+		return got
+	}
+
+	addrOf := func(store *Store, fp string) string {
+		for _, c := range store.ListContacts() {
+			if c.FP == fp {
+				return c.Addr
+			}
+		}
+		return ""
+	}
+	nameOf := func(store *Store, fp string) string {
+		for _, c := range store.ListContacts() {
+			if c.FP == fp {
+				return c.Name
+			}
+		}
+		return ""
+	}
+
+	// 双方首次启动：监听并持久化端口，之后按真实应用广播地址、启动自动重连。
+	for _, h := range []*Hub{alice, bob} {
+		if _, err := h.Listen(0); err != nil {
+			t.Fatalf("Listen: %v", err)
+		}
+		if err := h.SaveSettings(Settings{ConflictPolicy: ConflictSuffix, ListenPort: h.Listening()}); err != nil {
+			t.Fatalf("SaveSettings: %v", err)
+		}
+		h.AnnouncePort()
+		h.StartAutoReconnect(100 * time.Millisecond)
+	}
+
+	// 首次配对：Alice 扫 Bob 的二维码拨号，双方保存带端口的可重连地址。
+	if _, err := alice.Connect(fmt.Sprintf("127.0.0.1:%d", bob.Listening()), bob.Fingerprint()); err != nil {
+		t.Fatalf("首次连接失败: %v", err)
+	}
+	waitFor(t, waitQuick, func() bool {
+		return alice.IsOnline(bob.Fingerprint()) && bob.IsOnline(alice.Fingerprint())
+	}, "首次配对后双方应在线")
+	if a := addrOf(alice.Store(), bob.Fingerprint()); !strings.Contains(a, ":") {
+		t.Fatalf("Alice 保存的 Bob 地址不带端口: %q", a)
+	}
+	if a := addrOf(bob.Store(), alice.Fingerprint()); !strings.Contains(a, ":") {
+		t.Fatalf("Bob 保存的 Alice 地址不带端口: %q", a)
+	}
+
+	// 双方各自改设备名（对应数据目录里早前会话留下的改名），等改名帧到达对端。
+	alice.SetName("A 的台式机")
+	bob.SetName("B 的笔记本")
+	waitFor(t, waitQuick, func() bool {
+		return nameOf(alice.Store(), bob.Fingerprint()) == "B 的笔记本" &&
+			nameOf(bob.Store(), alice.Fingerprint()) == "A 的台式机"
+	}, "改名帧未到达对端")
+
+	// 核心回归点：改名只许更新 Name，绝不能抹掉通讯录里的可重连地址——
+	// 它是自动重连唯一依赖的持久化状态，抹掉后重启双方永远拨不出对方。
+	if a := addrOf(alice.Store(), bob.Fingerprint()); !strings.Contains(a, ":") {
+		t.Fatalf("Alice 通讯录里 Bob 的可重连地址被 Bob 改名抹掉: %q", a)
+	}
+	if a := addrOf(bob.Store(), alice.Fingerprint()); !strings.Contains(a, ":") {
+		t.Fatalf("Bob 通讯录里 Alice 的可重连地址被 Alice 改名抹掉: %q", a)
+	}
+
+	// 之后进入 issue 的字面场景：A 下线退出，B 正确看到 A 离线。
+	var prompts atomic.Int32
+	alice.ConsentHook = nil
+	bob.ConsentHook = nil
+	countPrompt := func(PairRequest) { prompts.Add(1) }
+	alice.OnPairRequest = countPrompt
+	bob.OnPairRequest = countPrompt
+
+	alice.Close()
+	alice.Disconnect(bob.Fingerprint())
+	waitFor(t, waitQuick, func() bool { return !bob.IsOnline(alice.Fingerprint()) }, "B 侧应看到 A 离线")
+
+	// A 同目录原地重启，接线同 app.startListening。
+	alice2, err := NewHub(aliceDir)
+	if err != nil {
+		t.Fatalf("A 重启失败: %v", err)
+	}
+	defer alice2.Close()
+	alice2.ConsentHook = nil
+	alice2.OnPairRequest = countPrompt
+	wireApp(alice2)
+
+	// 缺陷一：双向在线状态都应恢复。
+	waitFor(t, waitXfer, func() bool {
+		return alice2.IsOnline(bob.Fingerprint()) && bob.IsOnline(alice2.Fingerprint())
+	}, "A 改名后重启，双向在线状态未恢复")
+
+	// 缺陷二：A 给 B 发消息应走直连会话送达——会话没恢复时才会报
+	// 「没有对方的中继收件地址或加密材料」（issue 的第二个症状）。
+	if _, err := alice2.SendText(bob.Fingerprint(), "重启后第一条"); err != nil {
+		t.Fatalf("重启后 A 发消息失败: %v", err)
+	}
+	waitFor(t, waitQuick, func() bool {
+		for _, m := range bob.Store().History(alice.Fingerprint(), 10) {
+			if m.Dir == "in" && m.Text == "重启后第一条" {
+				return true
+			}
+		}
+		return false
+	}, "B 未收到重启后 A 发的直连消息")
+
+	// 反向：B 给 A 发消息同样应直连送达。
+	if _, err := bob.SendText(alice.Fingerprint(), "欢迎回来"); err != nil {
+		t.Fatalf("重启后 B 发消息失败: %v", err)
+	}
+	waitFor(t, waitQuick, func() bool {
+		for _, m := range alice2.Store().History(bob.Fingerprint(), 10) {
+			if m.Dir == "in" && m.Text == "欢迎回来" {
+				return true
+			}
+		}
+		return false
+	}, "A 未收到重启后 B 发的直连消息")
+
+	if n := prompts.Load(); n != 0 {
+		t.Fatalf("好友重连不应弹同意请求，弹了 %d 次", n)
+	}
+}
+
 // TestReconnectStopsOnFingerprintChange 同一 IP/端口出现新身份时：
 // 后台自动重连撞上指纹不匹配，必须停止对该联系人的反复拨号并提示用户
 // 重新确认（不静默重试，更不静默信任新身份）；原联系人记录保留待确认。
