@@ -77,6 +77,16 @@ type application struct {
 	nick         string
 	port         string
 
+	// 密文中继（可选）：设置里的中继配置弹窗。relayConf 缓存当前配置
+	// （打开弹窗/配置/清除时一次性查询重建，视图每帧只读缓存不查库——
+	// 中继配置在 settings 单行表里，与联系人列表缓存同一纪律）；
+	// relayBusy 在异步配置/清除进行中挡住重复点击；relayErr 是行内错误。
+	showRelay  bool
+	relayInput string
+	relayBusy  bool
+	relayErr   string
+	relayConf  *chat.RelayConfig
+
 	// 端口协商：启动时若选定/默认端口被占用，弹框让用户输入端口。
 	showPort  bool
 	portMsg   string // 占用提示，如「端口 27950 已被占用」
@@ -375,6 +385,20 @@ func (a *application) refreshShareCaches() {
 		in = map[string]chat.ShareDownload{}
 	}
 	a.inShares = in
+}
+
+// refreshRelayStatus 把本机中继配置读进缓存（打开设置/中继弹窗与配置、清除
+// 完成时的一次性动作查询；视图每帧只读缓存，不逐帧查库）。未配置时缓存为 nil。
+func (a *application) refreshRelayStatus() {
+	if a.hub == nil {
+		return
+	}
+	if cfg, ok := a.hub.Store().RelayConfig(); ok {
+		c := cfg
+		a.relayConf = &c
+		return
+	}
+	a.relayConf = nil
 }
 
 // answerMarkAsk 把用户在「标记失败仍要继续吗」弹窗里的选择送回等待中的

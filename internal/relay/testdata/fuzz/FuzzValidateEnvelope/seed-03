@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("{\"version\":1,\"mode\":\"session\",\"sid\":\"s\",\"seq\":0,\"nonce\":\"AAAAAAAAAAAAAAAA\",\"data\":\"YWJj\",\"text\":\"明文字段混进信封\"}")

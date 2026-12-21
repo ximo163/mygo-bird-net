@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -209,10 +208,9 @@ func TestStoreWALMode(t *testing.T) {
 
 // TestStoreWindowsDownloadsDir Windows 下载目录可独立于结构化数据目录，
 // 用于实现 exe 同级 downloads/、身份与数据库放在 BirdNetData/。
+// NewStore 对显式传入的下载目录不再按 GOOS 分叉（唯一传参方 run() 本就
+// 只在 Windows 派生 exe 同级 downloads/），布局形状因此在 Linux 上也能钉住。
 func TestStoreWindowsDownloadsDir(t *testing.T) {
-	if runtime.GOOS != "windows" {
-		t.Skip("Windows 专用目录布局")
-	}
 	base, downloads := t.TempDir(), t.TempDir()
 	s, err := NewStore(base, ownerFPTest, downloads)
 	if err != nil {

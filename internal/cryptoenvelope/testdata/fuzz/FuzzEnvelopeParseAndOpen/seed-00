@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("{\"version\":1,\"mode\":\"session\",\"sid\":\"abc\",\"seq\":0,\"nonce\":\"AAAAAAAAAAAAAAAA\",\"data\":\"YWJj\"}")

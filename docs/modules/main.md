@@ -10,15 +10,17 @@ main 包是唯一的非 internal 包，承担**全部界面职责**：状态容�
 |---|---|---|
 | `main.go` | 20 | 薄入口，调用 `app.run()` |
 | `app.go` | ~510 | `application` 状态容器、生命周期、Hub 事件接线、启动错误面板 |
-| `actions.go` | 402 | 用户动作实现：连接/扫码/二维码/发文件/防火墙/定位文件 |
+| `actions.go` | ~430 | 用户动作实现：连接/扫码/二维码/发文件/防火墙/定位文件/中继配置 |
 | `ui_main.go` | 203 | 根视图 `view()`：双端布局切换、侧栏、toast |
 | `ui_chat.go` | 214 | 聊天窗格：头部/消息列表/进度条/输入区/拖放投放 |
-| `ui_modals.go` | ~540 | 九个弹窗（含建群/群管理） |
+| `ui_modals.go` | ~600 | 十个弹窗（含建群/群管理/密文中继） |
 | `ui_kit.go` | 117 | 调色板系统 + 通用组件 + 过渡动画 |
 | `icons.go` | 42 | 24 点网格 SVG 图标集 |
 | `data_dir.go` | ~40 | Windows 返回 exe 同级目录（硬性规则）；Android 返回应用专属目录 |
 | `instance.go` + `instance_*.go` | ~90 | 单实例 PID 锁（`acquireInstanceLock`）与跨平台进程存活检测（`processAlive`） |
 | `data_dir_test.go` | ~55 | 数据目录必须为 exe 同级目录、实例锁（含陈旧锁清理）、启动错误面板测试 |
+| `layout_test.go` | ~110 | 布局验收：exe 同级 BirdNetData/ + downloads/ 全量断言、`%APPDATA%` 源码守卫 |
+| `relay_ui_test.go` | ~205 | 中继配置界面 headless 测试（设置入口/配置/清除/busy 防重，真实回环中继） |
 | `main_test.go` 等 | ~170 | headless 视图测试（见[测试](../testing.md)） |
 
 ## app.go —— 状态容器与事件接线
@@ -27,6 +29,8 @@ main 包是唯一的非 internal 包，承担**全部界面职责**：状态容�
 
 - 会话相关：当前联系人/群 `current`、消息列表 `msgs`、聊天滚动 `chatList`、输入草稿 `draft`、移动端在聊天页标记 `inChat`
 - 群聊：`groups`（群列表缓存，群排在侧栏联系人上方）、`groupMembers`（当前群成员快照缓存）、`groupReadCounts`/`groupMembersN`（群已读 x/n 的缓存——视图不逐帧查库）、`groupTitle`/`groupSel`（建群弹窗状态）、`invitable`（各联系人可否邀请入群的缓存）
+- 分享（阶段 5）：`showShare`/`shareFP`/`shareItems`（分享方式弹窗：每次显式二选一）、`showMarkAsk*`（原地链接标记失败的阻塞询问，channel 回话）、`outShares`/`inShares`（发出/收到分享卡的渲染缓存——openChat 与分享事件时重建，视图不逐帧查库）
+- 中继：`showRelay`/`relayInput`/`relayBusy`/`relayErr`/`relayConf`——中继配置弹窗的状态；`relayConf` 是当前配置的缓存（打开设置/弹窗、配置、清除时一次性查询重建，视图每帧只读缓存不查库，与联系人列表缓存同一纪律）
 - 连接过程：`connecting`（手动连接中的弹窗状态）、`respond`（入站同意请求状态）
 - 二维码：生成的 PNG、地址勾选集合
 - 基础设施：`hub`、`contacts`（联系人缓存）、`ips`（本机 IP 缓存 + 后台 10s 刷新）、`toast`、`progress`（传输进度）
@@ -39,6 +43,7 @@ main 包是唯一的非 internal 包，承担**全部界面职责**：状态容�
 | `wireHub` | 把 Hub 的回调（OnPairRequest/OnConnState/OnMsg/OnProgress/OnRead/OnConflict/OnNotice/OnGroupEvent）接线到界面状态 |
 | `openChat(fp)` | 切换到某联系人/群的聊天：清零未读计数、把对方发来的消息回执已读（重置滚动、跟随最新消息；群会话回执走 `SendGroupRead`） |
 | `refreshGroups` / `refreshGroupRead` | 群列表缓存 / 当前群成员快照与已读 x/n 缓存的重建（群事件、打开群、收到群消息时调用；视图只读缓存不查库） |
+| `refreshRelayStatus` | 中继配置缓存重建（打开设置/弹窗、配置、清除时调用；视图只读缓存不查库） |
 | `senderName(groupID, fp)` | 群消息气泡的发送者展示名（成员快照的设备名优先，回退通讯录备注） |
 | `appendMsg` | 追加消息到当前聊天（触发气泡入场动画）；不在该会话时 `BumpUnread` 未读计数 +1 |
 | `sendReceipts(fp)` | 把当前会话里对方发来的带 ID 消息回执已读（打开会话/收到新消息时调用，幂等） |
@@ -70,6 +75,9 @@ main 包是唯一的非 internal 包，承担**全部界面职责**：状态容�
 | `firewallCommand(port)` | 生成 UAC 提权的防火墙放行命令 |
 | `createGroup` | 建群弹窗的提交：勾选的成员 + 群名交给 `Hub.CreateGroup`（成员资格/密钥分发失败都由 hub 报错，界面 toast 提示） |
 | `inviteToGroup` / `removeFromGroup` / `renameGroup` / `leaveCurrentGroup` | 群管理弹窗的动作：邀请/移除/改名（创建者专属，ownerless 群 hub 侧拒绝）/ 退出（创建者退出不解散群，转 ownerless） |
+| `openRelayModal` | 从设置弹窗打开中继配置弹窗：重建 `relayConf` 缓存、清空输入与错误、关掉设置弹窗（不叠两个弹窗） |
+| `configureRelay` | 提交中继 URL：空输入同步报行内错误；非空则异步走 `Hub.ConfigureRelay`（连接中继、注册邮箱、持久化、启动轮询），成功关弹窗 + toast，失败行内显示；`relayBusy` 挡重复点击 |
+| `clearRelay` | 清除中继配置（`Hub.ClearRelay`）：异步执行，成功 toast「已清除」；`relayBusy` 挡重复点击 |
 
 **QR 格式**：`birdnet://ip1,ip2,...:port/<指纹64>/<设备名>`
 
@@ -96,13 +104,14 @@ main 包是唯一的非 internal 包，承担**全部界面职责**：状态容�
 |---|---|
 | 添加好友 | 「扫码添加 / IP 直连」两个 tab；直连含地址输入与防火墙提示（复制 `firewallCommand`） |
 | 我的二维码 | 两栏布局：左侧白底二维码卡片（172px），右侧本机地址勾选列表（多 IP 逐个勾选，重新生成） |
-| 设置 | 设备名、监听端口、**同名处理策略**（自动加尾缀 / 每次询问）、数据目录展示 |
+| 设置 | 设备名、监听端口、**同名处理策略**（自动加尾缀 / 每次询问）、**密文中继**行（当前状态 + 「配置…」/「管理…」入口）、数据目录展示 |
 | 联系人选项 | 改备注、清空聊天记录、删除联系人 |
 | 连接请求 | 入站同意弹窗（同意/拒绝）；出站等待同意弹窗（可取消） |
 | 同名询问 | 收到同名文件/文件夹时让用户选：覆盖复用 / 断点续传 / 新尾缀存放；关掉弹窗按另存处理 |
 | 端口占用 | 启动/改端口时端口被占用，输入空闲端口（1-65535）或换随机端口；关掉弹窗按换随机端口处理（不让协商 goroutine 卡死） |
 | 新建群聊 | 群名输入 + 成员勾选列表（无已验证加密材料的联系人禁选并标注「需先直连配对」——群密钥经 ECIES 点对点分发，没有材料发不过去）；「创建群聊」提交给 `createGroup` |
 | 群管理 | 成员列表（含已退出/被移除标注 + ownerless 暂停提示）+ 创建者专属的邀请候选/移除按钮/改名输入（ownerless 或普通成员不显示）+ 退出群聊（创建者退出不解散群的说明文案） |
+| 密文中继 | 配置弹窗：已配置时显示当前 URL 与清除入口；未配置时提示离线消息无处暂存；URL 输入（`bnrelay://主机:端口/<pin>`）+ pin 纪律说明（pin 是中继身份指纹，换中继/换 pin 须先显式清除，不静默信任）；配置/清除进行中按钮禁用（「配置中…」），错误行内显示（reveal 过渡） |
 
 所有弹窗统一走 `animatedModal`（`ui.DialogBase`）：面板用 `ui.Local` + `AnimatePose` 一次性入场（缩放 0.94 + 上浮 8px + 淡入），遮罩用挂在 backdrop 上的 `ElementTransition` 整体淡入淡出（退场 ghost 连同面板一起播）；添加好友的两个 tab 切换用 `enterFromX` 横向滑入。`conflictMu` 串行化同名询问，避免多人同时传文件时弹窗互相顶掉。
 
