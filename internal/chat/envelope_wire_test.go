@@ -132,7 +132,7 @@ func dialHello(t *testing.T, hub *Hub, id *identity.Identity) (*wirePeer, crypto
 		t.Fatalf("拨号失败: %v", err)
 	}
 	conn := tls.Client(raw, id.TLSConfig(hub.Fingerprint(), false))
-	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+	_ = conn.SetDeadline(time.Now().Add(waitQuick))
 	if err := conn.Handshake(); err != nil {
 		t.Fatalf("TLS 握手失败: %v", err)
 	}
@@ -226,10 +226,11 @@ func dialHubAs(t *testing.T, hub *Hub, id *identity.Identity) *wirePeer {
 
 // expectClosed 断言对端（Hub）在限定时间内关闭了连接：
 // 读到帧无所谓（残存的 xfer/ping），但读必须最终以 EOF/对端重置收尾——
-// 超时仍未关闭即判定密文边界没有 fail-closed。
+// 超时仍未关闭即判定密文边界没有 fail-closed。时限要兜住负载：
+// CPU 饥饿下 Hub 的 readLoop 被调度到本身就可能是秒级。
 func expectClosed(t *testing.T, p *wirePeer, what string) {
 	t.Helper()
-	_ = p.conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	_ = p.conn.SetReadDeadline(time.Now().Add(15 * time.Second))
 	for {
 		if _, err := proto.Read(p.r); err != nil {
 			var nerr net.Error
@@ -263,7 +264,7 @@ func TestWireCarriesOnlySealedEnvelopes(t *testing.T) {
 	p := dialHub(t, bob)
 	_ = p.conn.SetDeadline(time.Time{})
 
-	waitFor(t, 5*time.Second, func() bool { return bob.IsOnline(p.peerFP) }, "Hub 未见对端上线")
+	waitFor(t, waitQuick, func() bool { return bob.IsOnline(p.peerFP) }, "Hub 未见对端上线")
 
 	// 哨兵字符串：只出现在业务明文里，绝不应出现在线上字节中。
 	const (
@@ -353,7 +354,7 @@ func TestWireCarriesOnlySealedEnvelopes(t *testing.T) {
 	}
 
 	// 等 folder/end 也到齐（SendFolder 返回时它刚写出，抓包 goroutine 可能还没读到）。
-	waitFor(t, 5*time.Second, func() bool {
+	waitFor(t, waitXfer, func() bool {
 		mu.Lock()
 		defer mu.Unlock()
 		for _, in := range inners {
@@ -421,7 +422,7 @@ func TestHubRejectsPlaintextBusinessFrames(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := dialHub(t, bob)
-	waitFor(t, 5*time.Second, func() bool { return bob.IsOnline(p.peerFP) }, "上线")
+	waitFor(t, waitQuick, func() bool { return bob.IsOnline(p.peerFP) }, "上线")
 
 	p.writeLine(&proto.Frame{Type: proto.TypeText, ID: newID(), Text: "明文注入"})
 	expectClosed(t, p, "明文业务帧")
@@ -439,7 +440,7 @@ func TestHubRejectsTamperedEnvelope(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := dialHub(t, bob)
-	waitFor(t, 5*time.Second, func() bool { return bob.IsOnline(p.peerFP) }, "上线")
+	waitFor(t, waitQuick, func() bool { return bob.IsOnline(p.peerFP) }, "上线")
 
 	env := p.mustSealFrame(t, &proto.Frame{Type: proto.TypeText, ID: newID(), Text: "篡改目标"})
 	var e cryptoenvelope.Envelope
@@ -473,13 +474,13 @@ func TestHubRejectsReplayedEnvelope(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := dialHub(t, bob)
-	waitFor(t, 5*time.Second, func() bool { return bob.IsOnline(p.peerFP) }, "上线")
+	waitFor(t, waitQuick, func() bool { return bob.IsOnline(p.peerFP) }, "上线")
 
 	const text = "重放目标"
 	raw := rawLine(t, p.mustSealFrame(t, &proto.Frame{Type: proto.TypeText, ID: newID(), Text: text}))
 	_ = p.writeRaw(raw)
 	// 先等第一份落库，再把一模一样的字节重放一遍。
-	waitFor(t, 5*time.Second, func() bool { return countText(bob, p.peerFP, text) == 1 }, "第一份未落库")
+	waitFor(t, waitQuick, func() bool { return countText(bob, p.peerFP, text) == 1 }, "第一份未落库")
 	_ = p.writeRaw(raw)
 
 	expectClosed(t, p, "重放信封")
@@ -497,7 +498,7 @@ func TestHubRejectsOutOfOrderEnvelope(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := dialHub(t, bob)
-	waitFor(t, 5*time.Second, func() bool { return bob.IsOnline(p.peerFP) }, "上线")
+	waitFor(t, waitQuick, func() bool { return bob.IsOnline(p.peerFP) }, "上线")
 
 	first := p.mustSealFrame(t, &proto.Frame{Type: proto.TypeText, ID: newID(), Text: "乱序-先"})  // seq 0
 	second := p.mustSealFrame(t, &proto.Frame{Type: proto.TypeText, ID: newID(), Text: "乱序-后"}) // seq 1
@@ -535,7 +536,7 @@ func TestHubRejectsCrossSessionEnvelope(t *testing.T) {
 	if p2.sid == sid1 {
 		t.Fatal("两次握手的会话 ID 竟相同（nonce 未进 transcript？）")
 	}
-	waitFor(t, 5*time.Second, func() bool { return bob.IsOnline(p2.peerFP) }, "重连上线")
+	waitFor(t, waitQuick, func() bool { return bob.IsOnline(p2.peerFP) }, "重连上线")
 	_ = p2.writeRaw(raw)
 
 	expectClosed(t, p2, "跨会话重放")
@@ -610,7 +611,7 @@ func TestHubRejectsBadKeyConfirmOutbound(t *testing.T) {
 		}
 		defer raw.Close()
 		conn := tls.Server(raw, rogueID.TLSConfig("", true))
-		_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+		_ = conn.SetDeadline(time.Now().Add(waitQuick))
 		if err := conn.Handshake(); err != nil {
 			return
 		}
@@ -638,8 +639,9 @@ func TestHubRejectsBadKeyConfirmOutbound(t *testing.T) {
 		}
 		// 垃圾 key-confirm：Hub 的 CheckConfirm 必须失败并断连。
 		_ = proto.Write(conn, &proto.Frame{Type: proto.TypeKeyConfirm, Data: bytes.Repeat([]byte{0x77}, 48)})
-		// 读到底：Hub 应很快断开。
-		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		// 读到底：Hub 应很快断开。时限按负载留余量（CPU 饥饿下对端
+		// readLoop 被调度到本身是秒级），它只兜「没断」不卡速度。
+		_ = conn.SetReadDeadline(time.Now().Add(15 * time.Second))
 		for {
 			if _, err := proto.Read(r); err != nil {
 				return
@@ -662,7 +664,13 @@ func TestHubRejectsBadKeyConfirmOutbound(t *testing.T) {
 			t.Fatal("key-confirm 失败不应保存联系人")
 		}
 	}
-	<-rogueDone
+	// rogue goroutine 收尾必须有限期：它若因负载/意外卡住，裸等 channel
+	// 会把整个测试挂到全局超时（正是「整包跑几百秒后 FAIL」的形状）。
+	select {
+	case <-rogueDone:
+	case <-time.After(waitQuick):
+		t.Fatal("rogue 服务端收尾超时")
+	}
 }
 
 // TestKeyExchangeHasDeadline 对端完成 hello 与 key-init 后永远不发 key-confirm：
@@ -692,7 +700,9 @@ func TestKeyExchangeHasDeadline(t *testing.T) {
 	p.mustWriteLine(t, &proto.Frame{Type: proto.TypeKeyInit, Data: eph})
 	_, _, _ = cryptoenvelope.EstablishInitiator(myDH, hubDH, *in)
 	// 然后一言不发：协商时限内 Hub 必须主动断开；若没有时限，读会撞上超时。
-	_ = p.conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+	// 等待预算按负载留足：Hub 侧的协商 deadline 走墙钟会按时触发，
+	// 但「关闭到达本端」还隔着一次 readLoop 调度，CPU 饥饿下可以是秒级。
+	_ = p.conn.SetReadDeadline(time.Now().Add(waitQuick))
 	for {
 		if _, err := proto.Read(p.r); err != nil {
 			var nerr net.Error

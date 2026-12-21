@@ -1371,6 +1371,12 @@ type session struct {
 	// 发送方等待接收方应答：readLoop 是唯一的读者，收到 reply 后按 ID 分发到这里。
 	replyMu sync.Mutex
 	replies map[string]chan *proto.Frame
+	// earlyReplies 缓冲「等待者还没注册就到达」的应答：发送方先写请求、再
+	// 注册等待 channel，两者之间有个窗口——CPU 饥饿下发送 goroutine 恰好
+	// 在窗口里被抢断时，对端的应答会先于注册到达。没有这层缓冲，dispatchReply
+	// 找不到等待者只能丢弃，发送方就挂到 awaitReply 超时（issue #17 根因：
+	// 续传/回环测试高负载偶发超时，实为此丢答复发作的 5 分钟挂起）。
+	earlyReplies map[string]*proto.Frame
 }
 
 // recvFile 记录一个正在接收的文件。
@@ -1417,10 +1423,11 @@ func newSession(h *Hub, conn *tls.Conn, fp, name string) (*session, error) {
 	}
 	return &session{
 		hub: h, tls: conn, fp: fp, name: name, identityKey: id,
-		recvFiles: map[string]*recvFile{},
-		recvDirs:  map[string]*recvDir{},
-		replies:   map[string]chan *proto.Frame{},
-		done:      make(chan struct{}),
+		recvFiles:    map[string]*recvFile{},
+		recvDirs:     map[string]*recvDir{},
+		replies:      map[string]chan *proto.Frame{},
+		earlyReplies: map[string]*proto.Frame{},
+		done:         make(chan struct{}),
 	}, nil
 }
 
@@ -1571,14 +1578,23 @@ func (s *session) closeConn() {
 
 // awaitReply 等待接收方对某个传输 ID 的应答。弹窗询问最长等 5 分钟；
 // 连接断开立即返回，避免发送方一直挂着。
+// 应答先于注册到达时不丢：dispatchReply 会把没有等待者的应答缓冲进
+// earlyReplies，这里注册前先取（registration-after-arrival 的窗口见
+// 结构体注释）。
 func (s *session) awaitReply(id string) (*proto.Frame, error) {
 	ch := make(chan *proto.Frame, 1)
 	s.replyMu.Lock()
+	if f, ok := s.earlyReplies[id]; ok {
+		delete(s.earlyReplies, id)
+		s.replyMu.Unlock()
+		return f, nil
+	}
 	s.replies[id] = ch
 	s.replyMu.Unlock()
 	defer func() {
 		s.replyMu.Lock()
 		delete(s.replies, id)
+		delete(s.earlyReplies, id) // 超时/断开后才到的迟来应答一并清掉，防泄漏
 		s.replyMu.Unlock()
 	}()
 	t := time.NewTimer(5 * time.Minute)
@@ -1593,16 +1609,23 @@ func (s *session) awaitReply(id string) (*proto.Frame, error) {
 	}
 }
 
-// dispatchReply 把 readLoop 读到的应答交给等待中的发送方。
+// dispatchReply 把 readLoop 读到的应答交给等待中的发送方；等待者还没注册时
+// 缓冲进 earlyReplies 而不是丢弃（见结构体注释：答复必须先于注册可存活，
+// 否则发送方会挂到 awaitReply 超时）。
 func (s *session) dispatchReply(f *proto.Frame) {
 	s.replyMu.Lock()
-	ch := s.replies[f.ID]
-	s.replyMu.Unlock()
-	if ch != nil {
+	defer s.replyMu.Unlock()
+	if ch := s.replies[f.ID]; ch != nil {
 		select {
 		case ch <- f:
 		default:
 		}
+		return
+	}
+	// 合法早到应答的数量不超过在途等待数（很小）；缓冲满了说明对端在
+	// 乱发无人等待的应答，丢掉新的而不是无限占内存。
+	if len(s.earlyReplies) < 128 {
+		s.earlyReplies[f.ID] = f
 	}
 }
 

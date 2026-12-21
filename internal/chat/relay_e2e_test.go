@@ -9,7 +9,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"birdnet/internal/relay"
 	"birdnet/internal/relayclient"
@@ -45,8 +44,8 @@ func pairAndExchangeRelayInfo(t *testing.T, alice, bob *Hub) {
 	if _, err := alice.Connect(addr(port), bob.Fingerprint()); err != nil {
 		t.Fatalf("Connect: %v", err)
 	}
-	waitFor(t, 5*time.Second, func() bool { return bob.IsOnline(alice.Fingerprint()) }, "Bob 未见 Alice 上线")
-	waitFor(t, 5*time.Second, func() bool {
+	waitFor(t, waitQuick, func() bool { return bob.IsOnline(alice.Fingerprint()) }, "Bob 未见 Alice 上线")
+	waitFor(t, waitQuick, func() bool {
 		_, okA := alice.Store().RelayPeer(bob.Fingerprint())
 		_, okB := bob.Store().RelayPeer(alice.Fingerprint())
 		return okA && okB
@@ -61,6 +60,7 @@ func addr(port int) string {
 // 只有密文（哨兵扫描）。投递路径是真实的：密封 → outbox → submit → poll →
 // 解密 → 落库 → ack。
 func TestRelayOfflineTextE2E(t *testing.T) {
+	fastRelayTicks(t)
 	srv, relayDir := newTestRelay(t)
 	alice, _ := newTestHub(t)
 	bob, _ := newTestHub(t)
@@ -75,7 +75,7 @@ func TestRelayOfflineTextE2E(t *testing.T) {
 
 	// 断开：Bob 离线
 	bob.Disconnect(alice.Fingerprint())
-	waitFor(t, 5*time.Second, func() bool { return !alice.IsOnline(bob.Fingerprint()) }, "Alice 未见 Bob 离线")
+	waitFor(t, waitQuick, func() bool { return !alice.IsOnline(bob.Fingerprint()) }, "Alice 未见 Bob 离线")
 
 	// 离线文本：立即记入 Alice 发件（语义：已投到本机发件队列）
 	sentinel := "离线哨兵X7q-明文绝不该进中继库"
@@ -94,7 +94,7 @@ func TestRelayOfflineTextE2E(t *testing.T) {
 	}
 
 	// Bob 的中继轮询把信取回来：解密落库
-	waitFor(t, 15*time.Second, func() bool {
+	waitFor(t, waitXfer, func() bool {
 		for _, m := range bob.Store().History(alice.Fingerprint(), 20) {
 			if m.Dir == "in" && m.Text == sentinel {
 				return true
@@ -136,6 +136,7 @@ func TestRelayOfflineTextE2E(t *testing.T) {
 
 // TestRelayOfflineDedupe 同一离线消息处理两次：按消息 ID 去重只落一次库。
 func TestRelayOfflineDedupe(t *testing.T) {
+	fastRelayTicks(t)
 	srv, _ := newTestRelay(t)
 	alice, _ := newTestHub(t)
 	bob, _ := newTestHub(t)
@@ -179,9 +180,9 @@ func TestRelayOfflineNoRoute(t *testing.T) {
 	if _, err := alice.Connect(addr(port), eve.Fingerprint()); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, 5*time.Second, func() bool { return eve.IsOnline(alice.Fingerprint()) }, "Eve 未见 Alice")
+	waitFor(t, waitQuick, func() bool { return eve.IsOnline(alice.Fingerprint()) }, "Eve 未见 Alice")
 	eve.Disconnect(alice.Fingerprint())
-	waitFor(t, 5*time.Second, func() bool { return !alice.IsOnline(eve.Fingerprint()) }, "Alice 未见 Eve 离线")
+	waitFor(t, waitQuick, func() bool { return !alice.IsOnline(eve.Fingerprint()) }, "Alice 未见 Eve 离线")
 
 	_, err = alice.SendText(eve.Fingerprint(), "你在吗")
 	if err == nil {
@@ -201,6 +202,7 @@ func TestRelayOfflineNoRoute(t *testing.T) {
 // TestRelayOutboxRetry 中继不可达时消息留在发件队列，中继恢复后补投成功
 // （用同数据目录重启中继保持 pin 不变）。
 func TestRelayOutboxRetry(t *testing.T) {
+	fastRelayTicks(t)
 	srv, relayDir := newTestRelay(t)
 	alice, _ := newTestHub(t)
 	bob, _ := newTestHub(t)
@@ -212,7 +214,7 @@ func TestRelayOutboxRetry(t *testing.T) {
 	}
 	pairAndExchangeRelayInfo(t, alice, bob)
 	bob.Disconnect(alice.Fingerprint())
-	waitFor(t, 5*time.Second, func() bool { return !alice.IsOnline(bob.Fingerprint()) }, "Alice 未见 Bob 离线")
+	waitFor(t, waitQuick, func() bool { return !alice.IsOnline(bob.Fingerprint()) }, "Alice 未见 Bob 离线")
 
 	// 记住端口，杀掉中继：投递失败进退避
 	addrStr := srv.Addr()
@@ -222,7 +224,7 @@ func TestRelayOutboxRetry(t *testing.T) {
 		t.Fatalf("离线 SendText 本身应成功（入队）: %v", err)
 	}
 	// 等首次投递失败发生（退避生效）
-	waitFor(t, 10*time.Second, func() bool {
+	waitFor(t, waitQuick, func() bool {
 		for _, e := range alice.Store().relayOutboxDue() {
 			if e.Peer == bob.Fingerprint() {
 				return false // 还在到期队列里说明没失败过或还没被推迟
@@ -250,7 +252,7 @@ func TestRelayOutboxRetry(t *testing.T) {
 	}
 
 	// Bob 的轮询循环还活着（它自己在退避重连），最终应收到
-	waitFor(t, 30*time.Second, func() bool {
+	waitFor(t, waitResume, func() bool {
 		for _, m := range bob.Store().History(alice.Fingerprint(), 20) {
 			if m.Dir == "in" && m.Text == text {
 				return true

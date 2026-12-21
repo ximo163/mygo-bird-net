@@ -43,6 +43,33 @@ func waitFor(t *testing.T, timeout time.Duration, cond func() bool, what string)
 	t.Fatalf("等待超时：%s", what)
 }
 
+// 回环集成测试的等待时限分三档。空载时这些条件几十毫秒到一两秒就满足，
+// 但 CI 容器里测试常与打包等重负载并发——CPU 饥饿下每次 goroutine 调度、
+// 每段 TLS/分块往返都被成倍拉长（issue #17：空载 ~8s 的整包在高负载下
+// 跑过 316s）。时限的唯一职责是兜死锁，不是卡负载，所以一律按「负载下
+// 也有余量」给足：放宽只影响真死锁的报错速度，不影响真实回归的检出。
+const (
+	waitQuick  = 30 * time.Second  // 状态翻转、握手、文本收发
+	waitXfer   = 60 * time.Second  // 文件/文件夹传输完成
+	waitResume = 120 * time.Second // 断点续传全链路（重连对账 + 多轮应答 + 大量分块）
+)
+
+// fastRelayTicks 把中继轮询/投递/退避的间隔换成毫秒级并注册恢复：
+// 离线消息经中继送达的路径上间隔占主导（默认轮询 5s、退避封顶 30s），
+// 不缩短的话留给负载抖动的余量全被固定间隔吃掉。必须在创建/配置 Hub
+// （startRelayLoops 读取这些值）之前调用。
+func fastRelayTicks(t *testing.T) {
+	t.Helper()
+	oldPoll, oldTick := relayPollInterval, relayOutboxTick
+	oldMin, oldMax := relayBackoffMin, relayBackoffMax
+	relayPollInterval, relayOutboxTick = 100*time.Millisecond, 100*time.Millisecond
+	relayBackoffMin, relayBackoffMax = 50*time.Millisecond, 500*time.Millisecond
+	t.Cleanup(func() {
+		relayPollInterval, relayOutboxTick = oldPoll, oldTick
+		relayBackoffMin, relayBackoffMax = oldMin, oldMax
+	})
+}
+
 func TestLocalSession(t *testing.T) {
 	alice, _ := newTestHub(t)
 	bob, _ := newTestHub(t)
@@ -59,14 +86,14 @@ func TestLocalSession(t *testing.T) {
 	if c.FP != bob.Fingerprint() {
 		t.Fatalf("对端指纹不符: %s", c.FP)
 	}
-	waitFor(t, 5*time.Second, func() bool { return bob.IsOnline(alice.Fingerprint()) }, "Bob 未见 Alice 上线")
+	waitFor(t, waitQuick, func() bool { return bob.IsOnline(alice.Fingerprint()) }, "Bob 未见 Alice 上线")
 
 	// 文本消息
 	if _, err := alice.SendText(bob.Fingerprint(), "你好，BirdNet"); err != nil {
 		t.Fatalf("SendText: %v", err)
 	}
 	var got []Msg
-	waitFor(t, 5*time.Second, func() bool {
+	waitFor(t, waitQuick, func() bool {
 		got = bob.Store().History(alice.Fingerprint(), 10)
 		for _, m := range got {
 			if m.Dir == "in" && m.Kind == "text" && m.Text == "你好，BirdNet" {
@@ -95,7 +122,7 @@ func TestLocalSession(t *testing.T) {
 		t.Fatalf("SendFile: %v", err)
 	}
 	var recvPath string
-	waitFor(t, 10*time.Second, func() bool {
+	waitFor(t, waitXfer, func() bool {
 		for _, m := range bob.Store().History(alice.Fingerprint(), 20) {
 			if m.Dir == "in" && m.Kind == "file" && m.Size == int64(len(payload)) && m.Path != "" {
 				recvPath = m.Path
@@ -114,7 +141,7 @@ func TestLocalSession(t *testing.T) {
 
 	// 断开
 	bob.Disconnect(alice.Fingerprint())
-	waitFor(t, 5*time.Second, func() bool { return !alice.IsOnline(bob.Fingerprint()) }, "Alice 未见 Bob 离线")
+	waitFor(t, waitQuick, func() bool { return !alice.IsOnline(bob.Fingerprint()) }, "Alice 未见 Bob 离线")
 }
 
 func TestFingerprintMismatch(t *testing.T) {
@@ -156,13 +183,13 @@ func TestStaleSessionCleanupNoFalseOffline(t *testing.T) {
 	if _, err := alice.Connect(fmt.Sprintf("127.0.0.1:%d", port), bob.Fingerprint()); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, 5*time.Second, func() bool { return bob.IsOnline(alice.Fingerprint()) }, "首次上线")
+	waitFor(t, waitQuick, func() bool { return bob.IsOnline(alice.Fingerprint()) }, "首次上线")
 
 	// 用第二条连接顶掉旧会话；旧会话的 readLoop 退出时不应上报离线。
 	if _, err := alice.Connect(fmt.Sprintf("127.0.0.1:%d", port), bob.Fingerprint()); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, 5*time.Second, func() bool { return bob.IsOnline(alice.Fingerprint()) }, "顶掉后仍应在线")
+	waitFor(t, waitQuick, func() bool { return bob.IsOnline(alice.Fingerprint()) }, "顶掉后仍应在线")
 	time.Sleep(400 * time.Millisecond) // 等旧会话清理跑完
 
 	mu.Lock()
@@ -276,7 +303,7 @@ func TestResponderSavesContact(t *testing.T) {
 		t.Fatalf("Connect: %v", err)
 	}
 	// 同意方（Bob）也应在联系人列表里看到 Alice。
-	waitFor(t, 5*time.Second, func() bool {
+	waitFor(t, waitQuick, func() bool {
 		for _, c := range bob.Store().ListContacts() {
 			if c.FP == alice.Fingerprint() {
 				return true
@@ -312,7 +339,14 @@ func TestCancelConnectWhileWaitingConsent(t *testing.T) {
 		c, err := alice.Connect(fmt.Sprintf("127.0.0.1:%d", port), "")
 		done <- result{c, err}
 	}()
-	time.Sleep(300 * time.Millisecond) // 等连接进入等待同意状态
+	// 等连接确实进入等待同意状态再取消（对端已收到 hello、挂上同意请求）。
+	// 固定 sleep 在 CPU 饥饿下可能还没轮到连接 goroutine 跑——提前取消会
+	// 落空在 beginOutbound 之前，Connect 永远等不到答复，测试反而超时。
+	waitFor(t, waitQuick, func() bool {
+		bob.pendMu.Lock()
+		defer bob.pendMu.Unlock()
+		return len(bob.pending) > 0
+	}, "连接未进入等待同意状态")
 	alice.CancelConnect()
 	close(release)
 	select {
@@ -320,7 +354,7 @@ func TestCancelConnectWhileWaitingConsent(t *testing.T) {
 		if r.err == nil || !strings.Contains(r.err.Error(), "取消") {
 			t.Fatalf("取消后应返回取消错误, got: %v", r.err)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(waitQuick):
 		t.Fatal("取消后 Connect 未返回")
 	}
 }
@@ -335,13 +369,13 @@ func TestRenamePropagation(t *testing.T) {
 	if _, err := alice.Connect(fmt.Sprintf("127.0.0.1:%d", port), ""); err != nil {
 		t.Fatalf("Connect: %v", err)
 	}
-	waitFor(t, 5*time.Second, func() bool { return bob.IsOnline(alice.Fingerprint()) }, "上线")
+	waitFor(t, waitQuick, func() bool { return bob.IsOnline(alice.Fingerprint()) }, "上线")
 
 	// Bob 先给 Alice 设个备注，之后改名不应覆盖备注。
 	bob.Store().SaveContact(Contact{FP: alice.Fingerprint(), Alias: "老A"})
 
 	alice.SetName("Alicia")
-	waitFor(t, 5*time.Second, func() bool {
+	waitFor(t, waitQuick, func() bool {
 		for _, c := range bob.Store().ListContacts() {
 			if c.FP == alice.Fingerprint() && c.Name == "Alicia" {
 				return true
@@ -367,11 +401,11 @@ func TestKnownContactAutoAccept(t *testing.T) {
 	if _, err := alice.Connect(fmt.Sprintf("127.0.0.1:%d", port), ""); err != nil {
 		t.Fatalf("第一次连接失败: %v", err)
 	}
-	waitFor(t, 5*time.Second, func() bool { return bob.IsOnline(alice.Fingerprint()) }, "第一次上线")
+	waitFor(t, waitQuick, func() bool { return bob.IsOnline(alice.Fingerprint()) }, "第一次上线")
 
 	// 断开后取消同意钩子：已是好友的再次连接应自动同意，不再弹请求。
 	alice.Disconnect(bob.Fingerprint())
-	waitFor(t, 5*time.Second, func() bool { return !bob.IsOnline(alice.Fingerprint()) }, "离线")
+	waitFor(t, waitQuick, func() bool { return !bob.IsOnline(alice.Fingerprint()) }, "离线")
 	bob.ConsentHook = nil
 	prompts := 0
 	bob.OnPairRequest = func(req PairRequest) { prompts++ }
@@ -379,7 +413,7 @@ func TestKnownContactAutoAccept(t *testing.T) {
 	if _, err := alice.Connect(fmt.Sprintf("127.0.0.1:%d", port), ""); err != nil {
 		t.Fatalf("重连失败: %v", err)
 	}
-	waitFor(t, 5*time.Second, func() bool { return bob.IsOnline(alice.Fingerprint()) }, "重连上线")
+	waitFor(t, waitQuick, func() bool { return bob.IsOnline(alice.Fingerprint()) }, "重连上线")
 	time.Sleep(200 * time.Millisecond) // 给可能误发的请求留时间
 	if prompts != 0 {
 		t.Fatalf("已是好友不应再弹同意请求，弹了 %d 次", prompts)
@@ -400,7 +434,7 @@ func TestAutoReconnectAfterPeerRestart(t *testing.T) {
 	if _, err := alice.Connect(fmt.Sprintf("127.0.0.1:%d", bobPort), bob.Fingerprint()); err != nil {
 		t.Fatalf("首次连接失败: %v", err)
 	}
-	waitFor(t, 5*time.Second, func() bool { return alice.IsOnline(bob.Fingerprint()) }, "Alice 首次上线")
+	waitFor(t, waitQuick, func() bool { return alice.IsOnline(bob.Fingerprint()) }, "Alice 首次上线")
 
 	// 验证 hello 交换了监听端口：双方通讯录都保存了带端口的可重连地址。
 	for _, c := range alice.Store().ListContacts() {
@@ -417,7 +451,7 @@ func TestAutoReconnectAfterPeerRestart(t *testing.T) {
 	// 模拟 Bob 进程退出：停监听 + 断开，Alice 侧应转为离线。
 	bob.Close()
 	bob.Disconnect(alice.Fingerprint())
-	waitFor(t, 5*time.Second, func() bool { return !alice.IsOnline(bob.Fingerprint()) }, "Alice 未见 Bob 离线")
+	waitFor(t, waitQuick, func() bool { return !alice.IsOnline(bob.Fingerprint()) }, "Alice 未见 Bob 离线")
 
 	// 模拟 Bob 用同一身份目录重启（指纹与好友关系都在），重新监听同一端口。
 	bob2, err := NewHub(bobDir)
@@ -436,7 +470,7 @@ func TestAutoReconnectAfterPeerRestart(t *testing.T) {
 	alice.StartAutoReconnect(150 * time.Millisecond)
 	defer alice.StopAutoReconnect()
 
-	waitFor(t, 10*time.Second, func() bool {
+	waitFor(t, waitXfer, func() bool {
 		return alice.IsOnline(bob.Fingerprint()) && bob2.IsOnline(alice.Fingerprint())
 	}, "自动重连后双方未恢复在线")
 
@@ -444,7 +478,7 @@ func TestAutoReconnectAfterPeerRestart(t *testing.T) {
 	if _, err := alice.SendText(bob.Fingerprint(), "重连后依然可达"); err != nil {
 		t.Fatalf("重连后 SendText 失败: %v", err)
 	}
-	waitFor(t, 5*time.Second, func() bool {
+	waitFor(t, waitQuick, func() bool {
 		for _, m := range bob2.Store().History(alice.Fingerprint(), 10) {
 			if m.Dir == "in" && m.Text == "重连后依然可达" {
 				return true
@@ -472,13 +506,13 @@ func TestReconnectStopsOnFingerprintChange(t *testing.T) {
 	if _, err := alice.Connect(fmt.Sprintf("127.0.0.1:%d", bobPort), bob.Fingerprint()); err != nil {
 		t.Fatalf("首次连接失败: %v", err)
 	}
-	waitFor(t, 5*time.Second, func() bool { return alice.IsOnline(bob.Fingerprint()) }, "首次上线")
+	waitFor(t, waitQuick, func() bool { return alice.IsOnline(bob.Fingerprint()) }, "首次上线")
 
 	// Bob「关机」，同一端口换一个全新身份的设备上线（相当于重装/换机）。
 	bobFP := bob.Fingerprint()
 	bob.Close()
 	bob.Disconnect(alice.Fingerprint())
-	waitFor(t, 5*time.Second, func() bool { return !alice.IsOnline(bobFP) }, "未见离线")
+	waitFor(t, waitQuick, func() bool { return !alice.IsOnline(bobFP) }, "未见离线")
 	newcomer, _ := newTestHub(t)
 	if newcomer.Fingerprint() == bobFP {
 		t.Fatal("新身份竟与旧指纹相同")
@@ -498,7 +532,7 @@ func TestReconnectStopsOnFingerprintChange(t *testing.T) {
 	alice.StartAutoReconnect(100 * time.Millisecond)
 	defer alice.StopAutoReconnect()
 
-	waitFor(t, 10*time.Second, func() bool {
+	waitFor(t, waitXfer, func() bool {
 		mu.Lock()
 		defer mu.Unlock()
 		for _, n := range notices {
@@ -547,7 +581,7 @@ func TestSendFolder(t *testing.T) {
 	if _, err := alice.Connect(fmt.Sprintf("127.0.0.1:%d", port), ""); err != nil {
 		t.Fatalf("Connect: %v", err)
 	}
-	waitFor(t, 5*time.Second, func() bool { return bob.IsOnline(alice.Fingerprint()) }, "上线")
+	waitFor(t, waitQuick, func() bool { return bob.IsOnline(alice.Fingerprint()) }, "上线")
 
 	// 构造一个多层文件夹。
 	root := filepath.Join(t.TempDir(), "项目资料")
@@ -573,7 +607,7 @@ func TestSendFolder(t *testing.T) {
 		t.Fatalf("SendFolder: %v", err)
 	}
 	var folderPath string
-	waitFor(t, 10*time.Second, func() bool {
+	waitFor(t, waitXfer, func() bool {
 		for _, m := range bob.Store().History(alice.Fingerprint(), 20) {
 			if m.Dir == "in" && m.Kind == "folder" && m.Name == "项目资料" && m.Path != "" {
 				folderPath = m.Path
@@ -605,7 +639,7 @@ func TestSendFolder(t *testing.T) {
 		t.Fatalf("第二次 SendFolder: %v", err)
 	}
 	var folderPath2 string
-	waitFor(t, 10*time.Second, func() bool {
+	waitFor(t, waitXfer, func() bool {
 		msgs := bob.Store().History(alice.Fingerprint(), 20)
 		if len(msgs) < 2 {
 			return false
@@ -696,7 +730,7 @@ func connectedHubs(t *testing.T) (*Hub, *Hub) {
 	if _, err := alice.Connect(fmt.Sprintf("127.0.0.1:%d", port), bob.Fingerprint()); err != nil {
 		t.Fatalf("Connect: %v", err)
 	}
-	waitFor(t, 5*time.Second, func() bool { return bob.IsOnline(alice.Fingerprint()) }, "上线")
+	waitFor(t, waitQuick, func() bool { return bob.IsOnline(alice.Fingerprint()) }, "上线")
 	return alice, bob
 }
 
@@ -753,7 +787,7 @@ func TestFileResume(t *testing.T) {
 	if err := alice.SendFile(bob.Fingerprint(), src); err != nil {
 		t.Fatalf("续传失败: %v", err)
 	}
-	waitFor(t, 10*time.Second, func() bool {
+	waitFor(t, waitXfer, func() bool {
 		got, err := os.ReadFile(target)
 		return err == nil && bytes.Equal(got, payload)
 	}, "续传后文件应完整")
@@ -786,7 +820,7 @@ func TestResumeWrongPrefixFallsBackToFull(t *testing.T) {
 	if err := alice.SendFile(bob.Fingerprint(), src); err != nil {
 		t.Fatalf("发送失败: %v", err)
 	}
-	waitFor(t, 10*time.Second, func() bool {
+	waitFor(t, waitXfer, func() bool {
 		got, err := os.ReadFile(target)
 		return err == nil && bytes.Equal(got, payload)
 	}, "前缀不一致应全量覆盖为标准内容")
@@ -817,7 +851,7 @@ func TestOverwriteReusesIdenticalFile(t *testing.T) {
 	if err := alice.SendFile(bob.Fingerprint(), src); err != nil {
 		t.Fatalf("复用发送失败: %v", err)
 	}
-	waitFor(t, 10*time.Second, func() bool {
+	waitFor(t, waitXfer, func() bool {
 		return len(bob.Store().History(alice.Fingerprint(), 10)) >= 1
 	}, "应有接收记录")
 	after, err := os.Stat(target)
@@ -854,7 +888,7 @@ func TestAskNewSuffixKeepsOriginal(t *testing.T) {
 		t.Fatalf("发送失败: %v", err)
 	}
 	var saved string
-	waitFor(t, 10*time.Second, func() bool {
+	waitFor(t, waitXfer, func() bool {
 		for _, m := range bob.Store().History(alice.Fingerprint(), 10) {
 			if m.Dir == "in" && m.Kind == "file" && m.Path != target {
 				saved = m.Path
@@ -917,7 +951,7 @@ func TestFolderOverwriteReuseKeepsExtraFiles(t *testing.T) {
 	if err := alice.SendFolder(bob.Fingerprint(), root); err != nil {
 		t.Fatalf("发送文件夹失败: %v", err)
 	}
-	waitFor(t, 10*time.Second, func() bool {
+	waitFor(t, waitXfer, func() bool {
 		_, err := os.Stat(filepath.Join(existing, "新文件.txt"))
 		return err == nil
 	}, "新文件应送达原文件夹")
@@ -976,7 +1010,7 @@ func TestAddrUpdateOnPortChange(t *testing.T) {
 	if _, err := alice.Connect(fmt.Sprintf("127.0.0.1:%d", bobPort), bob.Fingerprint()); err != nil {
 		t.Fatalf("首次连接失败: %v", err)
 	}
-	waitFor(t, 5*time.Second, func() bool { return alice.IsOnline(bob.Fingerprint()) }, "Alice 首次上线")
+	waitFor(t, waitQuick, func() bool { return alice.IsOnline(bob.Fingerprint()) }, "Alice 首次上线")
 
 	// Alice 换到新端口（旧会话不受影响，仍是活动的）。
 	aliceOldPort := alice.Listening()
@@ -993,7 +1027,7 @@ func TestAddrUpdateOnPortChange(t *testing.T) {
 
 	// Bob 通讯录里 Alice 的地址应更新为新端口。
 	want := net.JoinHostPort("127.0.0.1", fmt.Sprint(newPort))
-	waitFor(t, 5*time.Second, func() bool {
+	waitFor(t, waitQuick, func() bool {
 		for _, c := range bob.Store().ListContacts() {
 			if c.FP == alice.Fingerprint() && c.Addr == want {
 				return true
@@ -1045,7 +1079,7 @@ func TestReadReceipt(t *testing.T) {
 	if _, err := alice.Connect(fmt.Sprintf("127.0.0.1:%d", bobPort), bob.Fingerprint()); err != nil {
 		t.Fatalf("连接失败: %v", err)
 	}
-	waitFor(t, 5*time.Second, func() bool { return alice.IsOnline(bob.Fingerprint()) }, "连接未建立")
+	waitFor(t, waitQuick, func() bool { return alice.IsOnline(bob.Fingerprint()) }, "连接未建立")
 
 	m, err := alice.SendText(bob.Fingerprint(), "看看这条")
 	if err != nil {
@@ -1056,7 +1090,7 @@ func TestReadReceipt(t *testing.T) {
 	}
 
 	// Bob 收到同一 ID 的消息。
-	waitFor(t, 5*time.Second, func() bool {
+	waitFor(t, waitQuick, func() bool {
 		for _, mm := range bob.Store().History(alice.Fingerprint(), 10) {
 			if mm.Dir == "in" && mm.ID == m.ID {
 				return true
@@ -1067,7 +1101,7 @@ func TestReadReceipt(t *testing.T) {
 
 	// Bob 回执已读；Alice 的记录应标成 Read。
 	bob.SendRead(alice.Fingerprint(), []string{m.ID})
-	waitFor(t, 5*time.Second, func() bool {
+	waitFor(t, waitQuick, func() bool {
 		for _, mm := range alice.Store().History(bob.Fingerprint(), 10) {
 			if mm.ID == m.ID && mm.Read {
 				return true
@@ -1140,7 +1174,7 @@ func TestSendPendingEvents(t *testing.T) {
 	if _, err := alice.Connect(fmt.Sprintf("127.0.0.1:%d", port), ""); err != nil {
 		t.Fatalf("Connect: %v", err)
 	}
-	waitFor(t, 5*time.Second, func() bool { return bob.IsOnline(alice.Fingerprint()) }, "上线")
+	waitFor(t, waitQuick, func() bool { return bob.IsOnline(alice.Fingerprint()) }, "上线")
 
 	var mu sync.Mutex
 	var events []Msg
@@ -1162,7 +1196,7 @@ func TestSendPendingEvents(t *testing.T) {
 	if err := alice.SendFolder(bob.Fingerprint(), src); err != nil {
 		t.Fatalf("SendFolder: %v", err)
 	}
-	waitFor(t, 10*time.Second, func() bool {
+	waitFor(t, waitXfer, func() bool {
 		mu.Lock()
 		defer mu.Unlock()
 		return len(events) >= 2
@@ -1207,7 +1241,7 @@ func TestHiddenFolderNameKept(t *testing.T) {
 	if _, err := alice.Connect(fmt.Sprintf("127.0.0.1:%d", port), ""); err != nil {
 		t.Fatalf("Connect: %v", err)
 	}
-	waitFor(t, 5*time.Second, func() bool { return bob.IsOnline(alice.Fingerprint()) }, "上线")
+	waitFor(t, waitQuick, func() bool { return bob.IsOnline(alice.Fingerprint()) }, "上线")
 
 	root := filepath.Join(t.TempDir(), ".cargo")
 	if err := os.MkdirAll(root, 0o755); err != nil {
@@ -1223,7 +1257,7 @@ func TestHiddenFolderNameKept(t *testing.T) {
 		t.Fatalf("SendFolder: %v", err)
 	}
 	var got Msg
-	waitFor(t, 10*time.Second, func() bool {
+	waitFor(t, waitXfer, func() bool {
 		for _, m := range bob.Store().History(alice.Fingerprint(), 20) {
 			if m.Dir == "in" && m.Kind == "folder" && m.Path != "" {
 				got = m
@@ -1266,7 +1300,7 @@ func TestHiddenFolderRepeatKeepsName(t *testing.T) {
 		}
 	}
 	var names []string
-	waitFor(t, 10*time.Second, func() bool {
+	waitFor(t, waitXfer, func() bool {
 		names = nil
 		for _, m := range bob.Store().History(alice.Fingerprint(), 20) {
 			if m.Dir == "in" && m.Kind == "folder" && !m.Pending && m.Path != "" {
@@ -1292,7 +1326,7 @@ func TestHiddenFolderRepeatKeepsName(t *testing.T) {
 		}
 	}
 	var fileNames []string
-	waitFor(t, 10*time.Second, func() bool {
+	waitFor(t, waitXfer, func() bool {
 		fileNames = nil
 		for _, m := range bob.Store().History(alice.Fingerprint(), 30) {
 			if m.Dir == "in" && m.Kind == "file" && !m.Pending && m.Path != "" {
@@ -1359,7 +1393,7 @@ func TestFolderProgressEvents(t *testing.T) {
 	if err := alice.SendFolder(bob.Fingerprint(), root); err != nil {
 		t.Fatalf("SendFolder: %v", err)
 	}
-	waitFor(t, 10*time.Second, func() bool {
+	waitFor(t, waitXfer, func() bool {
 		mu.Lock()
 		defer mu.Unlock()
 		return bobFinal.ID != ""
@@ -1402,7 +1436,7 @@ func TestSecondFolderSendAsks(t *testing.T) {
 	if err := alice.SendFolder(bob.Fingerprint(), root); err != nil {
 		t.Fatalf("第一次发送: %v", err)
 	}
-	waitFor(t, 10*time.Second, func() bool {
+	waitFor(t, waitXfer, func() bool {
 		for _, m := range bob.Store().History(alice.Fingerprint(), 10) {
 			if m.Kind == "folder" {
 				return true
@@ -1422,9 +1456,48 @@ func TestSecondFolderSendAsks(t *testing.T) {
 	if err := alice.SendFolder(bob.Fingerprint(), root); err != nil {
 		t.Fatalf("第二次发送: %v", err)
 	}
-	waitFor(t, 10*time.Second, func() bool { return asks.Load() > 0 }, "第二次发送应触发同名询问")
+	waitFor(t, waitXfer, func() bool { return asks.Load() > 0 }, "第二次发送应触发同名询问")
 	if asks.Load() != 1 {
 		t.Errorf("整个文件夹应只问一次，实际 %d 次", asks.Load())
+	}
+}
+
+// TestReplyBeforeWaiterNotLost 应答先于等待者注册到达时不得丢失：
+// dispatchReply 找不到等待者必须缓冲，awaitReply 注册时要先取缓冲。
+// 这是 issue #17 的根因守卫：发送方先写请求再注册等待 channel，两步之间
+// 有个窗口——CPU 饥饿下发送 goroutine 恰在窗口里被抢断时，对端应答先于
+// 注册到达；修复前 dispatchReply 直接丢弃，发送方挂到 awaitReply 超时
+// （续传/进度测试高负载偶发超时即此发作）。
+func TestReplyBeforeWaiterNotLost(t *testing.T) {
+	h, _ := newTestHub(t)
+	// 用生产构造器建会话：测试的是真实初始化路径上的不变量。
+	// conn 传 nil 即可——本测试只走内存里的应答分发，不触碰网络。
+	s, err := newSession(h, nil, "peer-fp", "peer")
+	if err != nil {
+		t.Fatalf("newSession: %v", err)
+	}
+	reply := &proto.Frame{Type: proto.TypeFileReply, ID: "xfer-guard", Action: "send"}
+	s.dispatchReply(reply) // 应答先到：模拟「等待者还没注册就到达」的窗口
+	done := make(chan error, 1)
+	go func() {
+		f, err := s.awaitReply("xfer-guard")
+		if err != nil {
+			done <- err
+			return
+		}
+		if f != reply {
+			done <- fmt.Errorf("应答内容不符: %+v", f)
+			return
+		}
+		done <- nil
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("先于注册到达的应答被丢弃：awaitReply 挂起（issue #17 根因复发）")
 	}
 }
 
@@ -1476,7 +1549,7 @@ func TestFolderResumeAfterRestart(t *testing.T) {
 		t.Fatalf("Connect: %v", err)
 	}
 
-	waitFor(t, 15*time.Second, func() bool {
+	waitFor(t, waitResume, func() bool {
 		got, err := os.ReadFile(filepath.Join(dest, "part.bin"))
 		if err != nil || !bytes.Equal(got, half) {
 			return false
@@ -1542,7 +1615,7 @@ func TestFileResumeAfterRestart(t *testing.T) {
 		t.Fatalf("Connect: %v", err)
 	}
 
-	waitFor(t, 15*time.Second, func() bool {
+	waitFor(t, waitResume, func() bool {
 		got, err := os.ReadFile(target)
 		return err == nil && bytes.Equal(got, payload)
 	}, "重连后未自动续传完成")
@@ -1555,10 +1628,10 @@ func TestFileResumeAfterRestart(t *testing.T) {
 		}
 		t.Errorf("续传不应另存副本，实际 downloads=%v", names)
 	}
-	waitFor(t, 5*time.Second, func() bool { return len(alice.Store().Xfers()) == 0 }, "陈旧任务应被清掉")
+	waitFor(t, waitQuick, func() bool { return len(alice.Store().Xfers()) == 0 }, "陈旧任务应被清掉")
 	// 文件内容写完与聊天记录落盘是两个回调，SQLite 下可能差几毫秒；
 	// 先等消息出现再断言条数，避免全量并发跑时偶发读到空列表。
-	waitFor(t, 5*time.Second, func() bool {
+	waitFor(t, waitQuick, func() bool {
 		return len(bob.Store().History(alice.Fingerprint(), 20)) == 1
 	}, "接收方应记下一条文件消息")
 	if msgs := bob.Store().History(alice.Fingerprint(), 20); len(msgs) != 1 || msgs[0].Name != "报告.bin" {
@@ -1602,7 +1675,7 @@ func TestFolderResumeAfterInterrupt(t *testing.T) {
 	}
 
 	// 等断线被感知，再重新连回去——相当于对方开机后重新上线。
-	waitFor(t, 10*time.Second, func() bool {
+	waitFor(t, waitXfer, func() bool {
 		return !alice.IsOnline(bob.Fingerprint())
 	}, "断线未生效")
 	if _, err := alice.Connect(addr, bob.Fingerprint()); err != nil {
@@ -1612,7 +1685,7 @@ func TestFolderResumeAfterInterrupt(t *testing.T) {
 	// 没有再次调用 SendFolder：靠握手后的任务表交换自动续传。
 	dest := filepath.Join(bob.Store().DownloadsDir(), "工程")
 	last := filepath.Join(dest, fmt.Sprintf("f%03d.txt", nFiles-1))
-	waitFor(t, 30*time.Second, func() bool {
+	waitFor(t, waitResume, func() bool {
 		if st, err := os.Stat(last); err != nil || st.Size() != 4096 {
 			return false
 		}
