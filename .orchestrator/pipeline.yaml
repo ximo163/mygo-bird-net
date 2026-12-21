@@ -88,29 +88,26 @@ suites:
     cmd: "go tool mygo build -platform android/arm64"
     timeout: 30m          # 首跑含 Gradle 发行版 + AGP 依赖下载（走 GRADLE_USER_HOME 缓存卷，此后不再付）；暖跑约 2-4 分钟
     exclusive: true       # 重型套件独占 worker：gradle 构建期间不再并行其他 verify
-  # test suite（go test ./...）：本仓测试不依赖任何外部服务（SQLite 用 modernc.org/sqlite
-  # 纯 Go 无 cgo、集成测试是 TLS 回环、视图测试 ui.NewTester headless），Linux 容器里
-  # 跑得动（GOOS=linux 交叉编译已验证）。但截至接线时（2026-12-20）main 上
-  # internal/chat、internal/cryptoenvelope、internal/identity 的在库测试红（密文中继
-  # WIP，见 plans/resilient-shimmying-steele.md）——现在挂进 verify 等于让每个任务在
-  # 别人的半成品上烧尝试次数（onboarding「main 是红的」坑）。三包转绿后加：
-  #   test: { cmd: "go test ./...", timeout: 30m }
-  # 并把 implement 的 verify 改成 [build, vet, test, blobs]。
+  # test suite（2026-12-21 挂接，三包转绿前置条件已满足——阶段 1 收口合并后
+  # go test ./... 全绿，Claude 本地全量复验过）：本仓测试不依赖任何外部服务
+  # （SQLite 用 modernc.org/sqlite 纯 Go 无 cgo、集成测试是 TLS 回环、视图测试
+  # ui.NewTester headless），Linux 容器里跑得动。注意：续传/回环测试在宿主机
+  # 高负载下有偶发超时史（follow-up #13/#15 记录的既有 flake，排查单在账）——
+  # 若 verify 撞上偶发红，重跑一次甄别，别当确定性失败处理。
+  test: { cmd: "go test ./...", timeout: 15m }
 
-# 任务开始前的检查：build/vet/windows/android 都在 base 上跑（通过的
-# preflight 结果会被复用，重复任务启动不重跑）。main 的打包链红时任务在
-# 第一个 agent 跑之前就停、评论贴失败输出——不在别人的半成品上烧尝试。
-preflight: [build, vet, windows, android]
+# 任务开始前的检查：全部五件套在 base 上跑（通过的 preflight 结果会被复用，
+# 重复任务启动不重跑）。main 红时任务在第一个 agent 跑之前就停、评论贴失败
+# 输出——不在别人的半成品上烧尝试。
+preflight: [build, vet, test, windows, android]
 
 # 下一步（每加一步，单独跑通一个 issue 再加下一步；完整顺序见编排器文档
 # docs/guide/onboarding.md）：
-#   1. go test suite（条件：internal/chat、cryptoenvelope、identity 三包
-#      在库测试转绿——挂法见上面 test suite 注释）；
-#   2. docs suite（python -m mkdocs build --strict）：先确认派生镜像里有
+#   1. docs suite（python -m mkdocs build --strict）：先确认派生镜像里有
 #      python3 和 requirements.txt 要的 mkdocs-material（基础镜像为编排器
 #      自家 docs 装的是 mkdocs + jieba，material 未验证），缺就先在
 #      agent.Dockerfile 加层、再落 yaml；
-#   3. 服务（mysql、redis……）：本仓不需要——无外部依赖，集成测试全部回环。
+#   2. 服务（mysql、redis……）：本仓不需要——无外部依赖，集成测试全部回环。
 # merge 阶段已接（2026-12-20 探针单 #1 全链路验证通过后）：
 stages:
   - id: implement
@@ -119,7 +116,7 @@ stages:
     prompt: prompts/implement.md  # 每个阶段的提示词，按这个仓库改
     max_turns: 80
     timeout: 45m                  # 大仓库第一次全量编译慢，按需调大
-    verify: [build, vet, windows, android, blobs]   # 每轮跑：编译 + 双平台打包链 + 体积门
+    verify: [build, vet, test, windows, android, blobs]   # 每轮跑：编译 + 测试 + 双平台打包链 + 体积门
     ci: local                     # 开 PR 但不等 GitHub CI：私有仓，verify 是唯一的验证门
     attempts: 3
   - id: review
