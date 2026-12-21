@@ -48,13 +48,14 @@ func (s *Store) migrateSchema(ownerFP string) error {
 	if cur > schemaVersion {
 		return fmt.Errorf("数据库结构版本 %d 比本程序支持的版本 %d 新：请升级 BirdNet 后再启动", cur, schemaVersion)
 	}
-	// 没有 schema_version 标记的库只有两种来源：本进程刚建好的引导基线
-	// （initSchema + importLegacy 之后、迁移之前），或者极早期版本遗留——
-	// 两者都按 v1 起点处理。区别在于要不要先做备份：标记存在说明此前有
-	// 某个版本的程序认真写过这个库，里面可能有用户数据，动结构前必须备份。
+	// 没有 schema_version 标记的库有两类：本进程刚建好的引导基线，或者迁移
+	// runner 出现之前（阶段 3 及更早）的旧程序认真写过的库。标记是 v2 起才
+	// 写的，旧库里永远没有——所以「标记存在」只覆盖升级场景，旧库得靠有
+	// 没有用户数据来识别：有数据的库动结构前必须备份。
 	existing := cur > 0
 	if cur == 0 {
 		cur = 1
+		existing = s.userDataPresent()
 	}
 	for cur < schemaVersion {
 		m, ok := migrations[cur+1]
@@ -104,6 +105,29 @@ func (s *Store) schemaVersionNow() (int, error) {
 	return n, nil
 }
 
+// userDataPresent 判断库里有没有用户数据：旧程序写过的库一定有联系人、
+// 消息、会话或待投递队列之一，或带着旧版 JSON 导入标记 / 阶段 3 的
+// relay_peers 表。全新的引导基线全部为空——没有可失去的东西，不备份。
+func (s *Store) userDataPresent() bool {
+	for _, q := range []string{
+		`SELECT 1 FROM contacts LIMIT 1`,
+		`SELECT 1 FROM messages LIMIT 1`,
+		`SELECT 1 FROM conversations LIMIT 1`,
+		`SELECT 1 FROM relay_outbox LIMIT 1`,
+		`SELECT 1 FROM meta WHERE key = 'legacy_migrated' LIMIT 1`,
+	} {
+		var one int
+		if err := s.db.QueryRow(q).Scan(&one); err == nil {
+			return true
+		}
+	}
+	var one int
+	if err := s.db.QueryRow(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'relay_peers'`).Scan(&one); err == nil {
+		return true
+	}
+	return false
+}
+
 // backupBeforeMigrate 用 VACUUM INTO 生成迁移前的完整备份。备份是紧凑的
 // 单文件（WAL 内容一并打包），放在数据目录 backups/ 下、以迁移前版本与
 // 时间戳命名；VACUUM INTO 要求目标不存在，纳秒时间戳保证多次重试不冲突。
@@ -114,7 +138,7 @@ func (s *Store) backupBeforeMigrate(fromVersion int) error {
 	}
 	name := fmt.Sprintf("birdnet-v%d-%s.db", fromVersion, time.Now().Format("20060102-150405.000000000"))
 	path := filepath.Join(dir, name)
-	if err := s.db.Exec(fmt.Sprintf("VACUUM INTO '%s'", strings.ReplaceAll(path, "'", "''"))); err != nil {
+	if _, err := s.db.Exec(fmt.Sprintf("VACUUM INTO '%s'", strings.ReplaceAll(path, "'", "''"))); err != nil {
 		return fmt.Errorf("迁移前备份失败（未做任何改动）: %w", err)
 	}
 	return nil
@@ -160,7 +184,11 @@ func migrateV1ToV2(tx *sql.Tx, ownerFP string) error {
 		{"conversations", `ALTER TABLE conversations ADD COLUMN revision INTEGER NOT NULL DEFAULT 0`},
 		{"conversations", `ALTER TABLE conversations ADD COLUMN epoch INTEGER NOT NULL DEFAULT 0`},
 		{"conversation_members", `ALTER TABLE conversation_members ADD COLUMN device_id TEXT NOT NULL DEFAULT ''`},
+		{"conversation_members", `ALTER TABLE conversation_members ADD COLUMN name TEXT NOT NULL DEFAULT ''`},
+		{"conversation_members", `ALTER TABLE conversation_members ADD COLUMN relay_url TEXT NOT NULL DEFAULT ''`},
+		{"conversation_members", `ALTER TABLE conversation_members ADD COLUMN relay_pin TEXT NOT NULL DEFAULT ''`},
 		{"conversation_members", `ALTER TABLE conversation_members ADD COLUMN relay_handle TEXT NOT NULL DEFAULT ''`},
+		{"conversation_members", `ALTER TABLE conversation_members ADD COLUMN relay_cap TEXT NOT NULL DEFAULT ''`},
 		{"conversation_members", `ALTER TABLE conversation_members ADD COLUMN state TEXT NOT NULL DEFAULT 'member'`},
 		{"conversation_members", `ALTER TABLE conversation_members ADD COLUMN joined_rev INTEGER NOT NULL DEFAULT 0`},
 		{"transfers", `ALTER TABLE transfers ADD COLUMN conv_id TEXT NOT NULL DEFAULT ''`},

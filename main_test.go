@@ -48,7 +48,7 @@ func TestViewSidebar(t *testing.T) {
 // 不必等收到消息或连接状态变化才刷新。
 func TestContactsLoadedAtStartup(t *testing.T) {
 	dir := t.TempDir()
-	s, err := chat.NewStore(dir)
+	s, err := chat.NewStore(dir, "owner-fp-startup-test")
 	if err != nil {
 		t.Fatal(err)
 	}
