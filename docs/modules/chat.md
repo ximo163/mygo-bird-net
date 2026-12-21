@@ -93,7 +93,7 @@ hello 互认之后、业务帧启动之前，会话必须完成 X25519 密钥协
 
 `recvResume` 打开已有半成品并 `Seek` 到断点；`recvSkip` 保留原文件一个字节都不写；`cleanupRecv` 断开时只关句柄、**保留半成品**供下次续传，对端目录里多出来的文件一律不动。
 
-**续传认领**：`handleFolder(begin)` / `beginRecv(offer)` 先按 ID 查任务表，命中本机未收完的任务就直接用记录里的落盘路径与 `resume` 模式（不弹同名窗、不另存），空间预检按「总量 − 已收」算缺口。详见 [xfer.go](#xfergo--传输任务表断点续传)。
+**续传认领**：`handleFolder(begin)` / `beginRecv(offer)` 先按 ID 查任务表，命中本机未收完的任务就直接用记录里的落盘路径与 `resume` 模式（不弹同名窗、不另存），空间预检按「总量 − 已收」算缺口。详见 [xfer.go](#xfergo)。
 
 ### 设置与回调
 
@@ -162,7 +162,7 @@ Msg{ ID, Dir, Kind, Text, Name, Size, Path, At, Read, Pending, Failed }
 | `Unread` / `BumpUnread` / `ClearUnread` | `conv_state.unread`（UPSERT / UPDATE） |
 | `ClearHistory(fp)` | `DELETE FROM messages WHERE conv_id=?` |
 | `UniquePath(name)` / `UniqueFolderPath(name)` | downloads 下唯一文件名 / 文件夹名（空名或 `.`/`..` 才回退兜底名，点开头的隐藏名如 `.cargo` 原样保留）；`beginRecv` / `handleFolder` 落盘后按实际路径名记消息，气泡名与「已保存到 …」始终一致 |
-| `SaveXfer` / `DropXfer` / `XferByID` / `Xfers` / `XferIDs` | `transfers` 表的增删查（见 [xfer.go](#xfergo--传输任务表断点续传)） |
+| `SaveXfer` / `DropXfer` / `XferByID` / `Xfers` / `XferIDs` | `transfers` 表的增删查（见 [xfer.go](#xfergo)） |
 | `Settings` / `SaveSettings` | `settings` 表单行读写 |
 | `DownloadsDir` / `BaseDir` / `Close` | 下载目录（Windows 为 exe 同级 `downloads/`）/ 结构化数据目录（Windows 为 exe 同级 `BirdNetData/`）/ 关闭数据库（WAL checkpoint） |
 
