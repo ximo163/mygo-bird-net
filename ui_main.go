@@ -125,18 +125,35 @@ func (a *application) sidebar(c *ui.Context, p palette) {
 				a.showSettings = true
 			}
 		})
-		// 添加好友
-		ui.Row(c).Padding(0, 14, 10, 14).Children(func() {
+		// 添加好友 / 新建群聊
+		ui.Row(c).Padding(0, 14, 10, 14).Gap(8).Children(func() {
 			if pillButton(c.Key("add"), iconUserPlus, "添加好友").Clicked() {
 				a.scanMsg = ""
 				a.showAdd = true
 				a.addScan = a.isMobile // 手机端默认展示扫码
 			}
+			if iconButton(c.Key("new-group"), iconUsers, 17, p.muted, "新建群聊").Clicked() {
+				a.groupTitle = ""
+				a.groupSel = map[string]bool{}
+				a.showCreateGroup = true
+			}
 		})
-		// 联系人列表
-		a.contactList.Key = func(i int) any { return a.contacts[i].FP }
-		ui.List(c, &a.contactList, len(a.contacts), func(i int) { a.contactRow(c, i, p) }).Grow(1).Children(func() {
-			if len(a.contacts) == 0 {
+		// 联系人列表 + 群列表合用一个滚动区（群排在联系人上方）。
+		a.contactList.Key = func(i int) any {
+			if i < len(a.groups) {
+				return a.groups[i].ID
+			}
+			return a.contacts[i-len(a.groups)].FP
+		}
+		nRows := len(a.groups) + len(a.contacts)
+		ui.List(c, &a.contactList, nRows, func(i int) {
+			if i < len(a.groups) {
+				a.groupRow(c, i, p)
+			} else {
+				a.contactRow(c, i-len(a.groups), p)
+			}
+		}).Grow(1).Children(func() {
+			if nRows == 0 {
 				ui.Column(c).Fill().Center().Gap(8).Children(func() {
 					ui.Icon(c, iconBird).Size(44, 44).TextColor(p.faint)
 					ui.Text(c, "还没有好友").TextColor(p.muted).FontSize(13.5)
@@ -234,5 +251,65 @@ func (a *application) contactRow(c *ui.Context, i int, p palette) {
 	})
 	if row.RowClicked() {
 		a.openChat(ct.FP)
+	}
+}
+
+// groupRow 构建侧栏里的一个群行：群头像、群名、成员数（ownerless 时标注）、
+// 未读徽章。群主色调用图标底色区分于联系人。
+func (a *application) groupRow(c *ui.Context, i int, p palette) {
+	g := a.groups[i]
+	selected := a.current == g.ID
+	unread := a.hub.Store().Unread(g.ID)
+	row := ui.Row(c.Key("group")).FillWidth().Height(46).Padding(0, 12).Gap(10).
+		AlignItems(ui.Center).Radius(8).
+		Transition(ui.ElementTransition{
+			Animation: &ui.Snappy,
+			Enter:     &ui.Motion{Y: 6},
+			Exit:      &ui.Motion{Collapse: true},
+		})
+	bg := ui.Transparent
+	switch {
+	case selected:
+		bg = p.press
+	case row.Hovered():
+		bg = p.hover
+	}
+	row.Background(row.AnimateColor("bg", bg, ui.Animation{Duration: 120 * time.Millisecond}))
+	row.Children(func() {
+		ui.Box(c).Size(36, 36).Radius(18).Center().Background(p.accent.Alpha(0.16)).Children(func() {
+			ui.Icon(c, iconUsers).Size(19, 19).TextColor(p.accent)
+		})
+		ui.Column(c).Gap(1).Grow(1).Shrink(1).MinWidth(0).Children(func() {
+			name := ui.Text(c, g.Title).FontSize(13.5).SingleLine().Shrink(1).MinWidth(0)
+			if unread > 0 {
+				name.FontWeight(700)
+			} else {
+				name.FontWeight(500)
+			}
+			sub := fmt.Sprintf("%d 名成员", g.Members)
+			if g.Ownerless {
+				sub = fmt.Sprintf("%d 名成员 · 创建者已退出", g.Members)
+			}
+			ui.Text(c, sub).FontSize(11).TextColor(p.faint).SingleLine().Shrink(1).MinWidth(0)
+		})
+		if unread > 0 {
+			badge := ui.Box(c.Key("unread")).MinWidth(18).Height(18).PaddingX(5).Radius(999).
+				Center().Background(p.accent).Label("未读消息")
+			badge.Children(func() {
+				label := strconv.Itoa(unread)
+				if unread > 99 {
+					label = "99+"
+				}
+				ui.Text(c, label).FontSize(10.5).FontWeight(700).TextColor(p.onAccent)
+			})
+			pose := ui.Pose{}
+			if badge.Hovered() {
+				pose.Scale = 1.08
+			}
+			badge.AnimatePose(pose, ui.Snappy)
+		}
+	})
+	if row.RowClicked() {
+		a.openChat(g.ID)
 	}
 }

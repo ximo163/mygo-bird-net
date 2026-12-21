@@ -1111,7 +1111,7 @@ func TestReadReceipt(t *testing.T) {
 	}, "Alice 的消息未被标记已读")
 
 	// 已读状态应持久化：重开 store 还在。
-	alice2, err := NewStore(alice.Store().BaseDir())
+	alice2, err := NewStore(alice.Store().BaseDir(), alice.Fingerprint())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1130,7 +1130,7 @@ func TestReadReceipt(t *testing.T) {
 // TestUnreadCounter 未读计数：累加、清零、重启仍在；删除联系人一并清掉。
 func TestUnreadCounter(t *testing.T) {
 	dir := t.TempDir()
-	s, err := NewStore(dir)
+	s, err := NewStore(dir, "owner-fp-unread-test")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1142,7 +1142,7 @@ func TestUnreadCounter(t *testing.T) {
 		t.Fatalf("未读计数应为 2，实际 %d", s.Unread(fp))
 	}
 	// 重开仍在（持久化）。
-	s2, err := NewStore(dir)
+	s2, err := NewStore(dir, "owner-fp-unread-test")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1155,7 +1155,7 @@ func TestUnreadCounter(t *testing.T) {
 		t.Fatal("清零失败")
 	}
 	// 再重开确认清零也持久化。
-	s3, _ := NewStore(dir)
+	s3, _ := NewStore(dir, "owner-fp-unread-test")
 	defer s3.Close()
 	if s3.Unread(fp) != 0 {
 		t.Fatal("清零未持久化")

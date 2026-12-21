@@ -38,6 +38,8 @@ var (
 	iconUserPlus = strokeIcon(`<circle cx="9" cy="8" r="4"/><path d="M2 21a7 7 0 0 1 12.2-4.7"/><path d="M19 8v6"/><path d="M22 11h-6"/>`)
 	iconTrash    = strokeIcon(`<path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>`)
 	iconUser     = strokeIcon(`<circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/>`)
+	// iconUsers 是群聊：两个并肩的人形（群侧栏行 / 建群按钮 / 群头像）。
+	iconUsers = strokeIcon(`<circle cx="9" cy="8" r="3.4"/><path d="M2.6 20a6.4 6.4 0 0 1 12.8 0"/><circle cx="17" cy="9" r="2.6"/><path d="M16.5 14.3a5.2 5.2 0 0 1 5 5.7"/>`)
 
 	// iconBird 是空聊天区的占位：一只收翅的小鸟。
 	iconBird = strokeIcon(`<path d="M16 7h.01"/><path d="M3.4 18H12a8 8 0 0 0 8-8V7a4 4 0 0 0-7.9-.8"/><path d="M5 10 2 13h7"/><path d="M8 18v3"/><path d="M12 18v3"/><path d="M16 18v3"/>`)

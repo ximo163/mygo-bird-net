@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"birdnet/internal/chat"
+	"birdnet/internal/proto"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
@@ -40,9 +41,23 @@ type application struct {
 	msgs        []msgView
 	msgSeq      int
 	chatList    ui.ListState
-	current     string // 当前打开聊天的联系人指纹
+	current     string // 当前打开聊天的联系人指纹或群 ID（g: 前缀）
 	inChat      bool   // 移动端：正在显示聊天窗格
 	draft       string
+
+	// 群聊：侧栏群列表与当前群的成员/已读缓存（openChat 与群事件时刷新，
+	// 视图每帧只读缓存，不逐帧查库）。
+	groups          []chat.GroupInfo
+	groupList       ui.ListState
+	groupMembers    []proto.GroupMember // 当前群的成员快照缓存（群管理弹窗/发送者名用）
+	groupMembersN   int                 // 当前群的除我外在册成员数（已读 x/n 的分母）
+	groupReadCounts map[string]int      // 当前群消息的已读人数（key 消息 ID）
+	invitable       map[string]bool     // 联系人可邀请入群缓存（refreshContacts 时重建）
+	showCreateGroup bool
+	groupTitle      string          // 建群弹窗的群名输入
+	groupSel        map[string]bool // 建群弹窗勾选的成员（key 指纹）
+	showGroupManage bool
+	renameTitle     string // 群管理弹窗的改名输入
 
 	showAdd    bool
 	addScan    bool
@@ -207,11 +222,15 @@ func (a *application) refreshIPsInBackground() {
 }
 
 // refreshContacts 从存储与枢纽重建联系人列表（在线的排前面）。
+// 顺带重建「可邀请入群」缓存：CanInvite 是库查询，视图（建群/邀请勾选列表）
+// 每帧只读缓存，不逐帧查库。
 func (a *application) refreshContacts() {
 	list := a.hub.Store().ListContacts()
 	out := make([]chat.ContactInfo, 0, len(list))
+	inv := make(map[string]bool, len(list))
 	for _, ct := range list {
 		out = append(out, chat.ContactInfo{Contact: ct, Online: a.hub.IsOnline(ct.FP)})
+		inv[ct.FP] = a.hub.CanInvite(ct.FP)
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Online != out[j].Online {
@@ -220,6 +239,7 @@ func (a *application) refreshContacts() {
 		return out[i].Name < out[j].Name
 	})
 	a.contacts = out
+	a.invitable = inv
 }
 
 // contactName 返回联系人的显示名（备注优先）。
@@ -252,6 +272,69 @@ func (a *application) contactDeviceName(fp string) string {
 	return ""
 }
 
+// refreshGroups 从存储重建群列表（建群/入群/成员变化时调用）。
+func (a *application) refreshGroups() {
+	a.groups = a.hub.Groups()
+}
+
+// isGroupChat 判断当前打开的是不是群会话。
+func (a *application) isGroupChat() bool { return chat.IsGroupID(a.current) }
+
+// currentGroup 返回当前群的列表行信息。
+func (a *application) currentGroup() (chat.GroupInfo, bool) {
+	for _, g := range a.groups {
+		if g.ID == a.current {
+			return g, true
+		}
+	}
+	return chat.GroupInfo{}, false
+}
+
+// senderName 解析群消息发送者的展示名：通讯录备注/设备名优先，
+// 其次成员快照里携带的设备名，最后是短指纹。成员快照用缓存
+// （refreshGroupRead 维护），视图不逐帧查库。
+func (a *application) senderName(groupID, fp string) string {
+	for _, c := range a.contacts {
+		if c.FP == fp {
+			return displayName(c)
+		}
+	}
+	if fp == a.hub.Fingerprint() {
+		return a.hub.Name()
+	}
+	if groupID == a.current {
+		for _, m := range a.groupMembers {
+			if m.FP == fp && m.Name != "" {
+				return m.Name
+			}
+		}
+	}
+	return "好友 " + shortFP(fp)
+}
+
+// refreshGroupRead 重新统计当前群的已读人数与成员数并缓存成员快照
+// （开群/收到回执/成员变化时调用；按当前加载的消息 ID 一次查询，不逐帧查库）。
+func (a *application) refreshGroupRead() {
+	if !a.isGroupChat() {
+		return
+	}
+	ids := make([]string, 0, len(a.msgs))
+	for _, mv := range a.msgs {
+		if mv.Dir == "out" && mv.ID != "" {
+			ids = append(ids, mv.ID)
+		}
+	}
+	a.groupReadCounts = a.hub.GroupReadCounts(a.current, ids)
+	a.groupMembers = a.hub.GroupMembers(a.current)
+	n := 0
+	for _, m := range a.groupMembers {
+		if m.State == "member" && m.FP != a.hub.Fingerprint() {
+			n++
+		}
+	}
+	a.groupMembersN = n
+}
+
 // displayName 返回显示名：备注优先，其次设备名，最后是短指纹。
 func displayName(c chat.ContactInfo) string {
 	if c.Alias != "" {
@@ -270,8 +353,8 @@ func shortFP(fp string) string {
 	return fp
 }
 
-// openChat 打开某个联系人的聊天。清零未读计数，并把对方发来的消息
-// 回执已读（对方气泡上的单对钩变双对钩）。
+// openChat 打开某个联系人或群的聊天。清零未读计数，并把对方发来的消息
+// 回执已读（单聊：对方气泡上的单对钩变双对钩；群聊：记入已读 x/n）。
 func (a *application) openChat(fp string) {
 	a.current = fp
 	a.inChat = true
@@ -286,19 +369,29 @@ func (a *application) openChat(fp string) {
 	a.draft = ""                // 换聊天清空输入框（编辑器元素保持不变，不丢焦点）
 	a.progress = nil
 	a.peerAlias = a.contactAlias(fp)
+	a.groupReadCounts = nil
+	a.groupMembers = nil
+	if a.isGroupChat() {
+		a.refreshGroupRead()
+	}
 	a.hub.Store().ClearUnread(fp)
 	a.refreshContacts()
 	go a.sendReceipts(fp)
 }
 
 // sendReceipts 把当前已加载的对方发来的消息（带 ID 的）回执已读。
-// 重复回执无害——对方只按 ID 标记，历史回执幂等。
+// 重复回执无害——对方只按 ID 标记，历史回执幂等。群聊里回执是群信封
+// （SendGroupRead），发给全部在册成员；单聊是单聊 read 帧。
 func (a *application) sendReceipts(fp string) {
 	var ids []string
 	for _, mv := range a.msgs {
 		if mv.Dir == "in" && mv.ID != "" {
 			ids = append(ids, mv.ID)
 		}
+	}
+	if chat.IsGroupID(fp) {
+		_ = a.hub.SendGroupRead(fp, ids)
+		return
 	}
 	a.hub.SendRead(fp, ids)
 }
@@ -329,10 +422,14 @@ func (a *application) appendMsg(fp string, m chat.Msg) {
 	a.refreshContacts()
 }
 
-// markRead 处理对方的已读回执：更新当前会话里对应消息的已读状态，
-// 让发出的气泡从单对钩变双对钩。
+// markRead 处理已读回执：单聊更新消息的对钩（单钩→双钩）；
+// 群聊重新统计已读人数（已读 x/n）。
 func (a *application) markRead(fp string, ids []string) {
 	if fp != a.current {
+		return
+	}
+	if chat.IsGroupID(fp) {
+		a.refreshGroupRead()
 		return
 	}
 	want := make(map[string]bool, len(ids))
@@ -433,6 +530,7 @@ func (a *application) attachHub(hub *chat.Hub) {
 	a.isMobile = runtime.GOOS == "android"
 	a.conflictPolicy = hub.Settings().ConflictPolicy
 	a.refreshContacts()
+	a.refreshGroups()
 	wireHub(a)
 }
 
@@ -511,6 +609,14 @@ func wireHub(a *application) {
 	}
 	hub.OnNotice = func(text string) {
 		a.update(func() { a.toast = text })
+	}
+	hub.OnGroupEvent = func(groupID string) {
+		a.update(func() {
+			a.refreshGroups()
+			if a.current == groupID {
+				a.refreshGroupRead()
+			}
+		})
 	}
 }
 

@@ -13,6 +13,7 @@ UI 标准遵循官方 [mygo-music](https://github.com/egoist/mygo) 示例实践�
 - **全程加密**：所有帧经 TLS 1.2+ 传输，ed25519 身份 + 指纹校验（详见[安全模型](#安全模型)）
 - **应用层密文信封**：业务帧在 TLS 之上再经 X25519 协商 + AES-256-GCM 密封，传输路径上只见密文（正文、文件名、路径不出现在线上字节里）；篡改/重放/乱序即断连，不降级明文
 - **离线私聊（密文中继）**：可选配置独立中继服务后，对方不在线也能发文本——消息经 ECIES 信封密封后投进对方的中继邮箱（中继只见密文，明文业务帧协议层拒绝），对方上线后轮询取回、验签解密落库；pin 钉扎禁止静默 TOFU，at-least-once 投递 + 幂等去重，不丢不重
+- **去中心化群聊**：建群/邀请/移除/退出/改名（创建者管理，普通成员可退出）；创建者退出不解散群——标记 ownerless、管理暂停、聊天继续、不自动选举；成员变更自动轮换 epoch 群密钥（旧世代保留到中继 TTL），被移除/退出者此后解不开新消息；群消息经群密文信封逐成员分发（在线直连、离线投中继邮箱，中继只见密文），已读按人记账显示「已读 x/n」
 - **文本 + 文件**：聊天式收发文本与任意文件；支持多选、拖拽文件进窗口发送
 - **文件夹发送**：按原目录结构发送（空目录也保留、跳过符号链接）
 - **空间预检 + 断点续传**：接收前按总量检查磁盘，不足整包拒绝；中断的半成品保留，重传只补缺口；**对方关机/断线再上线后自动继续传**（不需要重新点发送，文件夹同样支持）
@@ -87,7 +88,7 @@ mygo-bird-net/
 ├── actions.go               # 动作：连接/扫码/二维码/发文件/防火墙命令/定位文件
 ├── ui_main.go               # 根视图（移动端切换/桌面端布局）+ 侧栏
 ├── ui_chat.go               # 聊天窗格、消息气泡、输入区、拖放投放
-├── ui_modals.go             # 全部弹窗（添加好友/二维码/设置/同名询问/联系人选项/连接请求），带缩放淡入过渡
+├── ui_modals.go             # 全部弹窗（添加好友/二维码/设置/同名询问/联系人选项/连接请求/端口占用/建群/群管理），带缩放淡入过渡
 ├── ui_kit.go                # 调色板系统 + 通用组件（图标按钮/胶囊按钮/过渡）
 ├── icons.go                 # 24 点网格 SVG 图标集
 ├── main_test.go 等          # 视图测试（ui.NewTester headless）
@@ -97,16 +98,18 @@ mygo-bird-net/
 └── internal/
     ├── identity/identity.go # ed25519 密钥、自签证书、指纹、设备名、应用层 X25519 密钥材料
     ├── proto/proto.go       # 传输帧定义与编解码
-    ├── cryptoenvelope/      # 应用层密文信封：envelope.go（协商/签名/ECIES）+ session.go（会话密钥与密封）
+    ├── cryptoenvelope/      # 应用层密文信封：envelope.go（协商/签名/ECIES）+ session.go（会话密钥与密封）+ group.go（群 epoch 密钥信封）
     ├── relay/               # 密文中继服务：TLS 服务 + 邮箱/能力认证 + 密文队列（TTL/配额/限流）+ 信封白名单
     ├── relayclient/         # 中继客户端：pin 钉扎、注册/认证、提交/轮询/ACK、断线退避
     └── chat/
         ├── hub.go           # Hub 核心：监听/拨号/同意/会话/收发
-        ├── store.go         # Store：SQLite 单库（联系人/消息/设置/传输状态/中继三表）+ 收件目录
+        ├── store.go         # Store：SQLite 单库（联系人/消息/设置/传输状态/中继两表）+ 收件目录
+        ├── migrate.go       # schema 迁移 runner：v1→v2 结构迁移 + 迁移前备份/失败回滚
+        ├── group.go         # 去中心化群聊：群生命周期、epoch 群密钥、群消息收发
         ├── legacy.go        # 旧 JSON/JSONL 一次性导入与归档
         ├── xfer.go          # 传输任务表：断点续传（transfers 表 + 重连对账）
-        ├── relay.go         # 密文中继接线：离线私聊密封/投递/轮询/幂等落库
-        └── store_test.go / hub_test.go / envelope_wire_test.go / relay_e2e_test.go # 存储层单测 / 真实 TLS 回环集成测试 / 信封线上集成测试 / 中继端到端测试
+        ├── relay.go         # 密文中继接线：离线私聊/群聊密封/投递/轮询/幂等落库
+        └── store_test.go / hub_test.go / envelope_wire_test.go / relay_e2e_test.go / group_test.go / migrate_test.go # 存储层单测 / 真实 TLS 回环集成测试 / 信封线上集成测试 / 中继端到端测试 / 群聊三客户端回环测试 / 迁移测试
 
 cmd/birdnet-relay/           # 独立中继服务（控制台程序）：main.go + data_dir.go（exe 同级 BirdNetData/）
 ```
@@ -122,7 +125,7 @@ cmd/birdnet-relay/           # 独立中继服务（控制台程序）：main.go
 | `actions.go` | 用户动作的实现：`connectAddrs`（多地址依次尝试，等待同意期间弹窗可取消）、`scanQR`（相机拍照 → gozxing 解码）、`showMyQR`/`regenQR`（按勾选 IP 集合生成二维码）、`sendFile`/`sendFolder`/`sendDropped`/`sendPaths`（发送入口，文件夹按原结构发送）、`revealPath`（`explorer /select` 定位）、`firewallCommand`（UAC 提权放行命令） |
 | `ui_main.go` | 根视图 `view()`：移动端侧栏/聊天互斥 + 滑动过渡；桌面端侧栏 + 聊天双栏；toast 分发 |
 | `ui_chat.go` | `chatPane`：头部（在线状态/TLS 标识）、消息列表、传输进度条、输入区；`msgRow` 气泡（发出=强调色/收到=灰底，`Selectable` 可复制，新消息入场动画，文件旁定位按钮）；消息区是**拖放投放目标**（悬停高亮 + 提示条，松开发送） |
-| `ui_modals.go` | 五个弹窗；添加好友含「扫码添加 / IP 直连」两个 tab 与防火墙提示；二维码弹窗为「左二维码卡片 + 右地址勾选列表」两栏布局 |
+| `ui_modals.go` | 九个弹窗；添加好友含「扫码添加 / IP 直连」两个 tab 与防火墙提示；二维码弹窗为「左二维码卡片 + 右地址勾选列表」两栏布局；建群弹窗为群名输入 + 成员勾选（无可验证加密材料的联系人禁选并标注「需先直连配对」）；群管理弹窗为成员列表 + 创建者的邀请/移除/改名 + 退出（ownerless 群显示管理暂停提示） |
 | `ui_kit.go` | `paletteFor` 明暗两套调色板、`useAccent`（绿强调色及其悬停/按压态）、`iconButton`（悬停浮起+按压缩放动画）、`pillButton`、`reveal`（展开收起过渡）、`topBarHeight`（自绘顶栏高度） |
 | `icons.go` | `strokeIcon`/`fillIcon`：24 点网格 SVG 手绘图标集 |
 
@@ -187,23 +190,28 @@ TLS 之上的**第二层应用层加密**：X25519 密钥协商 + HKDF-SHA256 �
 - **断线自动重连**：hello 交换监听端口存成可重连 `ip:port`；`StartAutoReconnect` 后台每 4s 对离线好友重试，已是好友自动同意、无弹窗，恢复后即显示在线可发消息
 - **固定端口 + 地址同步**：监听端口写入 `settings` 表（`listen_port`），占用时弹框让你指定而非静默换随机；换端口后 `AnnouncePort` 通过 `addr` 帧通知在线好友、主动重连离线好友，通讯录地址始终是当前 `ip:port`。监听就绪后才启动重连，确保握手端口正确
 
+**群聊**（`group.go`）：群 ID 独立命名空间 `g:<24字节hex>`；创建者可邀请/移除/改名，普通成员只能退出；**创建者退出不解散群**——标记 ownerless、管理暂停、聊天继续。每群一把 epoch 群密钥（AES-256-GCM），成员变更即轮换、旧世代保留到中继 TTL；密钥只经点对点密封信道分发（在线会话信封/离线 ECIES），绝不进群信封。群消息装 `mode=group` 密文信封（发送者 Ed25519 签名 + 公钥自证指纹），发送方冻结成员快照逐成员投递（在线直连透传 / 离线投中继邮箱），逐人如实记录 delivered/queued/stored/failed；接收侧验签/验 AEAD/验成员、双重去重（信封摘要 + `(conv_id, sender_fp, msg_id)` 唯一索引）后短事务落库。群已读按人记账，发出气泡显示「已读 x/n」；新成员只收入群后的消息。
+
+**schema 迁移**（`migrate.go`）：`meta.schema_version` 驱动的迁移 runner（当前 v2）。每步迁移一个事务、失败回滚冒泡成启动错误；对写过数据的旧库先 `VACUUM INTO` 备份到 `BirdNetData/backups/`（不写系统 Temp）；v1→v2 补齐群聊/中继列、合并删除临时表 `relay_peers`、旧消息按方向回填发送者并去重后建唯一索引。
+
 **Store**（`store.go`）：单个 **SQLite 数据库 `birdnet.db`**（WAL 模式，纯 Go 驱动 `modernc.org/sqlite`，无 cgo），对外 API 签名与旧版 JSON 存储完全一致。
 
 | 表 | 内容 |
 |---|---|
 | `contacts` | 联系人（FP 唯一键；`Name` 设备名由对端同步，`Alias` 本机备注独立字段互不覆盖） |
-| `messages` / `conversations` | 聊天记录（`seq` 自增 + `(conv_id, seq DESC)` 索引分页）；群聊预留 `conversation_members` / `read_receipts` |
+| `messages` / `conversations` | 聊天记录（`seq` 自增 + `(conv_id, seq DESC)` 索引分页）；单聊 `conv_id = 对端指纹`，群聊 `conv_id = g: 前缀群 ID`（`conversation_members` 群成员快照、`read_receipts` 群已读记账均随群聊启用）；消息带发送者归属 `sender_fp` 与 `(conv_id, sender_fp, msg_id)` 部分唯一索引（重复投递幂等兜底） |
 | `conv_state` | 每个会话的未读数（打开清零，重启保留） |
 | `settings` | 同名处理策略（suffix / ask）+ 固定监听端口（`listen_port`） |
 | `transfers` | 未完成的传输任务（ID/方向/对端/路径/大小），重连后据此自动续传，完成即删，7 天过期；`files` / `transfer_pieces` 为 BT 预留 |
-| `relay_config` / `relay_peers` / `relay_outbox` | 中继三表（临时结构，阶段 4 并入正式迁移）：本机中继配置与邮箱凭证 / 每个联系人的离线加密材料与投递地址 / 待投递的密封信封队列（入队幂等 + 退避重试） |
+| `relay_config` / `relay_outbox` | 中继两表：本机中继配置与邮箱凭证 / 待投递的密封信封队列（入队幂等 + 退避重试）。对端的离线加密材料与投递地址存 `contacts` 正式列（v1→v2 迁移把阶段 3 的临时表 `relay_peers` 合并进去后删表） |
+| `group_keys` / `crypto_replay` / `envelope_dedup` | 群聊密码学状态：epoch 群密钥（旧世代保留到中继 TTL）/ 群序号计数器 / 信封摘要 dedup（中继重投去重） |
 | `downloads/` | 收到的文件（重名加 ` (1)`）；文件夹按原结构落盘（同名加 `.年月日时分秒`）；点开头的隐藏名（`.cargo`）加尾缀后仍保留原名；半成品保留供续传。**文件本体不入库**，库里只存路径与大小 |
 
 首次启动由 `legacy.go` 在**一个事务**里导入旧 `contacts.json` / `history/*.jsonl` / `unread.json` / `settings.json` / `transfers.json`，成功后归档到 `legacy-backup/`（保留不删）；失败回滚下次重试。详见[数据存储](docs/storage.md)。
 
 ### internal/relay —— 密文中继服务
 
-独立控制台程序 `cmd/birdnet-relay`（不塞进 GUI 进程）：TLS 服务（自签 Ed25519 证书，同数据目录重启 pin 不变）+ 邮箱/能力认证 + 密文队列。协议为 TLS 上的 JSONL（无 WebSocket）：`register-inbox` / `auth-challenge` / `auth-response` / `submit` / `poll` / `ack` / `cancel` / `revoke` / `ping`（`group-admin` 待群聊阶段启用，当前显式返回未启用）。
+独立控制台程序 `cmd/birdnet-relay`（不塞进 GUI 进程）：TLS 服务（自签 Ed25519 证书，同数据目录重启 pin 不变）+ 邮箱/能力认证 + 密文队列。协议为 TLS 上的 JSONL（无 WebSocket）：`register-inbox` / `auth-challenge` / `auth-response` / `submit` / `poll` / `ack` / `cancel` / `revoke` / `ping`（`group-admin` 始终未启用——群状态经点对点密封分发（group-state），不经中继管理，中继对群不可见）。
 
 - **只见密文**：信封白名单校验拒绝一切明文业务帧（text/file-offer/folder 等）；表只存句柄/哈希/密文 BLOB/摘要/大小/过期时间；`secure_delete=ON`（不宣称 forensic 擦除 WAL/free-page）
 - **邮箱/能力认证**：handle/secret/capability 三元组由客户端随机生成，中继只存 SHA-256 哈希；认证是 HMAC 挑战应答（`HMAC-SHA256(key=SHA256(secret), 域+handle+nonce)`），secret 永不上线；读写分离——poll/ack/revoke 需邮箱认证，submit/cancel 只需 scoped capability
@@ -220,7 +228,7 @@ TLS 之上的**第二层应用层加密**：X25519 密钥协商 + HKDF-SHA256 �
 
 ### internal/chat 的中继接线（relay.go）
 
-私聊中继为可选：在线永远优先直连；对方不在线时，文本消息经 ECIES 信封密封后投递到对方的中继邮箱（`relay-info` 帧在密文会话里交换收件地址，对端加密材料在每次直连握手时缓存）。离线消息立即记入本机发件（语义：已投到本机发件队列）+ 入 `relay_outbox` 退避重试队列；接收侧长连接轮询取回，逐只试解密验签落库（按消息 ID 幂等去重）后 ack。阶段 3 只支持离线文本。
+私聊中继为可选：在线永远优先直连；对方不在线时，文本消息经 ECIES 信封密封后投递到对方的中继邮箱（`relay-info` 帧在密文会话里交换收件地址，对端加密材料在每次直连握手时缓存）。离线消息立即记入本机发件（语义：已投到本机发件队列）+ 入 `relay_outbox` 退避重试队列；接收侧长连接轮询取回，逐只试解密验签落库（按消息 ID 幂等去重）后 ack。离线通道受理三类信封：私聊文本（ECIES）、群文本/群已读（mode=group 群信封）、ECIES 密封的 group-state 帧；文件传输不在离线通道受理。
 
 ## 通信流程
 
@@ -297,6 +305,8 @@ BirdNet 是 immediate-mode UI，以下纪律直接决定性能与正确性：
 - `internal/chat/hub_test.go`：**真实回环集成测试**——两个 Hub 通过 TLS 回环连接（完整信封握手），覆盖文本/文件/文件夹传输、同意流程、取消连接、改名同步、自动同意、自连拒绝、随机命名、联系人持久化、协议帧往返
 - `internal/chat/envelope_wire_test.go`：**信封线上集成测试**——手工编写的线上对端经真实 TLS + 完整协商接入 Hub，断言线上字节只有密文信封（不含正文/文件名/指纹），并注入篡改/重放/乱序/跨会话信封与明文帧验证 fail-closed（断开且不落库）
 - `internal/chat/relay_e2e_test.go`：**中继离线私聊端到端测试**——真实中继服务 + 两个真实 Hub，覆盖离线文本全链路（含中继库明文哨兵扫描）、幂等去重、outbox 退避补投、pin 纪律
+- `internal/chat/group_test.go`：**群聊三客户端回环测试**——三个真实 Hub（TLS 直连）+ 真实 loopback 中继，覆盖建群/邀请/移除/退出、创建者退出转 ownerless、离线群消息经中继（密文哨兵扫描）、重复投递幂等、部分已读记账、新成员无历史、非成员拒收
+- `internal/chat/migrate_test.go`：**schema v1→v2 迁移测试**——真实旧库（v1 引导基线手工建出）验证备份生成、发送者回填、重复消息去重后唯一索引、relay_peers 合并、失败整体回滚、新装不备份
 - `internal/relay/`：**中继服务测试**——真实 TLS 回环端到端：全链路、明文业务帧显式拒绝、密文存储哨兵验证、认证失败、错误 pin 全失败路径、配额/TTL/限流/撤回/吊销
 - `internal/relayclient/`：URL 解析、pin 必填纪律、凭证生成、退避序列
 - `main_test.go` 等：`ui.NewTester` headless 视图测试，覆盖界面渲染、文件气泡定位按钮、拖放接收、回车发送后焦点保持

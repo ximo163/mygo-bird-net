@@ -19,26 +19,28 @@ const (
 
 // 帧类型。
 const (
-	TypeKeyInit     = "key-init"
-	TypeKeyConfirm  = "key-confirm"
-	TypeEnvelope    = "envelope"
-	TypeHello       = "hello"        // 握手：自报身份
-	TypeAddr        = "addr"         // 对端监听地址变更（主动通知好友更新 ip:port）
-	TypeRename      = "rename"       // 对端改了设备名
-	TypeText        = "text"         // 文本消息
-	TypeRead        = "read"         // 已读回执：对端查看会话，IDs 为已读的消息 ID
-	TypeFileOffer   = "file-offer"   // 发送文件前的预告
-	TypeFileReply   = "file-reply"   // 接收方应答：send / probe / reject
-	TypeFileResume  = "file-resume"  // 发送方：从指定偏移续传
-	TypeFileSkip    = "file-skip"    // 发送方：对端已有相同文件，跳过传输直接复用
-	TypeFileChunk   = "file-chunk"   // 文件分块
-	TypeFileEnd     = "file-end"     // 文件发送完毕
-	TypeFolder      = "folder"       // 文件夹传输：预告 / 各文件 / 结束（按 RelPath 还原结构）
-	TypeFolderReply = "folder-reply" // 接收方对文件夹预告的应答（空间检查 / 同名策略）
-	TypeXfer        = "xfer"         // 传断点续传的任务表：本机未接收完的任务 ID（握手后交换）
-	TypeRelayInfo   = "relay-info"   // 本机的中继收件地址：离线消息可经此投递（密封信封）
-	TypeBye         = "bye"          // 对方断开
-	TypePing        = "ping"         // 保活
+	TypeKeyInit       = "key-init"
+	TypeKeyConfirm    = "key-confirm"
+	TypeEnvelope      = "envelope"
+	TypeHello         = "hello"          // 握手：自报身份
+	TypeAddr          = "addr"           // 对端监听地址变更（主动通知好友更新 ip:port）
+	TypeRename        = "rename"         // 对端改了设备名
+	TypeText          = "text"           // 文本消息
+	TypeRead          = "read"           // 已读回执：对端查看会话，IDs 为已读的消息 ID
+	TypeFileOffer     = "file-offer"     // 发送文件前的预告
+	TypeFileReply     = "file-reply"     // 接收方应答：send / probe / reject
+	TypeFileResume    = "file-resume"    // 发送方：从指定偏移续传
+	TypeFileSkip      = "file-skip"      // 发送方：对端已有相同文件，跳过传输直接复用
+	TypeFileChunk     = "file-chunk"     // 文件分块
+	TypeFileEnd       = "file-end"       // 文件发送完毕
+	TypeFolder        = "folder"         // 文件夹传输：预告 / 各文件 / 结束（按 RelPath 还原结构）
+	TypeFolderReply   = "folder-reply"   // 接收方对文件夹预告的应答（空间检查 / 同名策略）
+	TypeXfer          = "xfer"           // 传断点续传的任务表：本机未接收完的任务 ID（握手后交换）
+	TypeRelayInfo     = "relay-info"     // 本机的中继收件地址：离线消息可经此投递（密封信封）
+	TypeGroupEnvelope = "group-envelope" // 群密文信封经直连会话透传（Envelope 字段装群信封 JSON，外层仍是会话信封）
+	TypeGroupState    = "group-state"    // 群状态：成员快照 + epoch 群密钥（建群/邀请/移除/改名/退出公告）
+	TypeBye           = "bye"            // 对方断开
+	TypePing          = "ping"           // 保活
 )
 
 // MaxFrameSize 是一帧的最大字节数（约 4 MiB，对应 64 KiB 分块）。
@@ -89,6 +91,41 @@ type Frame struct {
 	RelayPin        string `json:"relayPin,omitempty"`        // 中继证书 SPKI 的 SHA-256（hex）
 	RelayHandle     string `json:"relayHandle,omitempty"`     // 对端在中继上的收件邮箱句柄
 	RelayCapability string `json:"relayCapability,omitempty"` // 向该邮箱投递的 scoped capability
+
+	// group-state（群状态帧，经会话信封或 ECIES 点对点密封传输，群成员/密钥同步）：
+	GroupID        string        `json:"groupId,omitempty"`        // 群 ID（g: 前缀）
+	GroupTitle     string        `json:"groupTitle,omitempty"`     // 群名称（改名/建群时携带）
+	GroupEpoch     uint32        `json:"groupEpoch,omitempty"`     // 本状态对应的群密钥世代
+	GroupRevision  int64         `json:"groupRev,omitempty"`       // 成员/状态变更序号（每次变更 +1）
+	GroupCreator   string        `json:"groupCreator,omitempty"`   // 创建者指纹（群生命周期内不变）
+	GroupOwnerless bool          `json:"groupOwnerless,omitempty"` // 创建者已退出：管理暂停
+	GroupMembers   []GroupMember `json:"groupMembers,omitempty"`   // 成员快照（含 left/removed 状态）
+	GroupKey       []byte        `json:"groupKey,omitempty"`       // epoch 群密钥（32 字节，只经点对点密封出现）
+}
+
+// GroupMember 是群成员快照里的一名成员（group-state 帧与群信封负载共用）。
+type GroupMember struct {
+	FP       string `json:"fp"`                 // 成员指纹（证书派生）
+	Name     string `json:"name,omitempty"`     // 成员设备名（展示用）
+	DeviceID string `json:"deviceId,omitempty"` // 成员设备 ID
+	Role     string `json:"role,omitempty"`     // creator / member
+	State    string `json:"state,omitempty"`    // member / left
+}
+
+// GroupPayload 是群密文信封（mode=group）里的明文负载。发送者自报指纹与
+// Ed25519 公钥（公钥 SHA-256 必须等于自报指纹，自证身份），并由该公钥对
+// 「域+群ID+epoch+序号+本 JSON」签名——共享群密钥之外的第二重发送者归属
+// 证明。Type 决定负载种类：text 群文本、read 已读回执、state 预留（群状态
+// 实际走点对点密封的 group-state 帧，不经群信封）。
+type GroupPayload struct {
+	Type       string   `json:"type"`
+	SenderFP   string   `json:"senderFp"`
+	SenderPub  []byte   `json:"senderPub"`
+	SenderDev  string   `json:"senderDev,omitempty"`
+	SenderName string   `json:"senderName,omitempty"`
+	ID         string   `json:"id,omitempty"`   // text：消息 ID
+	Text       string   `json:"text,omitempty"` // text：正文
+	Read       []string `json:"read,omitempty"` // read：已读的消息 ID 列表
 }
 
 // ErrTooLarge 表示收到了超大的帧，视为协议攻击或错乱。

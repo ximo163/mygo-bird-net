@@ -13,7 +13,7 @@ main 包是唯一的非 internal 包，承担**全部界面职责**：状态容�
 | `actions.go` | 402 | 用户动作实现：连接/扫码/二维码/发文件/防火墙/定位文件 |
 | `ui_main.go` | 203 | 根视图 `view()`：双端布局切换、侧栏、toast |
 | `ui_chat.go` | 214 | 聊天窗格：头部/消息列表/进度条/输入区/拖放投放 |
-| `ui_modals.go` | 284 | 五个弹窗 |
+| `ui_modals.go` | ~540 | 九个弹窗（含建群/群管理） |
 | `ui_kit.go` | 117 | 调色板系统 + 通用组件 + 过渡动画 |
 | `icons.go` | 42 | 24 点网格 SVG 图标集 |
 | `data_dir.go` | ~40 | Windows 返回 exe 同级目录（硬性规则）；Android 返回应用专属目录 |
@@ -25,7 +25,8 @@ main 包是唯一的非 internal 包，承担**全部界面职责**：状态容�
 
 **`application` 结构**持有全部界面状态：
 
-- 会话相关：当前联系人 `current`、消息列表 `msgs`、聊天滚动 `chatList`、输入草稿 `draft`、移动端在聊天页标记 `inChat`
+- 会话相关：当前联系人/群 `current`、消息列表 `msgs`、聊天滚动 `chatList`、输入草稿 `draft`、移动端在聊天页标记 `inChat`
+- 群聊：`groups`（群列表缓存，群排在侧栏联系人上方）、`groupMembers`（当前群成员快照缓存）、`groupReadCounts`/`groupMembersN`（群已读 x/n 的缓存——视图不逐帧查库）、`groupTitle`/`groupSel`（建群弹窗状态）、`invitable`（各联系人可否邀请入群的缓存）
 - 连接过程：`connecting`（手动连接中的弹窗状态）、`respond`（入站同意请求状态）
 - 二维码：生成的 PNG、地址勾选集合
 - 基础设施：`hub`、`contacts`（联系人缓存）、`ips`（本机 IP 缓存 + 后台 10s 刷新）、`toast`、`progress`（传输进度）
@@ -35,8 +36,10 @@ main 包是唯一的非 internal 包，承担**全部界面职责**：状态容�
 | 方法 | 说明 |
 |---|---|
 | `update(fn)` | 把 goroutine 事件切回主线程执行（内部 `win.Update`）——所有 Hub 回调的必经之路 |
-| `wireHub` | 把 Hub 的回调（OnPairRequest/OnConnState/OnMsg/OnProgress/OnRead/OnConflict/OnNotice）接线到界面状态 |
-| `openChat(fp)` | 切换到某联系人的聊天：清零未读计数、把对方发来的消息回执已读（重置滚动、跟随最新消息） |
+| `wireHub` | 把 Hub 的回调（OnPairRequest/OnConnState/OnMsg/OnProgress/OnRead/OnConflict/OnNotice/OnGroupEvent）接线到界面状态 |
+| `openChat(fp)` | 切换到某联系人/群的聊天：清零未读计数、把对方发来的消息回执已读（重置滚动、跟随最新消息；群会话回执走 `SendGroupRead`） |
+| `refreshGroups` / `refreshGroupRead` | 群列表缓存 / 当前群成员快照与已读 x/n 缓存的重建（群事件、打开群、收到群消息时调用；视图只读缓存不查库） |
+| `senderName(groupID, fp)` | 群消息气泡的发送者展示名（成员快照的设备名优先，回退通讯录备注） |
 | `appendMsg` | 追加消息到当前聊天（触发气泡入场动画）；不在该会话时 `BumpUnread` 未读计数 +1 |
 | `sendReceipts(fp)` | 把当前会话里对方发来的带 ID 消息回执已读（打开会话/收到新消息时调用，幂等） |
 | `markRead(fp, ids)` | 处理对方的已读回执：更新当前会话里发出消息的已读状态（单对钩→双对钩） |
@@ -65,6 +68,8 @@ main 包是唯一的非 internal 包，承担**全部界面职责**：状态容�
 | `changePort(port)` / `answerPort(port)` | 改端口（失败弹框重选，≤0 表示换随机）/ 把端口弹窗的选择送回协商 goroutine |
 | `answerConflict(action)` | 把同名弹窗里选的「覆盖复用 / 断点续传 / 新尾缀」送回等待中的接收 goroutine |
 | `firewallCommand(port)` | 生成 UAC 提权的防火墙放行命令 |
+| `createGroup` | 建群弹窗的提交：勾选的成员 + 群名交给 `Hub.CreateGroup`（成员资格/密钥分发失败都由 hub 报错，界面 toast 提示） |
+| `inviteToGroup` / `removeFromGroup` / `renameGroup` / `leaveCurrentGroup` | 群管理弹窗的动作：邀请/移除/改名（创建者专属，ownerless 群 hub 侧拒绝）/ 退出（创建者退出不解散群，转 ownerless） |
 
 **QR 格式**：`birdnet://ip1,ip2,...:port/<指纹64>/<设备名>`
 
@@ -73,14 +78,14 @@ main 包是唯一的非 internal 包，承担**全部界面职责**：状态容�
 `view()` 是每帧重建的入口：
 
 - **移动端**：侧栏/聊天互斥显示，切换带滑动过渡；侧栏顶部是「我的二维码」与状态
-- **桌面端**：左侧栏（联系人列表 + 在线状态 + 未读徽章 + 本机指纹摘要）+ 右聊天窗格，切换带模糊交叉过渡
+- **桌面端**：左侧栏（**群列表排在联系人上方**——群行为群图标 + 群名 + 成员数（ownerless 标注「创建者已退出」）；联系人列表 + 在线状态 + 未读徽章 + 本机指纹摘要）+ 右聊天窗格，切换带模糊交叉过渡。「添加好友」旁有「新建群聊」入口
 - toast 通知分发；自绘顶栏（`TitleBarHidden` + 40px 系统按钮条 + `DragWindow()`）
 - **启动错误面板**：`a.startupErr` 非空时优先渲染「BirdNet 无法启动 + 原因」（实例锁冲突 / 数据库打不开）。GUI 子系统没有控制台，不这样处理就是无声退出
 
 ## ui_chat.go —— 聊天窗格
 
-- **头部**：对方显示名（备注优先）、在线状态、「在线 · TLS 加密」标识；自适应高度 + `Shrink(1).MinWidth(0)` 防溢出
-- **消息列表**：`ui.List` + 按 `msg.id` 的稳定 key + `FollowEnd`；`msgRow` 气泡——发出=强调色/收到=灰底，`Selectable` 可拖选复制，右键气泡弹「复制消息」菜单（文本取原文、文件/文件夹取保存路径，另含 `EditItems` 保留复制选中文字等编辑命令），新消息 `ui.Local` 入场动画；发出的消息时间旁带回执对钩（单钩=已发送 / 双钩=对方已读），气泡辅助色由 `onAccent` 派生保证明暗模式可读
+- **头部**：对方显示名（备注优先）、在线状态、「在线 · TLS 加密」标识；群会话显示群名 + 「N 名成员 · 群密钥加密」（ownerless 群标注「创建者已退出（管理暂停）」），头部右侧有「群管理」入口；自适应高度 + `Shrink(1).MinWidth(0)` 防溢出
+- **消息列表**：`ui.List` + 按 `msg.id` 的稳定 key + `FollowEnd`；`msgRow` 气泡——发出=强调色/收到=灰底，`Selectable` 可拖选复制，右键气泡弹「复制消息」菜单（文本取原文、文件/文件夹取保存路径，另含 `EditItems` 保留复制选中文字等编辑命令），新消息 `ui.Local` 入场动画；发出的消息时间旁带回执对钩（单钩=已发送 / 双钩=对方已读），气泡辅助色由 `onAccent` 派生保证明暗模式可读；**群聊里收到的消息标注发送者名**（单聊气泡方向已够区分），**群发出的消息显示「已读 x/n」**（x=读过的人数，n=除我外的在册成员数）
 - **传输中气泡即进度条**：发出与接收的文件/文件夹在预检通过后立即出现 `Pending` 占位气泡（仅 UI 不落盘），气泡背景用 `LinearGradient` 双色硬停靠点按已传比例从左往右填充强调色（发出方向「等待发送 / 发送中 N%」，接收方向「准备接收 / 接收中 N%」），完成后按消息 ID 原位替换成正式气泡，失败换成淡红「发送失败」样式；「打开所在文件夹」收进气泡内部作文字按钮（双方都有），不再挤在气泡外导致对不齐，「复制路径」按钮并排放它旁边（key `copy-path-<id>`），点击经 `copyPath` 把完整路径写进剪贴板并提示「已复制」
 - **输入区**：发送按钮 + 多行 TextArea（Enter 发送，稳定 key 保焦点）+ 发文件/发文件夹入口
 - **拖放投放**：消息区整体是投放目标，`FileDragOver` 悬停高亮（边框变绿 + 提示条「松开发送到…」），松开经 `sendDropped` 发送
@@ -96,6 +101,8 @@ main 包是唯一的非 internal 包，承担**全部界面职责**：状态容�
 | 连接请求 | 入站同意弹窗（同意/拒绝）；出站等待同意弹窗（可取消） |
 | 同名询问 | 收到同名文件/文件夹时让用户选：覆盖复用 / 断点续传 / 新尾缀存放；关掉弹窗按另存处理 |
 | 端口占用 | 启动/改端口时端口被占用，输入空闲端口（1-65535）或换随机端口；关掉弹窗按换随机端口处理（不让协商 goroutine 卡死） |
+| 新建群聊 | 群名输入 + 成员勾选列表（无已验证加密材料的联系人禁选并标注「需先直连配对」——群密钥经 ECIES 点对点分发，没有材料发不过去）；「创建群聊」提交给 `createGroup` |
+| 群管理 | 成员列表（含已退出/被移除标注 + ownerless 暂停提示）+ 创建者专属的邀请候选/移除按钮/改名输入（ownerless 或普通成员不显示）+ 退出群聊（创建者退出不解散群的说明文案） |
 
 所有弹窗统一走 `animatedModal`（`ui.DialogBase`）：面板用 `ui.Local` + `AnimatePose` 一次性入场（缩放 0.94 + 上浮 8px + 淡入），遮罩用挂在 backdrop 上的 `ElementTransition` 整体淡入淡出（退场 ghost 连同面板一起播）；添加好友的两个 tab 切换用 `enterFromX` 横向滑入。`conflictMu` 串行化同名询问，避免多人同时传文件时弹窗互相顶掉。
 
