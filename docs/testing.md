@@ -108,6 +108,43 @@
 | `TestMigrateFreshInstallNoBackup` | 全新安装：引导基线无用户数据直接迁移，**不生成备份**（没有可失去的东西）；schema 落定 v2 |
 | `TestMigrateConfiguredRelayCountsAsUserData` | 只配过中继、没有任何消息的库也算用户数据，迁移前必须备份 |
 
+## 按需分享端到端测试（internal/chat/share_test.go）
+
+**真实 TLS 回环**（`connectedHubs`，同 hub_test.go 先例）：两个 Hub 互连走分享全链路（建分享 → 卡到达 → 点下载 → 验收落盘）；负路径（防伪装、损坏数据、路径逃逸）用白盒注入直接喂受理管线。
+
+| 测试 | 覆盖 |
+|---|---|
+| `TestShareCardArrivesEmpty` | **验收主测**：分享卡到达时接收方磁盘上**没有任何文件与分块**——点「下载」之前线上只有一张卡（按需分享的硬性要求） |
+| `TestShareFileCopyEndToEnd` | 复制分享的单文件全链路：快照独立（分享后改源不影响下载内容）、验收置 done、落盘内容字节一致 |
+| `TestShareFolderCopyEndToEnd` | 复制分享的文件夹全链路；文件夹内文件的传输 ID 是发送方随机生成的——断言它们被批次授权放行（而不是要求等于派生传输 ID）。issue #8 评审抓出的致命回归的守护测试：修复前每个文件都被「没有这个分享的下载请求」拒绝，一个字节都传不过去 |
+| `TestShareLinkModeEndToEnd` | 原地链接不做快照：发送方下载目录里没有 BirdNetShares 副本，但下载照常完成、内容一致 |
+| `TestShareLinkSourceGoneRejects` | 原地链接的源被删除后分享失效：下载请求被拒、接收端状态退回未下载（重新显示下载按钮），不落任何文件 |
+| `TestShareCancelPropagates` | 发送方取消分享：接收端卡片状态变已取消，再点下载直接被本地拒绝 |
+| `TestShareNotAutoResumed` | 分享驱动的传输不参与握手后的自动续传交换：接收侧 `route=share` 任务不出现在对账 ID 列表里（重启后只显示「继续下载」，绝不自动开始用户没启动过的下载） |
+| `TestShareRequestGuard` | 状态机门槛：未请求过/已取消的分享帧被拒收——对端不能凭空把文件推送成「分享下载」 |
+| `TestShareRecvCorruption` | 分享下载的验收负例表：错序号、超声明大小、截断、错哈希、缺哈希——任何一种都必须删半成品、不落成品、状态机不置 done |
+| `TestSharePathEscape` | 分享（与普通传输共用的）路径清洗负例：文件夹内文件的 RelPath 尝试逃逸落盘根目录时必须被丢弃，根目录之外一个字节都不写 |
+| `TestSafePathUnits` | 路径清洗原语（`safeRelPath` / `safeNameComponent`）的单元负例表 |
+| `TestShareXferIDDerivation` | 派生传输 ID 的稳定性与区分性：同一分享同一接收者跨调用稳定（续传的关键），不同接收者/不同分享互不相同 |
+| `TestShareStoreRoundTrip` | 分享 manifest（shares）与下载状态（share_downloads）的持久化往返 |
+| `TestShareDoubleRequestRejected` | 重复点击下载防抖：同一派生传输已在接收中时第二次请求报「正在下载中」。直接注入 in-flight 记录（白盒），不靠传输速度窗口——回环传输太快时靠竞速的写法在快机器上永远失败 |
+
+## 分享文件夹标记测试（internal/sharemark/sharemark_test.go）
+
+表驱动 + `t.TempDir()`，用语义与 `share_marks` 表一致的内存账本 `memJournal`（`original` 用 nil/非 nil 区分「动手前没有这个文件」）；合并/恢复逻辑在所有平台执行（attrs 操作在非 Windows 是空实现，不影响内容断言），**Linux 上全量可跑**。
+
+| 测试 | 覆盖 |
+|---|---|
+| `TestMarkCreatesIniAndRestoresByDelete` | 原本没有 desktop.ini：打标记创建带图标行的 ini（账记 original=nil），取消后整份删除 |
+| `TestMarkPreservesOriginalContent` | 原本就有 desktop.ini（用户自定义过）：原内容逐字节保留、只在合适位置补图标行，取消后原样写回 |
+| `TestMarkKeepsExistingIconResource` | 用户已自定义过图标（任意大小写、任意小节）：文件一个字节都不动，但记账照记（取消时原样写回） |
+| `TestMarkUTF16LEMerges` | UTF-16LE（FF FE BOM，Windows 本地化注释的标准编码）的 desktop.ini：按原编码合并，合并后仍是合法 UTF-16LE 且原有文本可还原 |
+| `TestMarkUTF16BERejected` | UTF-16BE（FE FF BOM）无法安全合并：Mark 报错，文件一个字节都不动，账本也不留（回滚干净） |
+| `TestMarkRefcounting` | 同一目录被多个分享引用：引用计数升降，最后一次取消才真正恢复文件 |
+| `TestUnmarkWithoutRecord` | 从未标记过的目录直接 Unmark：报错而不是静默成功（状态不一致不能吞掉） |
+| `TestMarkEmptyIconPathJournalOnly` | iconPath 为空（非 Windows 平台）：只记账、不碰 desktop.ini——应用内徽章的唯一依据是账本 |
+| `TestMarkMissingDir` | 目录不存在：报错 |
+
 ## 中继服务测试（internal/relay）
 
 `relay_internal_test.go`（存储层单测，`nowFunc` 假时钟）+ `relay_e2e_test.go`（真实 TLS 回环端到端，明文拒绝测试按验收要求独立成测）：
@@ -183,6 +220,18 @@
 | `TestGroupManageModalCreator` | 创建者视角群管理弹窗：成员列表/邀请/移除/改名/退出齐全且点击后真实落地（成员入册退册、群名变更）；创建者退出后群转 ownerless——管理区消失、显示管理暂停提示 |
 | `TestGroupManageModalMemberView` | 普通成员视角：只读成员列表 + 退出，无邀请/移除/改名入口；退出后自己的记录变 left |
 | QR 相关（main_qr_test.go） | `parseQR` 解析、`firewallCommand` 命令生成 |
+
+## 分享视图测试（share_ui_test.go，headless）
+
+`ui.NewTester` 无窗口渲染分享相关界面（同 main_test.go 先例）：
+
+| 测试 | 覆盖 |
+|---|---|
+| `TestSharePickModalRender` | 分享方式弹窗每次必选：两种模式都列出、各自的代价与风险提示都在（复制=磁盘代价；链接=在线/源失效/文件夹标记）、待分享清单可见；点「复制分享」启动批次并关闭弹窗、清空批次状态 |
+| `TestShareCardInStates` | 收到的分享卡按下载状态机渲染：未下载显示「下载」、active 显示「继续下载」、done 显示「已下载」与打开入口、canceled 显示「已取消」；点「下载」不会 panic（对方不在线时后台报错，headless 不可见） |
+| `TestShareCardOutStates` | 发出的分享卡按 manifest 缓存渲染：生效中的原地链接带「直链共享中」徽章（应用内可靠标识）与「取消分享」按钮；复制分享标注模式；缓存里找不到的（manifest 已删 = 已取消）只显示「已取消」 |
+| `TestShareMarkAskModal` | 标记失败确认弹窗：显示失败原因、点「仍要继续」回 true、点「取消这项」回 false、直接关掉弹窗也按 false（不继续）回话——三条路径都不能让分享 goroutine 干等 |
+| `TestShareMsgCopyText` | 分享卡右键复制取分享名（没有 Text 正文可复制） |
 
 ## 冒烟测试（手动）
 

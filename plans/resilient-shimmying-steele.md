@@ -15,7 +15,7 @@ BirdNet 目前只有“一个联系人一条 TLS 会话”的单聊模型；`con
 - Windows 数据布局仍是硬性规则：客户端 `BirdNetData/` + `downloads/`，禁止 `%APPDATA%`。
 - 不新增第三方依赖，不安装工具链；Android NDK 仍未准备，本轮不做 Android 真机开发。
 
-已批准的 Signal 级 E2EE + SQLCipher 方案保存在 `docs/security-e2ee-plan.md`，继续作为后续独立工作。本计划先提供“中继只见密文”的应用层信封，**不声称 Signal 级 E2EE、不提供前向保密，也不加密本地数据库**。
+已批准的 Signal 级 E2EE + SQLCipher 方案保存在同目录的 `security-e2ee-plan.md`，继续作为后续独立工作。本计划先提供“中继只见密文”的应用层信封，**不声称 Signal 级 E2EE、不提供前向保密，也不加密本地数据库**。
 
 ## 推荐方案
 
