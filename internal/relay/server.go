@@ -153,7 +153,7 @@ type bucket struct {
 	last   time.Time
 }
 
-// allow 做基础限流：每个 IP 每秒补 Rate 个令牌、容量 Burst，注册/认证/提交各耗一个。
+// allow 做基础限流：每个 IP 每秒补 Rate 个令牌、容量 Burst，注册/认证/提交/撤回各耗一个。
 func (s *Server) allow(remote string) bool {
 	host, _, err := net.SplitHostPort(remote)
 	if err != nil {
@@ -310,6 +310,9 @@ func (s *Server) dispatch(f *Frame, nonce []byte, authed *string, remote string)
 		}
 		return result(true, "", "")
 	case TypeCancel:
+		if !s.allow(remote) {
+			return result(false, "请求过于频繁，稍后再试", "")
+		}
 		if !s.store.capValid(f.Handle, f.Capability) {
 			return result(false, ErrCapability.Error(), "")
 		}
