@@ -124,6 +124,11 @@ type Hub struct {
 	resumeMu sync.Mutex
 	resuming map[string]bool // 正在续传中的指纹，防止多条状态帧并发续传
 
+	// 按需分享（阶段 5，见 share.go）：同一分享对同一接收者的下载服务
+	// 同时只跑一趟，重复的 share/request 直接忽略。
+	shareMu      sync.Mutex
+	shareServing map[string]bool // key: 按接收者派生的传输 ID
+
 	// 密文中继（阶段 3）：轮询本机邮箱 + 离线投递队列的后台循环，见 relay.go。
 	relayMu   sync.Mutex
 	relayStop chan struct{} // 非 nil 表示中继循环在运行
@@ -188,6 +193,7 @@ func NewHub(dataDir string, windowsDownloads ...string) (*Hub, error) {
 		reconnecting:  map[string]bool{},
 		staleIdentity: map[string]bool{},
 		resuming:      map[string]bool{},
+		shareServing:  map[string]bool{},
 		acceptDone:    make(chan struct{}),
 	}
 	// 清理历史上自连产生的「自己」联系人（指纹等于本机）。
@@ -993,13 +999,15 @@ func (h *Hub) SendFolder(fp, dir string) error {
 	if root == "" || root == "." || root == ".." {
 		root = "folder"
 	}
-	return h.sendFolderRun(s, fp, dir, root, newID())
+	return h.sendFolderRun(s, fp, dir, root, newID(), "")
 }
 
 // sendFolderRun 是 SendFolder 的主体。folderID 由调用方给定：首次发送是新
 // ID，**断点续传时沿用上次的 ID**——接收方靠它认领原来的落盘目录，而不是
-// 按同名策略另存一份（见 xfer.go）。
-func (h *Hub) sendFolderRun(s *session, fp, dir, root, folderID string) error {
+// 按同名策略另存一份（见 xfer.go）。shareID 非空表示这次发送由分享下载驱动
+// （见 share.go）：任务与帧都带上分享标记，且不再落占位/正式消息——分享
+// 本身已有分享卡，接收端验收后自会按分享状态机记账。
+func (h *Hub) sendFolderRun(s *session, fp, dir, root, folderID, shareID string) error {
 	// 先扫描一遍：收集普通文件及其相对路径，同时统计总大小（用于进度与落盘）。
 	type entry struct {
 		full string
@@ -1041,9 +1049,10 @@ func (h *Hub) sendFolderRun(s *session, fp, dir, root, folderID string) error {
 	}
 
 	// 开始即登记任务：中途断线/退出后，重连时才有东西可续。
-	h.store.SaveXfer(Xfer{ID: folderID, Dir: "out", Kind: "folder", Peer: fp, Name: root, Path: dir, Size: total})
+	h.store.SaveXfer(Xfer{ID: folderID, Dir: "out", Kind: "folder", Peer: fp, Name: root, Path: dir, Size: total,
+		Route: shareRoute(shareID), ShareID: shareID})
 
-	begin := &proto.Frame{Type: proto.TypeFolder, ID: folderID, FolderName: root, FolderAction: "begin", TotalSize: total}
+	begin := &proto.Frame{Type: proto.TypeFolder, ID: folderID, FolderName: root, FolderAction: "begin", TotalSize: total, ShareID: shareID}
 	if err := s.write(begin); err != nil {
 		return err
 	}
@@ -1063,9 +1072,12 @@ func (h *Hub) sendFolderRun(s *session, fp, dir, root, folderID string) error {
 	}
 	// 预检通过：先给界面一条「传输中」的占位气泡（仅 UI，不落盘），
 	// 让用户立刻看到要发的东西并把气泡当进度条用；完成后按同一 ID
-	// 原位替换成正式消息，失败则替换成失败样式。
+	// 原位替换成正式消息，失败则替换成失败样式。分享驱动的发送不走
+	// 这套气泡：分享卡已在会话里，消息由接收端的分享状态机记账。
 	pending := Msg{ID: folderID, Dir: "out", Kind: "folder", Name: root, Path: dir, Size: total, At: time.Now().Format(time.RFC3339), Pending: true}
-	h.notify(fp, pending)
+	if shareID == "" {
+		h.notify(fp, pending)
+	}
 	// 初始进度事件：气泡立刻进入「发送中」状态。
 	if h.OnProgress != nil {
 		h.OnProgress(Progress{FP: fp, ID: folderID, Name: root, Sent: 0, Total: total, Dir: "out"})
@@ -1082,26 +1094,30 @@ func (h *Hub) sendFolderRun(s *session, fp, dir, root, folderID string) error {
 
 		var sent int64
 		for _, e := range files {
-			if err := h.sendFolderFile(s, fp, folderID, root, e.full, e.rel, e.size, &sent, total, &last); err != nil {
+			if err := h.sendFolderFile(s, fp, folderID, root, shareID, e.full, e.rel, e.size, &sent, total, &last); err != nil {
 				return err
 			}
 		}
 
-		end := &proto.Frame{Type: proto.TypeFolder, ID: folderID, FolderName: root, FolderAction: "end", TotalSize: total}
+		end := &proto.Frame{Type: proto.TypeFolder, ID: folderID, FolderName: root, FolderAction: "end", TotalSize: total, ShareID: shareID}
 		return s.write(end)
 	}()
 	if err != nil {
 		// 任务保留：对方会在重连时报出「这个 ID 还没收完」，届时自动续传。
-		h.failPending(fp, pending)
+		if shareID == "" {
+			h.failPending(fp, pending)
+		}
 		return err
 	}
 
 	h.store.DropXfer(folderID)
 	m := pending
 	m.Pending = false
-	h.store.AppendMsg(fp, m)
-	if h.OnMsg != nil {
-		h.OnMsg(MsgEvent{FP: fp, Msg: m})
+	if shareID == "" {
+		h.store.AppendMsg(fp, m)
+		if h.OnMsg != nil {
+			h.OnMsg(MsgEvent{FP: fp, Msg: m})
+		}
 	}
 	if h.OnProgress != nil {
 		h.OnProgress(Progress{FP: fp, ID: folderID, Name: root, Sent: total, Total: total, Dir: "out", Done: true})
@@ -1156,15 +1172,25 @@ func (h *Hub) prepareSend(s *session, offer *proto.Frame, localPath string) (int
 	return 0, false, nil
 }
 
+// shareRoute 返回分享驱动传输的 route 标记（普通传输为空）。
+func shareRoute(shareID string) string {
+	if shareID == "" {
+		return ""
+	}
+	return RouteShare
+}
+
 // sendFolderFile 发送文件夹里的一个普通文件，沿用文件分块协议，
 // 但在 offer/end 帧上带 FolderID 与相对路径，接收方据此还原结构。
 // progress 为整个文件夹已完成字节（含复用与续传跳过的部分）；last 是
 // 整个文件夹共享的进度节流时间点——大量小文件时每个文件几毫秒就传完，
 // 若按单文件节流，整个传输一个进度事件都发不出来。
-func (h *Hub) sendFolderFile(s *session, fp, folderID, folderName, full, rel string, size int64, progress *int64, total int64, last *time.Time) error {
+// 分享驱动时（shareID 非空）end 帧额外带上整个文件的 sha256：接收端
+// 验收（大小 + 校验和）通过才落成正式文件。
+func (h *Hub) sendFolderFile(s *session, fp, folderID, folderName, shareID, full, rel string, size int64, progress *int64, total int64, last *time.Time) error {
 	fileID := newID()
 	name := filepathBase(rel)
-	offer := &proto.Frame{Type: proto.TypeFileOffer, ID: fileID, FileName: name, FileSize: size, FolderID: folderID, RelPath: rel}
+	offer := &proto.Frame{Type: proto.TypeFileOffer, ID: fileID, FileName: name, FileSize: size, FolderID: folderID, RelPath: rel, ShareID: shareID}
 	offset, skip, err := h.prepareSend(s, offer, full)
 	if err != nil {
 		return err
@@ -1207,7 +1233,10 @@ func (h *Hub) sendFolderFile(s *session, fp, folderID, folderName, full, rel str
 			return err
 		}
 	}
-	end := &proto.Frame{Type: proto.TypeFileEnd, ID: fileID, FileName: name, FolderID: folderID, RelPath: rel}
+	end := &proto.Frame{Type: proto.TypeFileEnd, ID: fileID, FileName: name, FolderID: folderID, RelPath: rel, ShareID: shareID}
+	if shareID != "" {
+		end.Hash = hashFile(full) // 分享下载的验收凭据（声明大小 + 最终 sha256）
+	}
 	if err := s.write(end); err != nil {
 		return err
 	}
@@ -1239,16 +1268,19 @@ func (h *Hub) sendPath(fp, path, name string, st os.FileInfo) error {
 	if s == nil {
 		return errors.New("对方不在线，请先连接")
 	}
-	return h.sendPathRun(s, fp, path, name, st, newID())
+	return h.sendPathRun(s, fp, path, name, st, newID(), "")
 }
 
 // sendPathRun 是单个文件的发送主体。id 由调用方给定：首次发送是新 ID，
-// 断点续传沿用上次的 ID（接收方靠它认领原来那个半成品文件）。
-func (h *Hub) sendPathRun(s *session, fp, path, name string, st os.FileInfo, id string) error {
+// 断点续传沿用上次的 ID（接收方靠它认领原来那个半成品文件）。shareID
+// 非空表示分享下载驱动（见 share.go）：不落占位/正式消息，end 帧带验收
+// 凭据（整个文件的 sha256）。
+func (h *Hub) sendPathRun(s *session, fp, path, name string, st os.FileInfo, id, shareID string) error {
 	// 开始即登记任务，中途断线/退出后重连可自动续传。
-	h.store.SaveXfer(Xfer{ID: id, Dir: "out", Kind: "file", Peer: fp, Name: name, Path: path, Size: st.Size()})
+	h.store.SaveXfer(Xfer{ID: id, Dir: "out", Kind: "file", Peer: fp, Name: name, Path: path, Size: st.Size(),
+		Route: shareRoute(shareID), ShareID: shareID})
 
-	offer := &proto.Frame{Type: proto.TypeFileOffer, ID: id, FileName: name, FileSize: st.Size()}
+	offer := &proto.Frame{Type: proto.TypeFileOffer, ID: id, FileName: name, FileSize: st.Size(), ShareID: shareID}
 	offset, skip, err := h.prepareSend(s, offer, path)
 	if err != nil {
 		var rej *rejectErr
@@ -1259,29 +1291,39 @@ func (h *Hub) sendPathRun(s *session, fp, path, name string, st os.FileInfo, id 
 	}
 	if skip {
 		h.store.DropXfer(id)
-		recordSentFile(h, fp, id, name, path, st.Size())
+		if shareID == "" {
+			recordSentFile(h, fp, id, name, path, st.Size())
+		}
 		return nil
 	}
 	// 与文件夹一致：先给界面一条「传输中」的占位气泡（仅 UI，不落盘），
-	// 并立刻发一条初始进度让气泡进入「发送中」状态。
+	// 并立刻发一条初始进度让气泡进入「发送中」状态。分享驱动的发送没有
+	// 占位气泡：分享卡已在会话里，由接收端的分享状态机记账。
 	pending := Msg{ID: id, Dir: "out", Kind: "file", Name: name, Path: path, Size: st.Size(), At: time.Now().Format(time.RFC3339), Pending: true}
-	h.notify(fp, pending)
+	if shareID == "" {
+		h.notify(fp, pending)
+	}
 	if h.OnProgress != nil {
 		h.OnProgress(Progress{FP: fp, ID: id, Name: name, Sent: offset, Total: st.Size(), Dir: "out"})
 	}
-	if err := h.sendFileChunks(s, fp, id, name, path, st, offset); err != nil {
+	if err := h.sendFileChunks(s, fp, id, name, path, st, offset, shareID); err != nil {
 		// 任务保留：重连后由对方报出的未完成任务表触发续传。
-		h.failPending(fp, pending)
+		if shareID == "" {
+			h.failPending(fp, pending)
+		}
 		return err
 	}
 	h.store.DropXfer(id)
-	recordSentFile(h, fp, id, name, path, st.Size())
+	if shareID == "" {
+		recordSentFile(h, fp, id, name, path, st.Size())
+	}
 	return nil
 }
 
 // sendFileChunks 分块发送一个文件的主体：打开、续传定位、逐块 write、
-// 最后发 file-end。占位气泡出现后的实际搬运都在这里。
-func (h *Hub) sendFileChunks(s *session, fp, id, name, path string, st os.FileInfo, offset int64) error {
+// 最后发 file-end。占位气泡出现后的实际搬运都在这里。分享驱动时 end 帧
+// 带上整个文件的 sha256 供接收端验收。
+func (h *Hub) sendFileChunks(s *session, fp, id, name, path string, st os.FileInfo, offset int64, shareID string) error {
 	f, err := os.Open(path)
 	if err != nil {
 		return err
@@ -1320,7 +1362,11 @@ func (h *Hub) sendFileChunks(s *session, fp, id, name, path string, st os.FileIn
 			return err
 		}
 	}
-	return s.write(&proto.Frame{Type: proto.TypeFileEnd, ID: id, FileName: name})
+	end := &proto.Frame{Type: proto.TypeFileEnd, ID: id, FileName: name, ShareID: shareID}
+	if shareID != "" {
+		end.Hash = hashFile(path) // 分享下载的验收凭据（声明大小 + 最终 sha256）
+	}
+	return s.write(end)
 }
 
 // recordSentFile 给发出（或复用）的文件落一条聊天记录与完成进度。
@@ -1403,6 +1449,26 @@ type recvFile struct {
 	event    Progress
 	folderID string // 非空表示这是某个文件夹里的文件
 	mode     string // overwrite / resume：同名策略（file=nil 时等待发送方决定）
+
+	// 分享下载（阶段 5，见 share.go）：shareID 非空时写 <path>.part 暂存，
+	// 每个分块校验序号与声明大小、file-end 验收最终 sha256，全部通过才
+	// 原子改名为成品；nextSeq 是期望的下一个分块序号（每轮从 1 连续编号，
+	// file-resume 后发送方从头再编号，接收端也重置）。
+	shareID string
+	nextSeq int
+}
+
+// partSuffix 是分享下载的暂存文件后缀：验证通过前绝不占用正式文件名，
+// 失败/中断留下的半成品也不会被误当成已下载的成品。
+const partSuffix = ".part"
+
+// writePath 返回这个文件的实际写入路径：分享下载先写 .part 暂存，验收
+// 通过后原子改名；普通传输沿用历史行为直接写正式路径。
+func (rf *recvFile) writePath() string {
+	if rf.shareID != "" {
+		return rf.path + partSuffix
+	}
+	return rf.path
 }
 
 // recvDir 记录一个正在接收的文件夹（按 RelPath 还原结构）。
@@ -1418,6 +1484,12 @@ type recvDir struct {
 	taskResume bool
 	mode       string    // overwrite / resume：文件夹级同名策略
 	last       time.Time // 文件夹级进度节流（大量小文件时按文件节流会一个事件都发不出）
+
+	// 分享下载：shareID 非空时文件夹里的每个文件都走 .part 暂存 + 验收；
+	// failed 表示有文件没通过校验——folder/end 不按成功处理，分享状态
+	// 停留在 active，用户可「继续下载」重来（已验收的文件会被跳过）。
+	shareID string
+	failed  bool
 }
 
 // progress 返回「已处理字节」= 续传起点 + 本次会话收到的字节。
@@ -1758,6 +1830,9 @@ func (s *session) handleFrame(frame *proto.Frame) {
 		s.handleFolder(frame)
 	case proto.TypeXfer:
 		s.handleXfer(frame)
+	case proto.TypeShare:
+		// 按需分享（阶段 5）：分享卡 / 下载请求 / 拒绝 / 取消，见 share.go。
+		s.handleShare(frame)
 	case proto.TypeRelayInfo:
 		// 对端公告它在中继上的离线收件地址（密文会话内，身份已认证）。
 		s.handleRelayInfo(frame)
@@ -1837,14 +1912,29 @@ func (s *session) isClosed() bool {
 	return s.closed
 }
 
-// handleFolder 处理文件夹控制的 begin/end 帧。
+// handleFolder 处理文件夹控制的 begin/end 帧。shareID 非空表示分享驱动：
+// begin 只在「本机确实请求过这个分享、且传输 ID 与按本机指纹派生的值一致」
+// 时受理（见 share.go），任务记 route=share；end 在全部文件验收通过后才
+// 把分享下载置为 done。
 func (s *session) handleFolder(f *proto.Frame) {
 	switch f.FolderAction {
 	case "begin":
 		if f.ID == "" {
 			return
 		}
+		share := f.ShareID != ""
+		if share && (!s.shareRequested(f.ShareID) || !s.expectShareXfer(f.ShareID, f.ID)) {
+			// 没请求过的分享、或传输 ID 与本机派生值不符：整包拒绝，绝不落盘。
+			_ = s.write(&proto.Frame{Type: proto.TypeFolderReply, ID: f.ID, Action: "reject", Reason: "没有这个分享的下载请求"})
+			return
+		}
 		name := safeFileName(f.FolderName, "文件夹")
+		if !safeNameComponent(name) {
+			// 无效文件夹名（Windows 保留名 / ADS 冒号等）：明确拒绝，
+			// 发送方立即收手，而不是等 5 分钟应答超时。
+			_ = s.write(&proto.Frame{Type: proto.TypeFolderReply, ID: f.ID, Action: "reject", Reason: "无效的文件夹名"})
+			return
+		}
 		total := f.TotalSize
 		dir := s.hub.store.DownloadsDir()
 
@@ -1852,7 +1942,7 @@ func (s *session) handleFolder(f *proto.Frame) {
 		mode := ""
 		resume := false // 是不是接着上次没接完的那一份
 		var got int64
-		if t, ok := s.hub.store.XferByID(f.ID); ok && t.Dir == "in" && t.Kind == "folder" && t.Peer == s.fp {
+		if t, ok := s.hub.store.XferByID(f.ID); ok && t.Dir == "in" && t.Kind == "folder" && t.Peer == s.fp && (t.Route == RouteShare) == share {
 			// 续传：这个 ID 是本机上次没收完的任务 → 认领原落盘目录，
 			// **不**再走同名策略（否则会另存成 .cargo.年月日时分秒，进度全丢）。
 			root = t.Path
@@ -1898,9 +1988,10 @@ func (s *session) handleFolder(f *proto.Frame) {
 		}
 		now := time.Now().Format(time.RFC3339)
 		// 登记任务：中断/退出后仍是「没收完」，重连时用来认领这份目录。
-		s.hub.store.SaveXfer(Xfer{ID: f.ID, Dir: "in", Kind: "folder", Peer: s.fp, Name: filepathBase(root), Path: root, Size: total})
+		s.hub.store.SaveXfer(Xfer{ID: f.ID, Dir: "in", Kind: "folder", Peer: s.fp, Name: filepathBase(root), Path: root, Size: total,
+			Route: shareRoute(f.ShareID), ShareID: f.ShareID})
 		s.recvMu.Lock()
-		s.recvDirs[f.ID] = &recvDir{id: f.ID, name: filepathBase(root), root: root, total: total, base: got, taskResume: resume, mode: mode, last: time.Now()}
+		s.recvDirs[f.ID] = &recvDir{id: f.ID, name: filepathBase(root), root: root, total: total, base: got, taskResume: resume, mode: mode, shareID: f.ShareID, last: time.Now()}
 		s.recvMu.Unlock()
 		// 接收也先给一条「传输中」占位气泡（仅 UI，不落盘），folder/end
 		// 的正式消息按同一 ID 原位替换。
@@ -1916,11 +2007,11 @@ func (s *session) handleFolder(f *proto.Frame) {
 		s.recvMu.Lock()
 		rd := s.recvDirs[f.ID]
 		s.recvMu.Unlock()
-		if rd == nil || f.RelPath == "" {
+		if rd == nil {
 			return
 		}
-		rel := filepath.FromSlash(path.Clean(filepath.ToSlash(f.RelPath)))
-		if rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		rel, ok := safeRelPath(f.RelPath)
+		if !ok {
 			return
 		}
 		_ = os.MkdirAll(filepath.Join(rd.root, rel), 0o755)
@@ -1932,8 +2023,22 @@ func (s *session) handleFolder(f *proto.Frame) {
 		if rd == nil {
 			return
 		}
+		if rd.shareID != "" && rd.failed {
+			// 有文件没通过验收：绝不把这次的文件夹下载当成功——不记正式
+			// 消息、不置 done、保留任务，用户可稍后「继续下载」重来
+			// （已验收过的文件下次会被直接复用）。
+			s.hub.notify(s.fp, Msg{ID: rd.id, Dir: "in", Kind: "folder", Name: rd.name, Path: rd.root, Size: rd.total, At: time.Now().Format(time.RFC3339), Failed: true})
+			s.hub.notice(fmt.Sprintf("分享「%s」里有文件未通过校验，未按成功处理；可稍后重新下载", rd.name))
+			if s.hub.OnProgress != nil {
+				s.hub.OnProgress(Progress{FP: s.fp, ID: rd.id, Name: rd.name, Total: rd.total, Dir: "in", Done: true})
+			}
+			return
+		}
 		s.hub.store.DropXfer(rd.id) // 整包收完：任务删除，重连时不再认领
-		m := Msg{Dir: "in", Kind: "folder", ID: f.ID, Name: rd.name, Path: rd.root, Size: rd.total, At: time.Now().Format(time.RFC3339)}
+		if rd.shareID != "" {
+			s.hub.store.SetShareDone(rd.shareID, s.fp, rd.root)
+		}
+		m := Msg{Dir: "in", Kind: "folder", ID: f.ID, Name: rd.name, Path: rd.root, Size: rd.total, ShareID: rd.shareID, At: time.Now().Format(time.RFC3339)}
 		s.hub.store.AppendMsg(s.fp, m)
 		if s.hub.OnMsg != nil {
 			s.hub.OnMsg(MsgEvent{FP: s.fp, Msg: m})
@@ -1944,13 +2049,63 @@ func (s *session) handleFolder(f *proto.Frame) {
 	}
 }
 
-// folderRecvPath 按 RelPath 在文件夹根目录里还原层级，并校验 "../" 逃逸。
-func folderRecvPath(rd *recvDir, relPath string) (string, bool) {
-	if rd == nil || relPath == "" {
+// safeRelPath 校验并规范化文件夹传输里的相对路径：拒绝 `.` / `..` /
+// `..` 前缀 / 绝对路径逃逸，并逐段过 safeNameComponent（Windows 保留名、
+// ADS 冒号、控制字符等）。handleFolder 的 dir 帧与 folderRecvPath 共用
+// 这一个判定，两处口径不会漂移。
+func safeRelPath(relPath string) (string, bool) {
+	if relPath == "" {
 		return "", false
 	}
 	rel := filepath.FromSlash(path.Clean(filepath.ToSlash(relPath)))
 	if rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", false
+	}
+	for _, comp := range strings.Split(rel, string(filepath.Separator)) {
+		if !safeNameComponent(comp) {
+			return "", false
+		}
+	}
+	return rel, true
+}
+
+// safeNameComponent 校验单个路径分量名。接收方可能是 Windows，名字按最严
+// 平台规矩把关：保留设备名（CON、NUL、COM1-9 等，带扩展名也算）、冒号
+// （盘符与 ADS 备用数据流）、Windows 不允许的字符（<>|"?* 与控制字符）、
+// 结尾的点/空格一律拒绝。点开头的隐藏名（.git、.gitignore）合法，保留。
+func safeNameComponent(name string) bool {
+	if name == "" || name == "." || name == ".." {
+		return false
+	}
+	if strings.ContainsAny(name, `:\/<>|"?*`) {
+		return false
+	}
+	for _, r := range name {
+		if r < 0x20 {
+			return false
+		}
+	}
+	if strings.HasSuffix(name, ".") || strings.HasSuffix(name, " ") {
+		return false
+	}
+	base := strings.ToUpper(strings.SplitN(name, ".", 2)[0])
+	switch base {
+	case "CON", "PRN", "AUX", "NUL",
+		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
+		return false
+	}
+	return true
+}
+
+// folderRecvPath 按 RelPath 在文件夹根目录里还原层级，并校验 "../" 逃逸、
+// 绝对路径、Windows 保留名与 ADS 冒号（safeRelPath，与 dir 帧同一口径）。
+func folderRecvPath(rd *recvDir, relPath string) (string, bool) {
+	if rd == nil {
+		return "", false
+	}
+	rel, ok := safeRelPath(relPath)
+	if !ok {
 		return "", false
 	}
 	target := filepath.Join(rd.root, rel)
@@ -1960,11 +2115,36 @@ func folderRecvPath(rd *recvDir, relPath string) (string, bool) {
 	return target, true
 }
 
+// probeRecvFile 返回接收侧用于与发送方比对的现有文件：分享下载先看
+// <target>.part 半成品（fromPart=true，按续传口径比对前缀），没有再看最终
+// 名——可能是上一轮已验收完成的文件（相同则发送方直接跳过；不同则整发
+// 重下，绝不把半截续进成品）。普通传输沿用历史行为只看最终路径。
+// 这是普通传输与分享下载共用的预检口径（提取共享，避免两处各写一套）。
+func probeRecvFile(share bool, target string) (string, os.FileInfo, bool, bool) {
+	if share {
+		if st, err := os.Stat(target + partSuffix); err == nil && st.Mode().IsRegular() {
+			return target + partSuffix, st, true, true
+		}
+	}
+	if st, err := os.Stat(target); err == nil && st.Mode().IsRegular() {
+		return target, st, false, true
+	}
+	return "", nil, false, false
+}
+
 // beginRecv 收到文件预告：先做空间预检与同名决策，再回复发送方。
-// 有名策略为 probe 时不立即创建文件，等发送方比对完 hash 再决定
-// 「复用 / 续传 / 从头发」。
+// 同名策略为 probe 时不立即创建文件，等发送方比对完 hash 再决定
+// 「复用 / 续传 / 从头发」。分享驱动（f.ShareID 非空）额外要求：本机确实
+// 请求过这个分享、且传输 ID 与按本机指纹派生的值一致——不满足整包拒绝；
+// 数据写 <落盘路径>.part 暂存，验收（大小 + 最终 sha256）通过才原子改名。
 func (s *session) beginRecv(f *proto.Frame) {
 	if f.ID == "" || f.FileSize < 0 {
+		return
+	}
+	share := f.ShareID != ""
+	if share && (!s.shareRequested(f.ShareID) || !s.expectShareXfer(f.ShareID, f.ID)) {
+		// 没请求过的分享、或传输 ID 与本机派生值不符：整包拒绝，绝不落盘。
+		_ = s.write(&proto.Frame{Type: proto.TypeFileReply, ID: f.ID, Action: "reject", Reason: "没有这个分享的下载请求"})
 		return
 	}
 	name := f.FileName
@@ -1972,6 +2152,12 @@ func (s *session) beginRecv(f *proto.Frame) {
 		name = filepathBase(f.RelPath)
 	}
 	name = safeFileName(name, "未命名文件")
+	if !safeNameComponent(name) {
+		// 无效文件名（Windows 保留名 / ADS 冒号 / 结尾点空格等）：明确拒绝，
+		// 发送方立即收手，而不是等 5 分钟应答超时。
+		_ = s.write(&proto.Frame{Type: proto.TypeFileReply, ID: f.ID, Action: "reject", Reason: "无效的文件名"})
+		return
+	}
 
 	dir := s.hub.store.DownloadsDir()
 	var target, mode string
@@ -1983,8 +2169,8 @@ func (s *session) beginRecv(f *proto.Frame) {
 		s.recvMu.Lock()
 		rd := s.recvDirs[f.FolderID]
 		s.recvMu.Unlock()
-		if rd == nil {
-			return
+		if rd == nil || (rd.shareID != "") != share {
+			return // 没有对应的文件夹传输，或分享标记与 begin 不一致
 		}
 		var ok bool
 		target, ok = folderRecvPath(rd, f.RelPath)
@@ -1993,19 +2179,26 @@ func (s *session) beginRecv(f *proto.Frame) {
 		}
 		mode = rd.mode // 文件夹级策略，不再逐文件弹窗
 		if mode != "" {
-			if st, err := os.Stat(target); err == nil && st.Mode().IsRegular() {
+			if p, st, fromPart, ok := probeRecvFile(share, target); ok {
 				probe, existingSize = true, st.Size()
-				existingHash = hashFile(target)
+				existingHash = hashFile(p)
+				if share && !fromPart {
+					// 比对的是已验收完成的成品：相同则跳过，不同则整发。
+					mode = ""
+				}
 			}
 		}
-	} else if t, ok := s.hub.store.XferByID(f.ID); ok && t.Dir == "in" && t.Kind == "file" && t.Peer == s.fp {
+	} else if t, ok := s.hub.store.XferByID(f.ID); ok && t.Dir == "in" && t.Kind == "file" && t.Peer == s.fp && (t.Route == RouteShare) == share {
 		// 续传：这个 ID 是本机上次没收完的文件 → 认领原来那个半成品，
 		// 不走同名策略（否则会另存成 a (1).txt，已收的字节白费）。
 		target = t.Path
 		mode = "resume"
-		if st, err := os.Stat(target); err == nil && st.Mode().IsRegular() {
+		if p, st, fromPart, ok := probeRecvFile(share, target); ok {
 			probe, existingSize = true, st.Size()
-			existingHash = hashFile(target)
+			existingHash = hashFile(p)
+			if share && !fromPart {
+				mode = "" // 已验收的成品：相同则跳过，不同则整发
+			}
 		}
 	} else {
 		target = filepath.Join(dir, name)
@@ -2048,7 +2241,8 @@ func (s *session) beginRecv(f *proto.Frame) {
 	// 盘）：endRecv / recvSkip 的正式消息按同一 ID 原位替换。
 	if f.FolderID == "" {
 		// 登记任务：中断/退出后重连时靠这个 ID 认领半成品继续收。
-		s.hub.store.SaveXfer(Xfer{ID: f.ID, Dir: "in", Kind: "file", Peer: s.fp, Name: name, Path: target, Size: f.FileSize})
+		s.hub.store.SaveXfer(Xfer{ID: f.ID, Dir: "in", Kind: "file", Peer: s.fp, Name: name, Path: target, Size: f.FileSize,
+			Route: shareRoute(f.ShareID), ShareID: f.ShareID})
 		s.hub.notify(s.fp, Msg{ID: f.ID, Dir: "in", Kind: "file", Name: name, Path: target, Size: f.FileSize, At: time.Now().Format(time.RFC3339), Pending: true})
 		if s.hub.OnProgress != nil {
 			s.hub.OnProgress(Progress{FP: s.fp, ID: f.ID, Name: name, Sent: existingSize, Total: f.FileSize, Dir: "in"})
@@ -2057,6 +2251,7 @@ func (s *session) beginRecv(f *proto.Frame) {
 
 	rf := &recvFile{
 		path: target, name: name, size: f.FileSize, folderID: f.FolderID, mode: mode,
+		shareID: f.ShareID, nextSeq: 1,
 		event: Progress{FP: s.fp, ID: f.ID, Name: name, Total: f.FileSize, Dir: "in"},
 		last:  time.Now(),
 	}
@@ -2068,7 +2263,7 @@ func (s *session) beginRecv(f *proto.Frame) {
 		_ = s.write(&proto.Frame{Type: proto.TypeFileReply, ID: f.ID, Action: "probe", Mode: mode, Offset: existingSize, Hash: existingHash})
 		return
 	}
-	file, err := os.Create(target)
+	file, err := os.Create(rf.writePath())
 	if err != nil {
 		s.recvMu.Lock()
 		delete(s.recvFiles, f.ID)
@@ -2082,7 +2277,8 @@ func (s *session) beginRecv(f *proto.Frame) {
 }
 
 // recvResume 发送方确认前缀一致，从 offset 续传：打开半成品定位到断点。
-// 目录里的其它文件一律不动。
+// 目录里的其它文件一律不动。分享下载的半成品在 <path>.part；file-resume 后
+// 发送方的分块序号从头再编号（每轮 seq 从 1 连续递增），期望值同步重置。
 func (s *session) recvResume(f *proto.Frame) {
 	s.recvMu.Lock()
 	defer s.recvMu.Unlock()
@@ -2090,7 +2286,7 @@ func (s *session) recvResume(f *proto.Frame) {
 	if rf == nil || f.Offset < 0 || f.Offset > rf.size {
 		return
 	}
-	file, err := os.OpenFile(rf.path, os.O_WRONLY, 0o644)
+	file, err := os.OpenFile(rf.writePath(), os.O_WRONLY, 0o644)
 	if err != nil {
 		// 打不开半成品就别接后续分块：否则 recvChunk 会新建空文件、
 		// 把从 offset 开始的数据写到开头，拼出损坏的文件。
@@ -2104,6 +2300,9 @@ func (s *session) recvResume(f *proto.Frame) {
 	}
 	rf.file = file
 	rf.got = f.Offset
+	if rf.shareID != "" {
+		rf.nextSeq = 1
+	}
 	if rf.folderID != "" {
 		if rd := s.recvDirs[rf.folderID]; rd != nil && !rd.taskResume {
 			// 任务续传时断点前那部分已算在 base 里，不重复计入。
@@ -2135,7 +2334,11 @@ func (s *session) recvSkip(f *proto.Frame) {
 		return // 文件夹内的文件由 folder/end 统一记一条消息
 	}
 	s.hub.store.DropXfer(rf.event.ID) // 已复用对端文件：任务完成
-	m := Msg{ID: rf.event.ID, Dir: "in", Kind: "file", Name: rf.name, Path: rf.path, Size: rf.got, At: time.Now().Format(time.RFC3339)}
+	if rf.shareID != "" {
+		// 复用的正是按分享下载验收过的成品：分享状态机同步置 done。
+		s.hub.store.SetShareDone(rf.shareID, s.fp, rf.path)
+	}
+	m := Msg{ID: rf.event.ID, Dir: "in", Kind: "file", Name: rf.name, Path: rf.path, Size: rf.got, ShareID: rf.shareID, At: time.Now().Format(time.RFC3339)}
 	s.hub.store.AppendMsg(s.fp, m)
 	if s.hub.OnMsg != nil {
 		s.hub.OnMsg(MsgEvent{FP: s.fp, Msg: m})
@@ -2167,7 +2370,33 @@ func (s *session) failRecv(rf *recvFile) {
 	}
 }
 
-// recvChunk 写入一个文件分块。
+// failShareRecv 分享下载的一个文件验收失败（序号错乱 / 超出声明大小等，
+// recvMu 已持有时调用）：关闭并删除 .part 半成品，绝不让错位内容留在可
+// 续传的位置；文件夹里的文件把整个文件夹标记为失败（folder/end 不按成功
+// 处理），单独文件按失败气泡提示。
+func (s *session) failShareRecv(rf *recvFile, why string) {
+	delete(s.recvFiles, rf.event.ID)
+	if rf.file != nil {
+		_ = rf.file.Close()
+		rf.file = nil
+	}
+	_ = os.Remove(rf.writePath())
+	if rf.folderID != "" {
+		if rd := s.recvDirs[rf.folderID]; rd != nil {
+			rd.failed = true
+		}
+		return
+	}
+	s.hub.notify(s.fp, Msg{ID: rf.event.ID, Dir: "in", Kind: "file", Name: rf.name, Path: rf.path, Size: rf.size, Failed: true})
+	if s.hub.OnProgress != nil {
+		s.hub.OnProgress(Progress{FP: s.fp, ID: rf.event.ID, Name: rf.name, Total: rf.size, Dir: "in", Done: true})
+	}
+	s.hub.notice(fmt.Sprintf("分享文件「%s」接收失败（%s），已丢弃半成品；可重新下载", rf.name, why))
+}
+
+// recvChunk 写入一个文件分块。分享下载的分块先验证再落盘：会话信封的
+// AEAD 已认证内容与来源，这里再校验序号连续（每轮从 1 递增）与声明大小，
+// 验证不过按失败处理，绝不把错位数据写进暂存文件。
 func (s *session) recvChunk(f *proto.Frame) {
 	s.recvMu.Lock()
 	rf, ok := s.recvFiles[f.ID]
@@ -2176,9 +2405,21 @@ func (s *session) recvChunk(f *proto.Frame) {
 		return
 	}
 	if len(f.Data) > 0 {
+		if rf.shareID != "" {
+			if f.Seq != rf.nextSeq {
+				s.failShareRecv(rf, fmt.Sprintf("分块序号错乱：期望 %d，收到 %d", rf.nextSeq, f.Seq))
+				s.recvMu.Unlock()
+				return
+			}
+			if rf.got+int64(len(f.Data)) > rf.size {
+				s.failShareRecv(rf, "累计字节超出声明的文件大小")
+				s.recvMu.Unlock()
+				return
+			}
+		}
 		// probe 之后发送方决定从头发：这时才创建/截断文件。
 		if rf.file == nil {
-			file, err := os.OpenFile(rf.path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+			file, err := os.OpenFile(rf.writePath(), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
 			if err != nil {
 				delete(s.recvFiles, f.ID)
 				s.recvMu.Unlock()
@@ -2190,13 +2431,16 @@ func (s *session) recvChunk(f *proto.Frame) {
 		}
 		if _, err := rf.file.Write(f.Data); err != nil {
 			_ = rf.file.Close()
-			_ = os.Remove(rf.path)
+			_ = os.Remove(rf.writePath())
 			delete(s.recvFiles, f.ID)
 			s.recvMu.Unlock()
 			s.failRecv(rf)
 			return
 		}
 		rf.got += int64(len(f.Data))
+		if rf.shareID != "" {
+			rf.nextSeq++
+		}
 		if rf.folderID != "" {
 			if rd := s.recvDirs[rf.folderID]; rd != nil {
 				rd.received += int64(len(f.Data))
@@ -2222,7 +2466,9 @@ func (s *session) recvChunk(f *proto.Frame) {
 	s.recvMu.Unlock()
 }
 
-// endRecv 文件接收完毕：关闭文件并记入聊天记录。
+// endRecv 文件接收完毕：关闭文件并记入聊天记录。分享下载先验收（收满
+// 声明的字节数 + 最终 sha256 与发送方在 file-end 上声明的一致），通过才
+// 把 .part 原子改名为成品并置分享下载 done；任何一步不过都不记成功。
 func (s *session) endRecv(f *proto.Frame) {
 	s.recvMu.Lock()
 	rf, ok := s.recvFiles[f.ID]
@@ -2237,6 +2483,17 @@ func (s *session) endRecv(f *proto.Frame) {
 	}
 	s.recvMu.Unlock()
 
+	if rf.shareID != "" {
+		if !s.verifyShareRecv(rf, f) {
+			return
+		}
+		if err := os.Rename(rf.writePath(), rf.path); err != nil {
+			s.hub.notify(s.fp, Msg{ID: rf.event.ID, Dir: "in", Kind: "file", Name: rf.name, Path: rf.path, Size: rf.size, Failed: true})
+			s.hub.notice(fmt.Sprintf("保存分享文件「%s」失败：%v（可重新下载）", rf.name, err))
+			return
+		}
+	}
+
 	// 文件夹内的单个文件不单独产生聊天消息，但在文件边界无条件推进
 	// 一次文件夹进度——大量小文件在 300ms 内传完时，只有靠文件边界
 	// 才能看到持续进度。
@@ -2247,7 +2504,10 @@ func (s *session) endRecv(f *proto.Frame) {
 		return
 	}
 	s.hub.store.DropXfer(rf.event.ID) // 单个文件收完：任务完成
-	m := Msg{ID: rf.event.ID, Dir: "in", Kind: "file", Name: rf.name, Path: rf.path, Size: rf.got, At: time.Now().Format(time.RFC3339)}
+	if rf.shareID != "" {
+		s.hub.store.SetShareDone(rf.shareID, s.fp, rf.path)
+	}
+	m := Msg{ID: rf.event.ID, Dir: "in", Kind: "file", Name: rf.name, Path: rf.path, Size: rf.got, ShareID: rf.shareID, At: time.Now().Format(time.RFC3339)}
 	s.hub.store.AppendMsg(s.fp, m)
 	if s.hub.OnMsg != nil {
 		s.hub.OnMsg(MsgEvent{FP: s.fp, Msg: m})
@@ -2258,6 +2518,44 @@ func (s *session) endRecv(f *proto.Frame) {
 	if s.hub.OnProgress != nil {
 		s.hub.OnProgress(p)
 	}
+}
+
+// verifyShareRecv 校验一个分享下载的文件：收满声明的字节数，最终 sha256
+// 与发送方在 file-end 上声明的一致（校验对象是 .part 的完整内容，续传的
+// 前缀也算在内）。校验失败：删除 .part、占位气泡标失败并提示用户——
+// 绝不把半成品当成功；文件夹里的文件把整个文件夹标记为失败，由
+// folder/end 统一不按成功处理。
+func (s *session) verifyShareRecv(rf *recvFile, f *proto.Frame) bool {
+	why := ""
+	switch {
+	case rf.got != rf.size:
+		why = fmt.Sprintf("大小不符：声明 %d 字节，实收 %d", rf.size, rf.got)
+	case f.Hash == "":
+		why = "发送方未提供校验和"
+	default:
+		if got := hashFile(rf.writePath()); got != f.Hash {
+			why = "内容校验和不符"
+		}
+	}
+	if why == "" {
+		return true
+	}
+	_ = os.Remove(rf.writePath())
+	if rf.folderID != "" {
+		s.recvMu.Lock()
+		if rd := s.recvDirs[rf.folderID]; rd != nil {
+			rd.failed = true
+		}
+		s.recvMu.Unlock()
+		s.hub.notice(fmt.Sprintf("分享文件夹里的「%s」未通过校验（%s），已丢弃；可重新下载整个分享", rf.name, why))
+		return false
+	}
+	s.hub.notify(s.fp, Msg{ID: rf.event.ID, Dir: "in", Kind: "file", Name: rf.name, Path: rf.path, Size: rf.size, Failed: true})
+	if s.hub.OnProgress != nil {
+		s.hub.OnProgress(Progress{FP: s.fp, ID: rf.event.ID, Name: rf.name, Total: rf.size, Dir: "in", Done: true})
+	}
+	s.hub.notice(fmt.Sprintf("分享文件「%s」未通过校验（%s），已丢弃半成品；可重新下载", rf.name, why))
+	return false
 }
 
 // cleanupRecv 连接断开时只关闭句柄，**保留半成品文件**：下次传输同一文件
