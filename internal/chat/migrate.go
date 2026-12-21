@@ -23,7 +23,7 @@ import (
 )
 
 // schemaVersion 是当前代码理解的数据库结构版本。
-const schemaVersion = 2
+const schemaVersion = 3
 
 // migration 是一步结构迁移：把库从 from 版本升到 to 版本。
 type migration struct {
@@ -35,6 +35,7 @@ type migration struct {
 // migrations 按目标版本索引（migrations[n] 把库从 n-1 升到 n）。
 var migrations = map[int]migration{
 	2: {from: 1, to: 2, run: migrateV1ToV2},
+	3: {from: 2, to: 3, run: migrateV2ToV3},
 }
 
 // migrateSchema 把数据库升到 schemaVersion。ownerFP 是本机指纹：v1 旧库里
@@ -309,6 +310,43 @@ func migrateV1ToV2(tx *sql.Tx, ownerFP string) error {
 	if _, err := tx.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_conv_sender_msg
 		ON messages(conv_id, sender_fp, msg_id) WHERE msg_id <> ''`); err != nil {
 		return fmt.Errorf("建消息唯一索引失败: %w", err)
+	}
+	return nil
+}
+
+// migrateV2ToV3 是 v2 → v3：按需分享（阶段 5）的持久表。v2 预留的
+// share_keys / share_marks 与 messages.share_id / transfers.share_id、route
+// 等列继续沿用；本步只补上承载分享本身与接收端下载状态的两张表：
+//
+//   - shares：发送者视角的分享 manifest（本地源路径只存这里，不上线）；
+//   - share_downloads：接收者视角的分享卡状态机（"" 未下载 / active 用户已
+//     启动 / done 已完成），驱动「下载 / 继续下载 / 已下载」的展示，
+//     并保证重启后只续传用户启动过的下载。
+func migrateV2ToV3(tx *sql.Tx, ownerFP string) error {
+	for _, ddl := range []string{
+		`CREATE TABLE IF NOT EXISTS shares (
+		  id TEXT NOT NULL PRIMARY KEY,
+		  peer TEXT NOT NULL,
+		  kind TEXT NOT NULL,
+		  name TEXT NOT NULL,
+		  path TEXT NOT NULL,
+		  mode TEXT NOT NULL,
+		  size INTEGER NOT NULL DEFAULT 0,
+		  created_at TEXT NOT NULL
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_shares_peer ON shares(peer)`,
+		`CREATE TABLE IF NOT EXISTS share_downloads (
+		  share_id TEXT NOT NULL,
+		  peer TEXT NOT NULL,
+		  state TEXT NOT NULL DEFAULT '',
+		  path TEXT NOT NULL DEFAULT '',
+		  updated_at TEXT NOT NULL,
+		  PRIMARY KEY (share_id, peer)
+		)`,
+	} {
+		if _, err := tx.Exec(ddl); err != nil {
+			return fmt.Errorf("建表失败: %w\nSQL: %s", err, ddl)
+		}
 	}
 	return nil
 }

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"strconv"
 	"strings"
 	"time"
@@ -22,6 +23,11 @@ func (a *application) modals(c *ui.Context) {
 	// goroutine 永久阻塞在 channel 上（否则整个应用起不来）。
 	if !a.showPort && a.portCh != nil {
 		a.answerPort(0)
+	}
+	// 「标记失败仍要继续吗」被关掉：按「不继续」回话（最安全的默认），
+	// 不让分享 goroutine 永久阻塞。
+	if !a.showMarkAsk && a.markAskCh != nil {
+		a.answerMarkAsk(false)
 	}
 
 	// 添加好友
@@ -231,6 +237,85 @@ func (a *application) modals(c *ui.Context) {
 		})
 	})
 
+	// 按需分享：复制 / 原地链接每次必选——没有默认、没有记忆，关掉弹窗
+	// 就是取消本次分享；两种模式的代价与风险各自写明在按钮上（阶段 5 的
+	// 核心要求：发送方每次显式选择，且每次都要看到风险提示）。
+	a.animatedModal(c, "modal-share", &a.showShare, func() {
+		ui.Text(c, "分享方式").FontSize(17).FontWeight(600)
+		// 本批待分享清单（少量直接列，多了滚动）。
+		if n := len(a.shareItems); n > 0 {
+			listH := float32(n)*26 + 8
+			if listH > 140 {
+				listH = 140
+			}
+			ui.Scroll(c.Key("share-items")).Width(360).Height(listH).Children(func() {
+				ui.Column(c).Grow(1).Gap(2).Children(func() {
+					for i, item := range a.shareItems {
+						item := item
+						kind := "文件"
+						icon := iconClip
+						if item.isDir {
+							kind, icon = "文件夹", iconFolder
+						}
+						ui.Row(c.Key(fmt.Sprintf("share-item-%d", i))).Gap(8).AlignItems(ui.Center).Padding(3, 2).Children(func() {
+							ui.Icon(c, icon).Size(14, 14).TextColor(p.muted)
+							ui.Text(c, item.name).FontSize(13).Grow(1).Shrink(1).MinWidth(0).SingleLine()
+							ui.Text(c, kind).FontSize(11).TextColor(p.faint).SingleLine()
+						})
+					}
+				})
+			})
+		}
+		ui.Text(c, "对方点「下载」后才开始传输：分享卡先到，内容按需再传；方式每次分享都需重新选择。").
+			FontSize(11.5).TextColor(p.muted)
+		hasDir := false
+		for _, item := range a.shareItems {
+			if item.isDir {
+				hasDir = true
+			}
+		}
+		copyLines := []string{
+			"先把内容完整复制一份快照再分享，多占一份磁盘空间；",
+			"之后原件随便移动、修改或删除，都不影响这次分享。",
+		}
+		linkLines := []string{
+			"不复制、直接以原路径分享：分享期间你必须保持在线；",
+			"移动、修改或删除原件会让分享失效；对方下载到的就是",
+			"下载那一刻的内容。",
+		}
+		if hasDir {
+			linkLines = append(linkLines, "文件夹会在资源管理器里打上分享标记，取消分享时自动恢复。")
+		}
+		ui.Column(c).Gap(8).Padding(4, 0).Children(func() {
+			if a.shareModeButton(c.Key("share-copy"), iconCopy, "复制分享", copyLines, p).Clicked() {
+				a.startShare(a.shareFP, a.shareItems, chat.ShareModeCopy)
+			}
+			if a.shareModeButton(c.Key("share-link"), iconLink, "原地链接分享", linkLines, p).Clicked() {
+				a.startShare(a.shareFP, a.shareItems, chat.ShareModeLink)
+			}
+		})
+	})
+
+	// 原地链接文件夹标记失败：绝不静默降级——弹「仍要继续吗」征得明确
+	// 同意，用户取消就跳过这一项（接收 goroutine 在 channel 上等选择）。
+	a.animatedModal(c, "modal-mark-ask", &a.showMarkAsk, func() {
+		ui.Text(c, "标记分享文件夹失败").FontSize(17).FontWeight(600)
+		ui.Column(c).Gap(8).Padding(10, 0).Children(func() {
+			ui.Textf(c, "「%s」无法在资源管理器里打上分享标记：%s", a.markAskName, a.markAskErr)
+			ui.Text(c, "应用内的「直链共享中」徽章不受影响，仍是可靠标识；但资源管理器里看不出这个文件夹正在被分享。").
+				FontSize(11.5).TextColor(p.muted)
+			ui.Text(c, "仍要按原地链接分享这个文件夹吗？").FontWeight(600)
+			ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
+				if ui.Button(c.Key("markask-cancel"), "取消这项").Clicked() {
+					a.answerMarkAsk(false)
+				}
+				if ui.PrimaryButton(c.Key("markask-cont"), "仍要继续").Clicked() {
+					a.answerMarkAsk(true)
+				}
+			})
+		})
+	})
+
 	// 新建群聊
 	a.animatedModal(c, "modal-create-group", &a.showCreateGroup, func() {
 		ui.Text(c, "新建群聊").FontSize(17).FontWeight(600)
@@ -390,6 +475,29 @@ func (a *application) modals(c *ui.Context) {
 			ui.Textf(c, "群 ID %s", g.ID).FontSize(11).TextColor(p.faint)
 		})
 	})
+}
+
+// shareModeButton 是分享方式弹窗里的模式选择卡片：图标 + 标题 + 逐行说明
+// （代价与风险提示），整卡可点。悬停浮出软底色，与 pillButton 同一动效语汇。
+func (a *application) shareModeButton(c *ui.Context, icon *ui.SVG, title string, lines []string, p palette) ui.Element {
+	b := ui.ButtonBase(c).FillWidth().Padding(10, 12).Gap(10).AlignItems(ui.Start).Radius(10).
+		Label(title).TextColor(p.text)
+	bg := ui.Transparent
+	if b.Hovered() {
+		bg = p.hover
+	}
+	b.Background(b.AnimateColor("bg", bg, tabAnim))
+	b.BorderWidth(1).BorderColor(p.hairline)
+	b.Children(func() {
+		ui.Icon(c, icon).Size(20, 20).TextColor(p.accent).Padding(2, 0, 0, 0)
+		ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(3).Children(func() {
+			ui.Text(c, title).FontSize(14).FontWeight(600)
+			for _, ln := range lines {
+				ui.Text(c, ln).FontSize(11.5).TextColor(p.muted)
+			}
+		})
+	})
+	return b
 }
 
 // scanTab 是添加好友弹窗的扫码页。

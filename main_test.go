@@ -75,7 +75,7 @@ func TestContactsLoadedAtStartup(t *testing.T) {
 }
 
 // TestFileRowReveal 文件消息旁应有「打开所在文件夹」按钮（收发双方都有），
-// 且输入区有发送文件夹入口。
+// 且输入区有分享文件夹入口。
 func TestFileRowReveal(t *testing.T) {
 	dir := t.TempDir()
 	hub, err := chat.NewHub(dir)
@@ -90,7 +90,7 @@ func TestFileRowReveal(t *testing.T) {
 		{Msg: chat.Msg{Dir: "out", Kind: "file", Name: "原稿.pdf", Path: `C:\docs\原稿.pdf`, Size: 456, At: time.Now().Format(time.RFC3339)}, id: 2},
 	}
 	tt := ui.NewTester(a.view, 800, 600)
-	for _, want := range []string{"报表.xlsx", "原稿.pdf", "打开所在文件夹", "发送文件夹"} {
+	for _, want := range []string{"报表.xlsx", "原稿.pdf", "打开所在文件夹", "分享文件夹"} {
 		if !tt.HasText(want) {
 			t.Errorf("缺少文本/标签 %q，实际 %q", want, tt.Texts())
 		}

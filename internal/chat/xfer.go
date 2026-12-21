@@ -22,15 +22,24 @@ import (
 
 // Xfer 是一条未完成的传输任务。
 type Xfer struct {
-	ID   string `json:"id"`   // 传输 ID（文件夹为 FolderID，单个文件为文件 ID）
-	Dir  string `json:"dir"`  // "in" 本机在收 / "out" 本机在发
-	Kind string `json:"kind"` // "file" / "folder"
-	Peer string `json:"peer"` // 对端指纹
-	Name string `json:"name"` // 文件夹名 / 文件名（展示用）
-	Path string `json:"path"` // out: 本地源路径；in: 落盘路径（文件夹为根目录）
-	Size int64  `json:"size"` // 总字节数
-	At   string `json:"at"`   // RFC3339，创建时间（用于过期清理）
+	ID    string `json:"id"`    // 传输 ID（文件夹为 FolderID，单个文件为文件 ID）
+	Dir   string `json:"dir"`   // "in" 本机在收 / "out" 本机在发
+	Kind  string `json:"kind"`  // "file" / "folder"
+	Peer  string `json:"peer"`  // 对端指纹
+	Name  string `json:"name"`  // 文件夹名 / 文件名（展示用）
+	Path  string `json:"path"`  // out: 本地源路径；in: 落盘路径（文件夹为根目录）
+	Size  int64  `json:"size"`  // 总字节数
+	At    string `json:"at"`    // RFC3339，创建时间（用于过期清理）
+	Route string `json:"route"` // "" 普通传输 / "share" 分享驱动的传输（transfers.route，v2 预留列）
+	// ShareID 非空表示这条任务属于哪个分享（transfers.share_id，v2 预留列）。
+	// 分享驱动的任务据此与本机分享下载状态机对账；普通传输为空。
+	ShareID string `json:"shareId,omitempty"`
 }
+
+// RouteShare 标记一条任务由分享下载驱动：不参与握手后的自动续传交换
+// （announceXfers 不报、handleXfer 不续）——分享下载只在接收方点击
+// 「下载 / 继续下载」、显式发出 share-request 后才开始。
+const RouteShare = "share"
 
 // xferTTL 是任务表的保留时长：超过这么久还没完成的（对端可能早就不在了）
 // 在启动时清掉，避免任务表和半成品无限堆积。
@@ -38,7 +47,7 @@ const xferTTL = 7 * 24 * time.Hour
 
 // Xfers 返回全部未完成任务。
 func (s *Store) Xfers() []Xfer {
-	rows, err := s.db.Query(`SELECT id, dir, kind, peer, name, path, size, at FROM transfers`)
+	rows, err := s.db.Query(`SELECT id, dir, kind, peer, name, path, size, at, route, share_id FROM transfers`)
 	if err != nil {
 		log.Printf("读取传输任务失败: %v", err)
 		return nil
@@ -47,7 +56,7 @@ func (s *Store) Xfers() []Xfer {
 	var out []Xfer
 	for rows.Next() {
 		var t Xfer
-		if err := rows.Scan(&t.ID, &t.Dir, &t.Kind, &t.Peer, &t.Name, &t.Path, &t.Size, &t.At); err != nil {
+		if err := rows.Scan(&t.ID, &t.Dir, &t.Kind, &t.Peer, &t.Name, &t.Path, &t.Size, &t.At, &t.Route, &t.ShareID); err != nil {
 			continue
 		}
 		out = append(out, t)
@@ -61,8 +70,8 @@ func (s *Store) XferByID(id string) (Xfer, bool) {
 		return Xfer{}, false
 	}
 	var t Xfer
-	err := s.db.QueryRow(`SELECT id, dir, kind, peer, name, path, size, at FROM transfers WHERE id = ?`, id).
-		Scan(&t.ID, &t.Dir, &t.Kind, &t.Peer, &t.Name, &t.Path, &t.Size, &t.At)
+	err := s.db.QueryRow(`SELECT id, dir, kind, peer, name, path, size, at, route, share_id FROM transfers WHERE id = ?`, id).
+		Scan(&t.ID, &t.Dir, &t.Kind, &t.Peer, &t.Name, &t.Path, &t.Size, &t.At, &t.Route, &t.ShareID)
 	if err != nil {
 		return Xfer{}, false
 	}
@@ -79,8 +88,8 @@ func (s *Store) SaveXfer(t Xfer) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_, err := s.db.Exec(`INSERT INTO transfers(id, dir, kind, peer, name, path, size, at)
-		VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+	_, err := s.db.Exec(`INSERT INTO transfers(id, dir, kind, peer, name, path, size, at, route, share_id)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			dir = excluded.dir,
 			kind = excluded.kind,
@@ -88,8 +97,10 @@ func (s *Store) SaveXfer(t Xfer) {
 			name = excluded.name,
 			path = excluded.path,
 			size = excluded.size,
-			at = excluded.at`,
-		t.ID, t.Dir, t.Kind, t.Peer, t.Name, t.Path, t.Size, t.At)
+			at = excluded.at,
+			route = excluded.route,
+			share_id = excluded.share_id`,
+		t.ID, t.Dir, t.Kind, t.Peer, t.Name, t.Path, t.Size, t.At, t.Route, t.ShareID)
 	if err != nil {
 		log.Printf("保存传输任务失败: %v", err)
 	}
@@ -108,8 +119,11 @@ func (s *Store) DropXfer(id string) {
 }
 
 // XferIDs 返回某个方向、某个对端的未完成任务 ID（握手后发给对方）。
+// 分享驱动的任务（route=share）不在此列：自动续传只服务普通传输，分享下载
+// 只能由接收方点击「下载 / 继续下载」显式发起——重启后不自动开始用户
+// 未启动过的分享下载（阶段 5 的硬性要求）。
 func (s *Store) XferIDs(dir, peer string) []string {
-	rows, err := s.db.Query(`SELECT id FROM transfers WHERE dir = ? AND peer = ? ORDER BY id`, dir, peer)
+	rows, err := s.db.Query(`SELECT id FROM transfers WHERE dir = ? AND peer = ? AND route = '' ORDER BY id`, dir, peer)
 	if err != nil {
 		log.Printf("读取传输任务 ID 失败: %v", err)
 		return nil
@@ -151,6 +165,10 @@ func (s *session) handleXfer(f *proto.Frame) {
 	var todo []Xfer
 	for _, t := range s.hub.store.Xfers() {
 		if t.Dir != "out" || t.Peer != s.fp {
+			continue
+		}
+		if t.Route == RouteShare {
+			// 分享驱动的发送任务由接收方的 share-request 驱动，不走自动续传。
 			continue
 		}
 		if have[t.ID] {
@@ -205,9 +223,9 @@ func (h *Hub) resumeTransfer(t Xfer) error {
 	h.notice(fmt.Sprintf("继续发送「%s」（上次中断）", t.Name))
 	switch {
 	case t.Kind == "folder" && st.IsDir():
-		return h.sendFolderRun(s, t.Peer, t.Path, t.Name, t.ID)
+		return h.sendFolderRun(s, t.Peer, t.Path, t.Name, t.ID, "")
 	case t.Kind == "file" && st.Mode().IsRegular():
-		return h.sendPathRun(s, t.Peer, t.Path, t.Name, st, t.ID)
+		return h.sendPathRun(s, t.Peer, t.Path, t.Name, st, t.ID, "")
 	}
 	h.store.DropXfer(t.ID)
 	return errors.New("源文件类型已变化")

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"image"
 	_ "image/jpeg"
@@ -205,7 +206,8 @@ func (a *application) scanQR() {
 	}()
 }
 
-// sendFile 弹出文件选择框（可多选），把选中的文件依次发给当前联系人。
+// sendFile 弹出文件选择框（可多选），选中的文件进入分享流程：
+// 每次分享都必须在弹窗里显式选择复制/原地链接。
 func (a *application) sendFile() {
 	if a.current == "" || a.hub == nil {
 		return
@@ -214,7 +216,7 @@ func (a *application) sendFile() {
 	go func() {
 		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
 			Parent:   a.win,
-			Title:    "选择要发送的文件",
+			Title:    "选择要分享的文件",
 			Multiple: true,
 			Filters: []mygo.FileFilter{
 				{Name: "所有文件", Extensions: []string{"*"}},
@@ -223,11 +225,11 @@ func (a *application) sendFile() {
 		if err != nil || len(paths) == 0 {
 			return
 		}
-		a.sendPaths(fp, paths)
+		a.openSharePicker(fp, paths)
 	}()
 }
 
-// sendFolder 弹出文件夹选择框，按原目录结构发送整个文件夹。
+// sendFolder 弹出文件夹选择框，按原目录结构分享整个文件夹。
 func (a *application) sendFolder() {
 	if a.current == "" || a.hub == nil {
 		return
@@ -236,13 +238,13 @@ func (a *application) sendFolder() {
 	go func() {
 		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
 			Parent:    a.win,
-			Title:     "选择要发送的文件夹",
+			Title:     "选择要分享的文件夹",
 			Directory: true,
 		})
 		if err != nil || len(paths) == 0 {
 			return
 		}
-		a.sendPaths(fp, paths)
+		a.openSharePicker(fp, paths)
 	}()
 }
 
@@ -260,25 +262,137 @@ func (a *application) sendDropped(paths []string) {
 		return
 	}
 	fp := a.current
-	go func() { a.sendPaths(fp, paths) }()
+	go func() { a.openSharePicker(fp, paths) }()
 }
 
-// sendPaths 依次发送多个路径：文件直接发，文件夹按原目录结构发。
-func (a *application) sendPaths(fp string, paths []string) {
+// sharePickItem 是分享弹窗里的一项待分享文件/文件夹。
+type sharePickItem struct {
+	path  string
+	name  string
+	isDir bool
+}
+
+// openSharePicker 对待分享的路径做一次 stat（后台，不阻塞帧循环），然后打开
+// 分享方式弹窗：复制/原地链接每次必选，没有默认与记忆。读不到的路径直接
+// 略过（真正分享时 os.Stat 还会再拦一次）。
+func (a *application) openSharePicker(fp string, paths []string) {
+	var items []sharePickItem
 	for _, p := range paths {
-		if st, err := os.Stat(p); err == nil && st.IsDir() {
-			// 发送中会出现占位气泡（气泡本身是进度条），无需 toast 打扰。
-			if err := a.hub.SendFolder(fp, p); err != nil {
-				a.update(func() { a.toast = err.Error() })
-				return
-			}
+		st, err := os.Stat(p)
+		if err != nil {
 			continue
 		}
-		if err := a.hub.SendFile(fp, p); err != nil {
+		items = append(items, sharePickItem{path: p, name: filepath.Base(strings.TrimRight(p, `/\`)), isDir: st.IsDir()})
+	}
+	if len(items) == 0 {
+		a.update(func() { a.toast = "选中的文件都读不到，没有可分享的内容" })
+		return
+	}
+	a.update(func() {
+		a.shareFP = fp
+		a.shareItems = items
+		a.showShare = true
+	})
+}
+
+// startShare 用户在分享弹窗里选定模式后启动本批分享。点击时固定下批次与
+// 会话对象并清空弹窗状态——分享在 goroutine 里逐项进行，之后打开的会话、
+// 再发起的新批次都不受影响。
+func (a *application) startShare(fp string, items []sharePickItem, mode string) {
+	a.showShare = false
+	a.shareItems = nil
+	a.shareFP = ""
+	if len(items) == 0 || fp == "" {
+		return
+	}
+	go a.runShareBatch(fp, items, mode)
+}
+
+// runShareBatch 逐项创建分享。原地链接文件夹标记失败不静默：逐个弹「仍要
+// 继续吗」征得明确同意，用户取消就跳过这一项（绝不默认继续）。失败原因
+// 在全部结束后汇总提示，中途不打断批次。
+func (a *application) runShareBatch(fp string, items []sharePickItem, mode string) {
+	var errs []string
+	for _, item := range items {
+		sh, err := a.hub.CreateShare(fp, item.path, mode, false)
+		if err != nil {
+			var markErr *chat.ShareMarkError
+			if errors.As(err, &markErr) {
+				if a.askShareMarkContinue(item.name, markErr.Err) {
+					sh, err = a.hub.CreateShare(fp, item.path, mode, true)
+				} else {
+					continue // 用户选择不继续：跳过这一项，不算失败
+				}
+			}
+		}
+		if err != nil {
+			errs = append(errs, fmt.Sprintf("%s：%v", item.name, err))
+			continue
+		}
+		_ = sh
+	}
+	a.update(func() {
+		a.refreshShareCaches()
+		switch {
+		case len(errs) == 0:
+		case len(errs) == 1:
+			a.toast = "分享失败——" + errs[0]
+		default:
+			a.toast = fmt.Sprintf("%d 项分享失败，例如：%s", len(errs), errs[0])
+		}
+	})
+}
+
+// askShareMarkContinue 阻塞询问「标记失败仍要继续吗」（与同名冲突同一模式：
+// markAskMu 串行化询问，goroutine 在 channel 上等选择）。返回 true=用户明确
+// 选择继续；取消、关掉弹窗、超时都按不继续处理（最安全的默认）。
+func (a *application) askShareMarkContinue(name string, markErr error) bool {
+	a.markAskMu.Lock()
+	defer a.markAskMu.Unlock()
+	ch := make(chan bool, 1)
+	a.update(func() {
+		a.markAskName = name
+		a.markAskErr = markErr.Error()
+		a.markAskCh = ch
+		a.showMarkAsk = true
+	})
+	select {
+	case cont := <-ch:
+		return cont
+	case <-time.After(4 * time.Minute):
+		// 用户没理（或把弹窗关了）：按不继续处理，跳过这一项。
+		a.update(func() { a.answerMarkAsk(false) })
+		return false
+	}
+}
+
+// requestShare 接收方点「下载 / 继续下载」：把请求交给枢纽，错误原样提示。
+func (a *application) requestShare(fp, shareID string) {
+	if a.hub == nil {
+		return
+	}
+	go func() {
+		if err := a.hub.RequestShare(fp, shareID); err != nil {
 			a.update(func() { a.toast = err.Error() })
 			return
 		}
+		a.update(func() { a.refreshShareCaches() })
+	}()
+}
+
+// cancelShare 发送方点「取消分享」：删除快照/恢复标记并通知对方；已完成的
+// 下载不受影响。
+func (a *application) cancelShare(shareID string) {
+	if a.hub == nil {
+		return
 	}
+	go func() {
+		if err := a.hub.CancelShare(shareID); err != nil {
+			a.update(func() { a.toast = err.Error() })
+			return
+		}
+		a.update(func() { a.refreshShareCaches() })
+	}()
 }
 
 // revealPath 在系统的资源管理器中定位文件（收到的文件或发出文件的原路径）。
