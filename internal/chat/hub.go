@@ -927,8 +927,8 @@ func (h *Hub) tryReconnect() {
 // SendText 发送文本消息并记录。消息带 ID，对方查看会话后回执，本机把
 // 对应记录标成已读（气泡上的单对钩变双对钩）。
 // 对方不在线时：若手头有它的中继收件地址与加密材料，消息经 ECIES 信封密封后
-// 投进它的中继邮箱（中继只见密文）；否则报「对方不在线」。私聊中继是可选项，
-// 在线时永远优先直连。
+// 投进它的中继邮箱（中继只见密文）；否则报「没有对方的中继收件地址或加密材料」
+// （未部署中继时的按设计落点）。私聊中继是可选项，在线时永远优先直连。
 func (h *Hub) SendText(fp, text string) (Msg, error) {
 	text = strings.TrimSpace(text)
 	if text == "" {
@@ -1853,12 +1853,17 @@ func (s *session) handleFrame(frame *proto.Frame) {
 		s.hub.recvGroupState(s.fp, frame)
 	case proto.TypeRename:
 		// 对端改了设备名：更新本机记录（保留备注），刷新界面。
+		// Addr 是自动重连唯一依赖的持久化状态，而 SaveContact 是整行
+		// UPSERT（空值也覆盖）——改名若不带原地址，一次就把它抹空，
+		// 之后重启双方谁也拨不出谁（issue #33）；AddedAt 同理保留。
 		if frame.Name != "" && frame.Name != s.name {
 			s.name = frame.Name
 			c := Contact{FP: s.fp, Name: frame.Name}
 			for _, old := range s.hub.store.ListContacts() {
 				if old.FP == s.fp {
 					c.Alias = old.Alias
+					c.Addr = old.Addr
+					c.AddedAt = old.AddedAt
 					break
 				}
 			}
