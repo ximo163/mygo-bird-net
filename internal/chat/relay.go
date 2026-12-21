@@ -225,10 +225,14 @@ func (s *Store) HasMsg(fp, msgID string) bool {
 
 const relayDialTimeout = 8 * time.Second
 
-// relayPollInterval / relayOutboxTick 可在测试里替换缩短。
+// relayPollInterval / relayOutboxTick / relayBackoffMin / relayBackoffMax 可在
+// 测试里替换缩短（同 diskFree / keyExchangeTimeout 先例）。轮询循环启动时读取，
+// 测试必须在 ConfigureRelay / NewHub 触发 startRelayLoops 之前替换。
 var (
 	relayPollInterval = 5 * time.Second
 	relayOutboxTick   = 2 * time.Second
+	relayBackoffMin   = time.Second
+	relayBackoffMax   = 30 * time.Second
 )
 
 // ConfigureRelay 配置本机的中继（用户已粘贴/扫码 URL+pin 并确认——客户端层
@@ -476,7 +480,7 @@ func (h *Hub) relayOutboxLoop(stop chan struct{}) {
 // 断线/错误按指数退避重连，成功一轮即归零。
 func (h *Hub) relayPollLoop(stop chan struct{}) {
 	defer h.relayWG.Done()
-	backoff := relayclient.NewBackoff(time.Second, 30*time.Second)
+	backoff := relayclient.NewBackoff(relayBackoffMin, relayBackoffMax)
 	wait := func(d time.Duration) bool {
 		t := time.NewTimer(d)
 		defer t.Stop()

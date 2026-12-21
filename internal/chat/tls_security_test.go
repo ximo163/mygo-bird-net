@@ -39,7 +39,9 @@ func TestInboundRejectsForgedHelloFingerprint(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	// 关闭时限按负载留余量：CPU 饥饿下入站 goroutine 被调度到本身是秒级，
+	// 这个 deadline 只兜「没断」不卡速度。
+	_ = conn.SetReadDeadline(time.Now().Add(15 * time.Second))
 	if _, err := proto.Read(bufio.NewReader(conn)); err == nil {
 		t.Fatal("伪造 hello.FP 的连接应被关闭")
 	}
@@ -120,7 +122,7 @@ func TestOutboundRejectsForgedHelloFingerprint(t *testing.T) {
 		if yes {
 			t.Fatal("拒绝伪造身份后不应进入应用层密钥协商")
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(waitQuick):
 		t.Fatal("rogue 端收尾超时")
 	}
 	for _, ct := range alice.Store().ListContacts() {
@@ -155,7 +157,8 @@ func TestInboundRejectsUnsupportedProtocol(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	// bye 到达时限按负载留余量（同上行证书绑定测试）。
+	_ = conn.SetReadDeadline(time.Now().Add(15 * time.Second))
 	f, err := proto.Read(bufio.NewReader(conn))
 	var bye Bye
 	decodeErr := json.Unmarshal(f.Bye, &bye)
@@ -176,7 +179,7 @@ func TestInboundRejectsClientWithoutCertificate(t *testing.T) {
 	}
 	defer raw.Close()
 	conn := tls.Client(raw, &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12}) //nolint:gosec // negative test
-	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+	_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
 	if err := conn.Handshake(); err != nil {
 		return
 	}

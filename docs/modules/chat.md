@@ -83,6 +83,8 @@ hello 互认之后、业务帧启动之前，会话必须完成 X25519 密钥协
 
 `prepareSend` 是两种发送共用的预检：收到 `probe`（对端已有同名）时比对 sha256——整文件一致就发 `file-skip` 复用；续传模式下前缀一致则发 `file-resume(offset)` 从断点补；都不一致则从头发。`reject` 直接返回错误，整包收手。
 
+**应答分发（awaitReply / dispatchReply）**：发送方写请求后调 `awaitReply(id)` 等应答，readLoop 读到的 `file-reply`/`folder-reply` 由 `dispatchReply` 按 ID 分发。「写请求」与「注册等待 channel」之间存在窗口，CPU 饥饿下对端应答可能先于注册到达——`dispatchReply` 找不到等待者时**缓冲进 `earlyReplies` 而不是丢弃**（上限 128 条防垃圾泛洪），`awaitReply` 注册时先取缓冲。丢弃早到应答曾让发送方挂到 awaitReply 超时（issue #17 根因）。
+
 **占位消息（传输中气泡）**：发送方 `SendFolder` / `sendPath` 与接收方 `handleFolder(begin)` / `beginRecv`（单独文件）都会先回调 `OnMsg` 一条 `Pending=true` 的占位消息（仅 UI，不落盘），完成时按同一 ID 回调正式消息（接收方 `AppendMsg` 落盘），失败则回调 `Failed=true`（不落盘）并结束进度。界面层按消息 ID 原位替换，气泡即进度条；连接断开时 `cleanupRecv` 把没走完的占位标成失败。
 
 进度回调 `OnProgress(dir, name, sent, total)` 发送方/接收方都有：块级事件按整个传输共享节流 300ms（文件夹里大量小文件若按单文件节流，整个传输一个事件都发不出来），且**每个文件边界无条件推进一次**（次数受文件数限制）；传输开始先发一条初始事件。复用与续传跳过的字节也计入，进度能走到 100%。

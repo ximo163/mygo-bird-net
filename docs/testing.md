@@ -17,6 +17,7 @@
 | `TestFolderResumeAfterRestart` | 接收方重启后自动续传：任务表交换 → 沿用原 ID 认领原目录、已收完文件跳过、不另存带时间戳副本、双方任务清空 |
 | `TestFileResumeAfterRestart` | 单文件重启后续传：认领原半成品（不另存 ` (1)`）、对端没列出的陈旧任务被清掉不重发 |
 | `TestFolderResumeAfterInterrupt` | 真实链路中断线（接收方中途「关机」）→ 重连后不调用发送接口即自动续传完整，200 个文件内容逐个校验 |
+| `TestReplyBeforeWaiterNotLost` | 应答先于等待者注册到达时不丢失：`dispatchReply` 缓冲、`awaitReply` 先取（issue #17 根因守卫：丢答复会让发送方挂到 awaitReply 超时） |
 | `TestResumeWrongPrefixFallsBackToFull` | 同名同长度但内容不同：前缀 hash 校验失败 → 全量覆盖为标准内容 |
 | `TestOverwriteReusesIdenticalFile` | 选覆盖且内容相同：直接复用原文件（mtime 不变），不另存 |
 | `TestAskNewSuffixKeepsOriginal` | 选新尾缀：原文件不动，另存新文件 |
@@ -42,6 +43,8 @@
 | 协议拒绝 | `TestInboundRejectsUnsupportedProtocol`：旧版本/套件收到带原因的 `bye` |
 
 测试辅助：`newTestHub(t)` 在临时目录建自动同意的 Hub；`waitFor` 轮询条件。
+
+**等待时限分三档**（`waitQuick` 30s / `waitXfer` 60s / `waitResume` 120s，定义在 `hub_test.go`）：空载下这些条件毫秒到秒级就满足，时限的唯一职责是兜死锁、不是卡负载——CI 里测试与打包并发，CPU 饥饿会把毫秒级往返拉成秒级（空载 ~8s 的整包实测在高负载下跑过 316s），所以一律按「负载下也有余量」给足。等待「确实进入某状态」一律用 `waitFor` 轮询真条件，不用固定 `time.Sleep` 赌调度（赌输了是偶发超时）。中继端到端测试用 `fastRelayTicks(t)` 把轮询/投递/退避间隔缩到毫秒级：送达路径上固定间隔占主导，不缩短的话留给负载抖动的余量全被间隔吃掉。
 
 ## 应用层信封线上集成测试（internal/chat/envelope_wire_test.go）
 

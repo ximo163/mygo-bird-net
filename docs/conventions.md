@@ -84,5 +84,7 @@ Hub 的四个回调（`OnPairRequest` / `OnConnState` / `OnMsg` / `OnProgress`�
 - **后台进程清理**（开发冒烟测试）：Git Bash 后台启动的进程在命令结束会被终止——启动/检查/清理必须在同一条命令内完成
 - **传输 ID 是续传的锚点**：续传必须沿用上次的 `FolderID` / 文件 `ID`（`sendFolderRun` / `sendPathRun` 的参数），接收方靠它认领原落盘目录、发送方靠它和对端任务表对账；续传里再 `newID()` 会被当成一次新发送（另存副本、进度全丢）
 - **readLoop 里的续传要另起 goroutine**：`handleXfer` 跑在读循环上，续传内部的 `awaitReply` 需要读循环继续收帧，同步执行会死锁
+- **应答先于等待者到达时不得丢弃**：发送方写请求与注册等待 channel 是两步，中间窗口里对端应答可能先到（CPU 饥饿下窗口会被拉长到必然命中）。`dispatchReply` 找不到等待者必须缓冲进 `earlyReplies` 而不是丢弃，`awaitReply` 注册时先取缓冲——丢弃会让发送方挂到超时（issue #17 根因：高负载下续传/发送偶发 5 分钟级挂起）。任何新增「写请求-等应答」协议交互都走同一条路径，不要自写注册逻辑
+- **测试时限只兜死锁不卡负载**：CI 里测试与打包并发，CPU 饥饿会把毫秒级往返拉成秒级（空载 8s 的包实测跑过 316s）。等待条件用 `waitFor` 并给足余量（`waitQuick`/`waitXfer`/`waitResume` 三档），不要写秒级小字面量；等待「确实进入某状态」用 `waitFor` 轮询真条件，不要用固定 `time.Sleep` 赌调度
 - **文件名兜底逻辑只有一处口径**：空名 / `.` / `..` 才回退兜底名，点开头的隐藏名（`.cargo`、`.gitignore`）一律原样保留。目前实现在 `chat.safeFileName`，`Store.UniquePath` / `UniqueFolderPath` 复用它——**不要在新代码里另写 `strings.HasPrefix(name, ".")` 判断**（曾经 `safeFileName` 修好了、两个 Unique* 漏改，导致第二次发送 `.cargo` 变成「文件夹」）。改这类逻辑后全仓 grep 兜底字面量（「文件夹」/「未命名文件」）确认无遗漏。
 - **引号**：代码/配置里只用 ASCII 直引号
