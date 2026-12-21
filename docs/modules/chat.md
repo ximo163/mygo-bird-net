@@ -10,7 +10,7 @@ BirdNet 的业务核心：`Hub` 管连接与会话，`Store` 管持久化。本�
 |---|---|
 | `NewHub(dataDir, windowsDownloads...)` | 加载/生成身份（internal/identity）、打开 Store；Windows 可传 exe 同级 `downloads/` 作为独立下载目录；启动时清理历史遗留的自连联系人（FP==自己） |
 | `Fingerprint()` / `Name()` | 本机指纹 / 当前设备名 |
-| `SetName(name)` | 改设备名，持久化到身份文件，并向所有在线好友广播 `rename` 帧（对端只更新 Name，不动 Alias 备注，也绝不抹掉可重连地址 `addr`——它是自动重连唯一依赖的持久化状态） |
+| `SetName(name)` | 改设备名，持久化到身份文件，并向所有在线好友广播 `rename` 帧（对端只更新 Name，不动 Alias 备注、可重连地址 `addr` 与加好友时间 `addedAt`——`addr` 是自动重连唯一依赖的持久化状态） |
 
 ### 监听与拨号
 
@@ -62,6 +62,7 @@ hello 互认之后、业务帧启动之前，会话必须完成 X25519 密钥协
 
 - 握手 hello 交换 `Port`（监听端口）；保存联系人时用「对端 IP + 该端口」得到可重连 `ip:port`，老版本对端退回只存 IP / 拨号地址
 - `StartAutoReconnect(interval)` / `StopAutoReconnect()`：后台定时（默认 4s）对离线联系人用保存地址重新拨号，已是好友自动同意、无弹窗
+- 重连重新保存联系人（入站自动同意走 `Respond`、出站拨号走 `connect`）时，已是好友的记录从旧记录带回 `AddedAt`（加好友时间）——`SaveContact` 是整行 UPSERT、空值也覆盖，不带回原值，老好友每次重连都会把加好友时间改写成本次连接时间（issue #37，与 rename 帧的保留字段面同族）
 - 同一指纹并发只跑一个重连；等待同意 8s 超时；后台重连不占用 `CancelConnect` 的目标，且传 `expectFP` 做指纹钉扎
 - **同一保存地址出现新身份即停连**：重连撞上指纹不匹配（`identity.ErrFingerprintMismatch`，`errors.Is` 识别）时把联系人记入 `staleIdentity`，提示一次重新确认并停止后续拨号——不静默重试、不静默信任；`registerSession` 在该指纹的会话重新建立时清除标记（对方携同一身份回来或重新配对成功后恢复自动重连）
 - 应用层在端口协商（`startListening`）成功后才调用 `StartAutoReconnect`，确保握手 `hello.Port` 是实际端口

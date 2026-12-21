@@ -536,10 +536,15 @@ func (h *Hub) Respond(id string, allow bool) error {
 	if host, _, err := net.SplitHostPort(req.tls.RemoteAddr().String()); err == nil {
 		c.Addr = peerAddr(host, req.hello.Port)
 	}
+	// 已是好友的重连：Name/Alias/AddedAt 都从旧记录带回——SaveContact 是
+	// 整行 UPSERT（空值也覆盖），AddedAt 不带回会被填成本次连接时间，
+	// 加好友时间就此重置（issue #37，rename 帧处理同族）；Addr 用上面
+	// 现算的新地址，比旧值可靠。
 	for _, old := range h.store.ListContacts() {
 		if old.FP == c.FP {
 			c.Name = old.Name
 			c.Alias = old.Alias
+			c.AddedAt = old.AddedAt
 			break
 		}
 	}
@@ -697,12 +702,15 @@ func (h *Hub) connect(addr string, expectFP string, consentTimeout time.Duration
 			c.Addr = addr // 老版本对端没报端口，保留拨号时的完整地址
 		}
 	}
-	// 已有联系人则只更新地址。
+	// 已有联系人则只更新地址；Name/Alias/AddedAt 从旧记录带回——SaveContact
+	// 是整行 UPSERT（空值也覆盖），AddedAt 不带回会被填成本次连接时间
+	// （issue #37，rename 帧处理同族）。
 	found := false
 	for _, old := range h.store.ListContacts() {
 		if old.FP == peerFP {
 			c.Name = old.Name
 			c.Alias = old.Alias
+			c.AddedAt = old.AddedAt
 			found = true
 		}
 	}
