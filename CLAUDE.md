@@ -108,5 +108,7 @@ suite 挂进 implement 的 verify。
 | 取舍、已知限制 | `docs/roadmap.md` |
 
 风格：写给会用命令行但不读代码的人——先给结论和命令，再给解释；描述现状不写
-计划。本地预览/自验：`pip install -r requirements.txt && python -m mkdocs build
---strict`（agent 容器没有这套装配，跑不了就人工核对 nav 与链接）。
+计划。**agent 容器有 mkdocs 装配**（编排器基础镜像自带，PR #27 的任务实测
+`mkdocs build --strict` 2.8s 成功，2026-12-21 核实）——文档任务收尾前真跑一遍
+`python -m mkdocs build --strict`（或 `mkdocs build --strict`），零 ERROR 零
+nav 警告才算做完；本地无 requirements.txt 依赖时退回人工核对 nav 与链接。
