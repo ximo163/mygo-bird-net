@@ -81,7 +81,7 @@ Windows 由 `data_dir.go` 的 `dataDir()` 通过 `os.Executable()` 获取 exe �
 | `group_keys` | epoch 群密钥：`group_id` + `epoch` 主键；旧世代保留到中继 TTL（7 天）供迟到消息解密，过期启动时清理 |
 | `crypto_replay` | 群序号状态：`conv_id` + `sender_fp` 主键，`max_seq` 为每个发送者已见的最大群序号（发送侧是本机的持久序号计数器） |
 | `envelope_dedup` | 已受理信封的摘要（`digest` 主键 + `seen_at`）：中继 at-least-once 重投的第一道去重，按 TTL 清理 |
-| `share_keys` | 分享密钥（v1 建表），尚未启用 |
+| `share_keys` | 分享密钥（由 v1→v2 迁移建出，v2 起存在），尚未启用 |
 | `share_marks` | 原地链接的文件夹标记账本（阶段 5 起读写）：`path` 主键、打标记前 `desktop.ini` 的原始内容、原始属性、引用计数——`chat.Store` 用它实现 `sharemark.Journal`（见 [internal/sharemark](modules/sharemark.md)） |
 | `shares` | 发送者的分享 manifest（v3 新增）：`id` 主键（= 分享卡消息 ID）、`peer`、`kind`（file/folder）、`name`、`path`（发送者本地源或快照路径，**只存本地、不上线**）、`mode`（copy/link）、`size`、`created_at`；`idx_shares_peer` 按对端查 |
 | `share_downloads` | 接收者的分享下载状态机（v3 新增）：`(share_id, peer)` 主键、`state`（空 = 未下载 / active = 用户已启动 / done = 验收完成 / canceled = 发送方取消）、`path`（done 后的落盘位置）、`updated_at` |

@@ -15,7 +15,7 @@
 | `Mark(dir, j, iconPath)` | 打一次标记。已有账（目录已在分享中）→ 只引用计数 +1，不动文件；首次 → 读现有 `desktop.ini` 的内容与属性存账 → `iconPath == ""`（非 Windows 平台）只记账即返回 → 否则补写 `IconResource` 行并设属性、通知 shell。**写标记失败即回滚**：删账 + 尽力把文件恢复原状，错误原样返回 |
 | `Unmark(dir, j)` | 取消一次引用：`refs > 1` 只减一；归零时恢复——账里 `original` 非 nil 写回原内容与属性，为 nil（`desktop.ini` 是 BirdNet 创建的）删除该文件（用户后来自己删过也算恢复完成）；最后删账 + 通知 shell。**没有账时报错**——重复取消/账本丢失是状态不一致，不能静默吞掉 |
 | `Journal`（接口） | `LoadMark(path) (original, attrs, refs, ok)` / `SaveMark(path, original, attrs, refs)` / `DropMark(path)`。`original == nil` 表示「BirdNet 动手前没有这个文件」；`refs` 是同一目录被几个分享同时引用的计数 |
-| `chat.Store` 实现 | `share_marks` 表：`path` 主键 + `original` BLOB + `attrs` + `refs`——表由 v1 基线建出，阶段 5 起真正读写 |
+| `chat.Store` 实现 | `share_marks` 表：`path` 主键 + `original` BLOB + `attrs` + `refs`——表由 v1→v2 迁移建出（v2 起存在），阶段 5 起真正读写 |
 
 标记是 **cosmetic**——只帮用户识别，不参与任何访问控制（分享的授权在 [share.go](share.md) 的请求核验里）。失败也不得静默：`Mark` 的错误返回给 `CreateShare` 包成 `*ShareMarkError`，界面弹「仍要继续吗」、用户明确同意后带 `allowMarkFail=true` 重试——这是唯一允许的「失败后继续」路径。
 

@@ -102,7 +102,7 @@ mygo-bird-net/
     ├── cryptoenvelope/      # 应用层密文信封：envelope.go（协商/签名/ECIES）+ session.go（会话密钥与密封）+ group.go（群 epoch 密钥信封）
     ├── relay/               # 密文中继服务：TLS 服务 + 邮箱/能力认证 + 密文队列（TTL/配额/限流）+ 信封白名单
     ├── relayclient/         # 中继客户端：pin 钉扎、注册/认证、提交/轮询/ACK、断线退避
-    ├── sharemark/            # 分享文件夹标记：journal 账本 + desktop.ini 合并 + 引用计数（原地链接）
+    ├── sharemark/           # 分享文件夹标记：journal 账本 + desktop.ini 合并 + 引用计数（原地链接）
     └── chat/
         ├── hub.go           # Hub 核心：监听/拨号/同意/会话/收发
         ├── store.go         # Store：SQLite 单库（联系人/消息/设置/传输状态/中继两表/分享两表）+ 收件目录
