@@ -136,6 +136,10 @@ stages:
     method: squash
     allowed_paths: ["*.go", "*_test.go", "docs/", "*.md", "plans/", "requirements.txt", "mkdocs.yml"]
     exclude_from_limits: ["*_test.go", "docs/", "*.md", "plans/"]
-    max_changed_lines: 2000
-    max_changed_files: 30
+    # 上限（所有者 2026-12-21 定值：行数 10000 / 文件 100——本仓的阶段单是
+    # 整子系统级（阶段 3 实测 3941 行 / 32 文件，后续群聊/分享只会更大），
+    # 原先 2000/30 把每张阶段单都顶到人工位，自动合并形同虚设）。
+    # 只算实现代码：测试、文档不推计数（exclude_from_limits）。
+    max_changed_lines: 10000
+    max_changed_files: 100
     require_distinct_reviewer: false   # 单实现阶段自审后自动合并；review 阶段已过模型门
