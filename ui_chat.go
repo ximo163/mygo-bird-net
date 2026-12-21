@@ -64,7 +64,13 @@ func (a *application) chatPane(c *ui.Context, p palette) {
 			})
 			if isGroup {
 				if iconButton(c.Key("group-menu"), iconMore, 17, p.muted, "群管理").Clicked() {
-					a.renameTitle = ""
+					if g, ok := a.currentGroup(); ok {
+						a.renameTitle = g.Title // 预填当前群名，改名从现状改起
+					} else {
+						a.renameTitle = ""
+					}
+					// 打开时刷新一次成员缓存（一次性动作查询，视图帧内不查库）。
+					a.refreshGroupRead()
 					a.showGroupManage = true
 				}
 			} else if iconButton(c.Key("peer-menu"), iconMore, 17, p.muted, "联系人选项").Clicked() {

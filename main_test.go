@@ -2,11 +2,14 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
 
 	"birdnet/internal/chat"
+	"birdnet/internal/identity"
+	"birdnet/internal/proto"
 
 	"github.com/egoist/mygo/ui"
 )
@@ -457,4 +460,313 @@ func TestFolderPendingBubble(t *testing.T) {
 	if !tt.HasText("发送失败") {
 		t.Errorf("失败后应显示「发送失败」，实际 %q", tt.Texts())
 	}
+}
+
+// ---- 群聊弹窗 ----
+
+// fpN 造一个测试用联系人指纹（64 位十六进制，真实指纹格式）。
+func fpN(n byte) string {
+	return strings.Repeat(string(rune('a'+n%6)), 2) + strings.Repeat(string(rune('0'+n%10)), 62)
+}
+
+// seedGroup 在 hub 的库里直接落一个群（不经过网络分发），供弹窗渲染测试用。
+func seedGroup(t *testing.T, hub *chat.Hub, title, creator string, ownerless bool, members ...proto.GroupMember) chat.GroupInfo {
+	t.Helper()
+	id := "g:fedcba9876543210fedcba9876543210fedcba9876543210"
+	meta := chat.GroupMeta{ID: id, Title: title, Creator: creator, Ownerless: ownerless, Revision: 1, Epoch: 1}
+	key := make([]byte, 32)
+	if err := hub.Store().CreateGroup(meta, members, key); err != nil {
+		t.Fatalf("CreateGroup: %v", err)
+	}
+	return chat.GroupInfo{ID: id, Title: title, Creator: creator, Ownerless: ownerless, Members: len(members)}
+}
+
+// seedInvitable 让联系人 fp 满足 CanInvite：写入已验签 bundle
+// （用一份真实身份生成合法的签名 bundle）。
+func seedInvitable(t *testing.T, hub *chat.Hub, fp string) {
+	t.Helper()
+	peer, err := identity.Load(t.TempDir())
+	if err != nil {
+		t.Fatalf("identity.Load: %v", err)
+	}
+	bundle, err := json.Marshal(peer.SignedBundle())
+	if err != nil {
+		t.Fatalf("marshal bundle: %v", err)
+	}
+	hub.Store().SaveRelayPeerCrypto(fp, peer.PublicKey(), "dev-"+fp[:4], bundle)
+	if !hub.CanInvite(fp) {
+		t.Fatalf("CanInvite 应为 true（fp %s）", fp)
+	}
+}
+
+// TestCreateGroupModalRender 建群弹窗：群名输入、成员勾选列表；无加密材料的
+// 联系人不可勾选（标注「需先直连配对」），可邀请的能勾选写进 groupSel。
+func TestCreateGroupModalRender(t *testing.T) {
+	dir := t.TempDir()
+	hub, err := chat.NewHub(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(hub.Close)
+	fpA := fpN(1)
+	fpB := fpN(2)
+	if err := hub.Store().SaveContact(chat.Contact{FP: fpA, Name: "可邀请的甲"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := hub.Store().SaveContact(chat.Contact{FP: fpB, Name: "没配对的乙"}); err != nil {
+		t.Fatal(err)
+	}
+	seedInvitable(t, hub, fpA)
+
+	a := &application{hub: hub, isMobile: false}
+	a.refreshContacts()
+	a.groupTitle = ""
+	a.groupSel = map[string]bool{}
+	a.showCreateGroup = true
+	tt := ui.NewTester(a.view, 800, 600)
+	for _, want := range []string{"新建群聊", "群名称", "可邀请的甲", "没配对的乙", "需先直连配对", "创建群聊"} {
+		if !tt.HasText(want) {
+			t.Errorf("建群弹窗缺少 %q，实际 %q", want, tt.Texts())
+		}
+	}
+	// 勾上可邀请的甲：groupSel 应被写回。
+	if err := tt.Click("可邀请的甲"); err != nil {
+		t.Fatalf("点击成员勾选失败: %v", err)
+	}
+	tt.Frame()
+	if !a.groupSel[fpA] {
+		t.Errorf("勾选后 groupSel 应含 %s，实际 %v", fpA, a.groupSel)
+	}
+	// 再点取消勾选。
+	if err := tt.Click("可邀请的甲"); err != nil {
+		t.Fatalf("再次点击成员勾选失败: %v", err)
+	}
+	tt.Frame()
+	if a.groupSel[fpA] {
+		t.Error("取消勾选后 groupSel 不应再选中甲")
+	}
+}
+
+// TestCreateGroupModalAction 点「创建群聊」真正把群建出来（goroutine 里的
+// hub.CreateGroup 不依赖 a.update 回写）；没勾选成员时点创建不落群
+// （hub 校验「至少邀请一名成员」）。
+func TestCreateGroupModalAction(t *testing.T) {
+	dir := t.TempDir()
+	hub, err := chat.NewHub(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(hub.Close)
+	fpA := fpN(1)
+	if err := hub.Store().SaveContact(chat.Contact{FP: fpA, Name: "甲"}); err != nil {
+		t.Fatal(err)
+	}
+	seedInvitable(t, hub, fpA)
+
+	a := &application{hub: hub, isMobile: false}
+	a.refreshContacts()
+	a.groupTitle = "周末爬山"
+	a.groupSel = map[string]bool{}
+	a.showCreateGroup = true
+	tt := ui.NewTester(a.view, 800, 600)
+
+	// 不选成员直接创建：群列表应保持为空。
+	if err := tt.Click("创建群聊"); err != nil {
+		t.Fatalf("点击创建失败: %v", err)
+	}
+	tt.Frame()
+	time.Sleep(200 * time.Millisecond)
+	if n := len(hub.Groups()); n != 0 {
+		t.Fatalf("未选成员不应建群，实际 %d 个群", n)
+	}
+
+	// 勾选甲后再创建：库里应出现一个群，甲在册。
+	if err := tt.Click("甲"); err != nil {
+		t.Fatalf("勾选甲失败: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("创建群聊"); err != nil {
+		t.Fatalf("点击创建失败: %v", err)
+	}
+	tt.Frame()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && len(hub.Groups()) == 0 {
+		time.Sleep(20 * time.Millisecond)
+	}
+	groups := hub.Groups()
+	if len(groups) != 1 {
+		t.Fatalf("应建出 1 个群，实际 %d", len(groups))
+	}
+	if groups[0].Title != "周末爬山" {
+		t.Errorf("群名应为「周末爬山」，实际 %q", groups[0].Title)
+	}
+	if !hub.Store().IsGroupMember(groups[0].ID, fpA) {
+		t.Error("甲应是群的在册成员")
+	}
+}
+
+// TestGroupManageModalCreator 创建者视角的群管理弹窗：成员列表、邀请/移除、
+// 改名都可用；点击后真实改动落地（成员入册/退册、群名变更）；创建者退出后
+// 群转 ownerless，管理区消失并显示暂停提示。
+func TestGroupManageModalCreator(t *testing.T) {
+	dir := t.TempDir()
+	hub, err := chat.NewHub(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(hub.Close)
+	me := hub.Fingerprint()
+	fpB := fpN(2)
+	fpC := fpN(3)
+	for fp, name := range map[string]string{fpB: "成员乙", fpC: "候选丙"} {
+		if err := hub.Store().SaveContact(chat.Contact{FP: fp, Name: name}); err != nil {
+			t.Fatal(err)
+		}
+		seedInvitable(t, hub, fp)
+	}
+	g := seedGroup(t, hub, "项目组", me, false,
+		proto.GroupMember{FP: me, Name: hub.Name(), Role: "creator", State: "member"},
+		proto.GroupMember{FP: fpB, Name: "成员乙", Role: "member", State: "member"},
+	)
+
+	a := &application{hub: hub, isMobile: false}
+	a.refreshContacts()
+	a.refreshGroups()
+	a.openChat(g.ID)
+	a.renameTitle = g.Title
+	a.showGroupManage = true
+	tt := ui.NewTester(a.view, 800, 600)
+	for _, want := range []string{"项目组", "成员乙", "创建者", "我", "邀请新成员", "候选丙", "群名称", "退出群聊"} {
+		if !tt.HasText(want) {
+			t.Errorf("群管理弹窗缺少 %q，实际 %q", want, tt.Texts())
+		}
+	}
+
+	// 邀请候选丙入群：成员快照里应出现在册记录。
+	if err := tt.Click("邀请"); err != nil {
+		t.Fatalf("点击邀请失败: %v", err)
+	}
+	tt.Frame()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && !hub.Store().IsGroupMember(g.ID, fpC) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !hub.Store().IsGroupMember(g.ID, fpC) {
+		t.Fatal("点邀请后候选丙应入册")
+	}
+
+	// 移除成员乙：不再是 state=member。
+	a.refreshGroupRead()
+	tt.Frame()
+	if err := tt.Click("移除 成员乙"); err != nil {
+		t.Fatalf("点击移除失败: %v", err)
+	}
+	tt.Frame()
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && hub.Store().IsGroupMember(g.ID, fpB) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if hub.Store().IsGroupMember(g.ID, fpB) {
+		t.Error("点移除后成员乙不应再在册")
+	}
+
+	// 改名：群名应更新。
+	a.renameTitle = "周五项目组"
+	tt.Frame()
+	if err := tt.Click("改名"); err != nil {
+		t.Fatalf("点击改名失败: %v", err)
+	}
+	tt.Frame()
+	deadline = time.Now().Add(2 * time.Second)
+	for {
+		meta, _ := hub.GroupMeta(g.ID)
+		if meta.Title == "周五项目组" || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if meta, _ := hub.GroupMeta(g.ID); meta.Title != "周五项目组" {
+		t.Errorf("群名应为「周五项目组」，实际 %q", meta.Title)
+	}
+
+	// 创建者退出：群不解散，转 ownerless；管理操作（邀请/改名）随之消失，
+	// 显示管理暂停提示。
+	if err := tt.Click("退出群聊"); err != nil {
+		t.Fatalf("点击退出失败: %v", err)
+	}
+	tt.Frame()
+	deadline = time.Now().Add(2 * time.Second)
+	for {
+		meta, _ := hub.GroupMeta(g.ID)
+		if meta.Ownerless || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	meta, _ := hub.GroupMeta(g.ID)
+	if !meta.Ownerless {
+		t.Error("创建者退出后群应转 ownerless")
+	}
+	if m, ok := hub.Store().GroupMember(g.ID, me); !ok || m.State != "left" {
+		t.Errorf("创建者成员记录应为 left，实际 %+v ok=%v", m, ok)
+	}
+	// ownerless 渲染：a.groups 尚未刷新（a.update 在 headless 下是空操作），
+	// 手动模拟 OnGroupEvent 的刷新后重开弹窗验证提示文案。
+	a.refreshGroups()
+	a.showGroupManage = true
+	tt2 := ui.NewTester(a.view, 800, 600)
+	if !tt2.HasText("创建者已退出") {
+		t.Errorf("ownerless 弹窗应显示管理暂停提示，实际 %q", tt2.Texts())
+	}
+	if tt2.HasText("邀请新成员") {
+		t.Error("ownerless 后不应再显示邀请区")
+	}
+}
+
+// TestGroupManageModalMemberView 普通成员视角：只读成员列表 + 退出，无邀请/
+// 移除/改名入口；退出后自己的记录变 left。
+func TestGroupManageModalMemberView(t *testing.T) {
+	dir := t.TempDir()
+	hub, err := chat.NewHub(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(hub.Close)
+	me := hub.Fingerprint()
+	creatorFP := fpN(4)
+	g := seedGroup(t, hub, "羽毛球群", creatorFP, false,
+		proto.GroupMember{FP: creatorFP, Name: "群主丁", Role: "creator", State: "member"},
+		proto.GroupMember{FP: me, Name: hub.Name(), Role: "member", State: "member"},
+	)
+
+	a := &application{hub: hub, isMobile: false}
+	a.refreshContacts()
+	a.refreshGroups()
+	a.openChat(g.ID)
+	a.renameTitle = g.Title
+	a.showGroupManage = true
+	tt := ui.NewTester(a.view, 800, 600)
+	for _, want := range []string{"羽毛球群", "群主丁", "创建者", "只有创建者可以管理成员与群名", "退出群聊"} {
+		if !tt.HasText(want) {
+			t.Errorf("成员视角弹窗缺少 %q，实际 %q", want, tt.Texts())
+		}
+	}
+	for _, absent := range []string{"邀请新成员", "改名", "移除 群主丁"} {
+		if tt.HasText(absent) {
+			t.Errorf("成员视角不应出现 %q，实际 %q", absent, tt.Texts())
+		}
+	}
+	if err := tt.Click("退出群聊"); err != nil {
+		t.Fatalf("点击退出失败: %v", err)
+	}
+	tt.Frame()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if m, ok := hub.Store().GroupMember(g.ID, me); ok && m.State == "left" {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	m, ok := hub.Store().GroupMember(g.ID, me)
+	t.Errorf("成员退出后记录应为 left，实际 %+v ok=%v", m, ok)
 }
