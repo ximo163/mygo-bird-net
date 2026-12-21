@@ -25,6 +25,14 @@ agent 会一直错下去。**AGENTS.md 是本仓对一切 AI 助手的强制约�
 动手前按 AGENTS.md 规则一读 `docs/` 对应分册（任务类型→必读分册的对照表在
 AGENTS.md）；架构总览与线程模型见 `docs/architecture.md`。
 
+**UI 参照项目**：本应用的 UI 就是参照官方示例 **mygo-music**（调色板系统、
+SVG 网格图标、组件动画、隐藏标题栏自绘顶栏、布局结构；README「UI 标准遵循
+官方 mygo-music 示例实践」即指此）。流水线任务容器里它经编排器
+`reference_repos` 自动落在 **`/work/refs/mygo-music/`**（只读、不进提交）——
+写 UI/动画/组件前先看它怎么做的，照它的形状写；结构问题参照它的仓库布局
+（薄 main.go + internal/app 单包 + 领域包）。详见 AGENTS.md 规则一的
+「UI 参照项目」节。
+
 ## 怎么编译和测试
 
     go build ./...            # 纯 Go 无 cgo，Linux 容器可编译（接线时已验证）
@@ -100,5 +108,7 @@ suite 挂进 implement 的 verify。
 | 取舍、已知限制 | `docs/roadmap.md` |
 
 风格：写给会用命令行但不读代码的人——先给结论和命令，再给解释；描述现状不写
-计划。本地预览/自验：`pip install -r requirements.txt && python -m mkdocs build
---strict`（agent 容器没有这套装配，跑不了就人工核对 nav 与链接）。
+计划。**agent 容器有 mkdocs 装配**（编排器基础镜像自带，PR #27 的任务实测
+`mkdocs build --strict` 2.8s 成功，2026-12-21 核实）——文档任务收尾前真跑一遍
+`python -m mkdocs build --strict`（或 `mkdocs build --strict`），零 ERROR 零
+nav 警告才算做完；本地无 requirements.txt 依赖时退回人工核对 nav 与链接。

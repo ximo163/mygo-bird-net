@@ -32,6 +32,12 @@
 2. 文档与代码冲突时，以**代码现状 + 文档中的踩坑结论**为准，并在交付时指出该冲突。
 3. 不要凭通用经验臆测项目行为（尤其是 immediate-mode UI、线程模型、传输协议细节）。
 
+**UI 参照项目（mygo-music）**：本应用的 UI 就是参照官方示例 [mygo-music](https://github.com/egoist/mygo-music) 做的——调色板系统、SVG 网格图标、组件动画（悬停/按压/入场）、隐藏标题栏自绘顶栏、布局结构全部以它为先例（README「UI 标准遵循官方 mygo-music 示例实践」即指此）。
+
+- 流水线任务环境里它经编排器 `reference_repos` 自动落在 **`/work/refs/mygo-music/`**（只读，永远不进提交）：写 UI/动画/组件前先看它怎么做的，照它的形状写；结构重组参照它的仓库布局（薄 main.go + internal/app 单包 + 领域包）。
+- 本地开发环境没有该目录时，克隆一份参考：`git clone https://github.com/egoist/mygo-music`。
+- 它是**资料来源，不是改动范围**：不要照它的结构评判本仓的既有代码，也不要在它的语境里写本仓的改动。它的 AGENTS.md 里「测试纪律」（什么值得测/不值得测、`ui.NewTester` 用法、`-count=5` 防抖）对本仓同样适用，值得照读。
+
 ---
 
 ## 规则二：功能变更必须同步更新文档

@@ -11,6 +11,13 @@ version: 1
 resources:
   memory_mb: 16384
 
+# 参考仓：mygo-music（BirdNet 的 UI 即参照它做——调色板/图标/组件动画/布局先例，
+# README「UI 标准遵循官方 mygo-music 示例实践」的出处）。任务容器把它克隆到
+# /work/refs/mygo-music/（只读、不进提交）；agent 提示词自动带 Reference
+# repositories 节。克隆失败不挡任务（历史记一行）。
+reference_repos:
+  - repo: egoist/mygo-music
+
 base: master
 
 # 私有仓（所有者 2026-11-30 定规：私有仓一律不依赖 GitHub CI）：开 PR 的阶段
