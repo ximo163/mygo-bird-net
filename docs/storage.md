@@ -63,17 +63,17 @@ Windows 由 `data_dir.go` 的 `dataDir()` 通过 `os.Executable()` 获取 exe �
 
 ### 表
 
-当前 schema 版本为 **v2**（`meta.schema_version`；v1 是引导基线，迁移机制见下一节）。
+当前 schema 版本为 **v3**（`meta.schema_version`；v1 是引导基线，迁移机制见下一节）。
 
 | 表 | 内容 |
 |---|---|
 | `meta` | `legacy_migrated` / `schema_version` 标记 |
 | `contacts` | 联系人（`fp` 主键；`alias` 备注与 `name` 设备名独立字段）。v2 起兼存中继材料：公钥 `pubkey` / `device_id` / 签名 `bundle` / `bundle_verified`（离线 ECIES 密封目标，直连配对时验签缓存）+ 对端中继地址 `relay_url` / `relay_pin` / `relay_handle` / `relay_cap`（relay-info 帧同步） |
-| `conversations` | 会话：`id`（**单聊 = 对端指纹，群聊 = `g:` 前缀群 ID**）、`kind`（`direct` / `group`）、`title`；v2 起群会话含 `creator` / `ownerless` / `revision` / `epoch`（群状态序号与密钥世代，`relay_handle` 为阶段 5 预留） |
-| `messages` | 消息：`seq` 自增主键、`conv_id`、`msg_id`、`dir`、`kind`、`text/name/path/size`、`at`、`read/pending/failed`；v2 起 `sender_fp` / `sender_device_id`（群消息归属，单聊也记录）、`group_epoch`（消息所属密钥世代）、`env_digest`（信封去重摘要），`share_id` / `xfer_id` 为阶段 5 预留 |
+| `conversations` | 会话：`id`（**单聊 = 对端指纹，群聊 = `g:` 前缀群 ID**）、`kind`（`direct` / `group`）、`title`；v2 起群会话含 `creator` / `ownerless` / `revision` / `epoch`（群状态序号与密钥世代；同批的 `relay_handle` 列尚未启用） |
+| `messages` | 消息：`seq` 自增主键、`conv_id`、`msg_id`、`dir`、`kind`、`text/name/path/size`、`at`、`read/pending/failed`；v2 起 `sender_fp` / `sender_device_id`（群消息归属，单聊也记录）、`group_epoch`（消息所属密钥世代）、`env_digest`（信封去重摘要）；阶段 5（按需分享）起写入 `share_id`（分享卡 `kind=share` 消息的分享 ID，与普通文件消息的区分键），`xfer_id` 列尚未启用 |
 | `conv_state` | 每会话的 `unread`、`last_read_seq`、`pinned` |
 | `settings` | 单行（`id=1`）：`conflict_policy` / `listen_port` |
-| `transfers` | 未完成的传输任务（断点续传锚点）；v2 起的 `conv_id` / `recipient` / `share_id` / `route` / `resume_state` 是阶段 5 预留列，当前不写入 |
+| `transfers` | 未完成的传输任务（断点续传锚点）；v2 起的 `conv_id` / `recipient` / `resume_state` 列尚未启用；阶段 5 起 `share_id` / `route` 活跃写入——分享驱动的任务带 `route=share`，续传对账列表（`XferIDs`）把它们排除，用户没点过的下载绝不自动开始 |
 | `relay_config` | 本机中继配置单行（`id=1`）：URL / pin / 邮箱 `handle` / `secret` / `capability`——**凭证只存本机**，中继只存它们的哈希 |
 | `relay_outbox` | 待投递的离线信封：`peer` / `msg_id` / `envelope`（已密封信封 BLOB）/ 退避状态；`UNIQUE(peer, msg_id)` 入队幂等 |
 | `conversation_members` | 群成员快照：`conv_id` + `fp` 主键，`role`（creator/member）/ `state`（member/left）/ `device_id` / `name` / 中继地址列 / `joined_rev` / `last_read_seq` |
@@ -81,21 +81,25 @@ Windows 由 `data_dir.go` 的 `dataDir()` 通过 `os.Executable()` 获取 exe �
 | `group_keys` | epoch 群密钥：`group_id` + `epoch` 主键；旧世代保留到中继 TTL（7 天）供迟到消息解密，过期启动时清理 |
 | `crypto_replay` | 群序号状态：`conv_id` + `sender_fp` 主键，`max_seq` 为每个发送者已见的最大群序号（发送侧是本机的持久序号计数器） |
 | `envelope_dedup` | 已受理信封的摘要（`digest` 主键 + `seen_at`）：中继 at-least-once 重投的第一道去重，按 TTL 清理 |
-| `share_keys` / `share_marks` | **预留**（阶段 5）：分享密钥 / 原地链接标记，当前不写入 |
+| `share_keys` | 分享密钥（v1 建表），尚未启用 |
+| `share_marks` | 原地链接的文件夹标记账本（阶段 5 起读写）：`path` 主键、打标记前 `desktop.ini` 的原始内容、原始属性、引用计数——`chat.Store` 用它实现 `sharemark.Journal`（见 [internal/sharemark](modules/sharemark.md)） |
+| `shares` | 发送者的分享 manifest（v3 新增）：`id` 主键（= 分享卡消息 ID）、`peer`、`kind`（file/folder）、`name`、`path`（发送者本地源或快照路径，**只存本地、不上线**）、`mode`（copy/link）、`size`、`created_at`；`idx_shares_peer` 按对端查 |
+| `share_downloads` | 接收者的分享下载状态机（v3 新增）：`(share_id, peer)` 主键、`state`（空 = 未下载 / active = 用户已启动 / done = 验收完成 / canceled = 发送方取消）、`path`（done 后的落盘位置）、`updated_at` |
 | `files` / `transfer_pieces` | **预留**（BT 分片阶段）：文件元数据 / per-peer 分片状态，当前不写入 |
 
 阶段 3 的临时表 `relay_peers` 已在 v1→v2 迁移中并入 `contacts` 正式列并删除：孤儿指纹（曾直连配对但不是好友）先补成联系人行再合并材料，不静默丢失。`relay_outbox` 里存的是**已密封的信封 BLOB**（不是明文）——即使离线消息在队列里等待投递，本机数据库里也只有密文 + 明文在 `messages` 表的本机发件记录（与在线消息同等处理）。
 
-索引：`(conv_id, seq DESC)` 让 `History` 的分页变成 `WHERE conv_id=? ORDER BY seq DESC LIMIT ?`，只取需要的行，不再读整个历史文件；`(conv_id, msg_id)` 支撑已读回执的 `UPDATE ... WHERE msg_id IN (...)`；v2 起还有**部分唯一索引** `idx_messages_conv_sender_msg ON messages(conv_id, sender_fp, msg_id) WHERE msg_id <> ''`——同一条消息无论被中继重复投递还是直连+中继双路到达，数据库层面只落一次（幂等兜底）。
+索引：`(conv_id, seq DESC)` 让 `History` 的分页变成 `WHERE conv_id=? ORDER BY seq DESC LIMIT ?`，只取需要的行，不再读整个历史文件；`(conv_id, msg_id)` 支撑已读回执的 `UPDATE ... WHERE msg_id IN (...)`；v2 起还有**部分唯一索引** `idx_messages_conv_sender_msg ON messages(conv_id, sender_fp, msg_id) WHERE msg_id <> ''`——同一条消息无论被中继重复投递还是直连+中继双路到达，数据库层面只落一次（幂等兜底）；v3 起还有 `idx_shares_peer`（按对端列分享 manifest，界面渲染发出的分享卡用）。
 
 ### schema 迁移 runner（migrate.go）
 
-`dbSchema` 是 v1 引导基线：新装机器先建出这一套，再由 `migrateSchema(ownerFP)` 逐级升到当前版本（`schemaVersion`，当前 2）；已有机器按 `meta.schema_version` 找到起点。启动顺序：`initSchema` → `importLegacy`（旧 JSON 一次性导入）→ `migrateSchema` → `pruneExpiredXfers` / `pruneExpiredCrypto`。
+`dbSchema` 是 v1 引导基线：新装机器先建出这一套，再由 `migrateSchema(ownerFP)` 逐级升到当前版本（`schemaVersion`，当前 3）；已有机器按 `meta.schema_version` 找到起点。启动顺序：`initSchema` → `importLegacy`（旧 JSON 一次性导入）→ `migrateSchema` → `pruneExpiredXfers` / `pruneExpiredCrypto`。
 
 - **每步一个事务**：失败整体回滚并把错误冒泡成启动错误（界面层渲染 startupErr），绝不带病运行
 - **迁移前备份**：对「之前版本的程序写过的」库（有 schema_version 标记，或无标记但 `userDataPresent`——有联系人/消息/会话/传输/待投递、配过中继、动过设置、或带阶段 3 的 relay_peers 表），先 `VACUUM INTO` 在 `BirdNetData/backups/` 下生成完整备份（`birdnet-v<N>-<时间戳>.db`，WAL 内容一并打包的紧凑单文件）；全新安装的引导基线没有可失去的状态，不备份。**备份绝不写系统 Temp**（AGENTS.md 规则四）
 - **版本过新即拒绝启动**：库的 schema_version 比程序支持的高时明确报错「请升级 BirdNet 后再启动」，不瞎猜结构
 - **v1 → v2 内容**：群聊/分享需要的列（messages 发送者归属与世代、contacts 中继材料、conversations 群状态、conversation_members 快照字段）一次到位；relay_peers 合并删除；旧消息按方向回填 `sender_fp`（收到 = 对端指纹，发出 = 本机 `ownerFP`——所以 `NewStore` 需要本机指纹参数）；去重后建 `(conv_id, sender_fp, msg_id)` 部分唯一索引
+- **v2 → v3 内容**：按需分享（阶段 5）落地——建 `shares`（发送者 manifest）与 `share_downloads`（接收者下载状态机）两表 + `idx_shares_peer` 索引。无数据回填、无表删除；v2 建出的 `share_marks` 表与 `messages.share_id` / `transfers.share_id` / `transfers.route` 列由分享机制开始真正读写
 - **过期密码材料清理**（`pruneExpiredCrypto`，启动时跑，失败只记日志）：`envelope_dedup` 摘要与非当前世代的旧 `group_keys` 都按中继 TTL（7 天）保留——离线成员最迟在 TTL 内取走延迟消息与密钥；当前 epoch 的密钥永远保留
 
 ### 关键行为变化（对外 API 不变）
@@ -158,6 +162,8 @@ Windows 由 `data_dir.go` 的 `dataDir()` 通过 `os.Executable()` 获取 exe �
 ### downloads/
 
 收到的文件统一落在这里；普通文件重名自动加 ` (1)` 后缀（`UniquePath`）；文件夹按原目录结构落盘，同名文件夹加 `.年月日时分秒` 后缀（`UniqueFolderPath`），不覆盖前一次接收。**点开头的隐藏名（`.cargo`、`.gitignore`）是合法名字，原样保留**。同名策略为「每次询问」时由用户决定覆盖复用 / 断点续传 / 新尾缀存放；连接中断时半成品保留供续传，应用不主动清理。接收前按总大小预检磁盘空间，不足整包拒绝。
+
+分享下载（接收方点分享卡的「下载」后）验收比普通传输更严：分块先写 `<落盘路径>.part` 暂存，序号每轮从 1 连续、累计不得超声明大小，`file-end` 收满声明字节且整文件 sha256 与发送方一致才原子改名为成品——任何一步不过即删 `.part`、不落成品、状态不置 done（可「继续下载」重来）。「复制分享」的发送方快照也在这里：创建分享时先把源复制到 `downloads/BirdNetShares/<分享ID>/`，之后所有下载都从快照出，取消分享时删除；「原地链接」不复制，直接以原路径为源。
 
 文件本体**不入库**：库里只存 `path` 与 `size`，避免大 Blob 撑大数据库、拖慢备份。
 
