@@ -45,7 +45,7 @@ const (
 )
 
 // 分享下载的状态机（share_downloads.state）：
-// ” 未下载（卡片显示 下载）→ active 用户已启动（下载中 / 重启后显示
+// "" 未下载（卡片显示 下载）→ active 用户已启动（下载中 / 重启后显示
 // 继续下载）→ done 已完成（已下载）；canceled 表示分享被发送方取消。
 const (
 	ShareStateActive   = "active"
@@ -620,13 +620,13 @@ func (h *Hub) recvShareReject(s *session, f *proto.Frame) {
 }
 
 // recvShareCancel 发送方取消了分享：未完成的下载标记为 已取消（卡片显示
-// 已取消，不再提供下载入口）；已下载完成的不受影响。
+// 已取消，不再提供下载入口）；已下载完成的不受影响。接收方从未点过下载
+// 时没有状态行——取消照样要记账，否则卡片会永远挂着可点的「下载」。
 func (h *Hub) recvShareCancel(s *session, f *proto.Frame) {
 	if f.ID == "" {
 		return
 	}
-	dl, ok := h.store.ShareDownloadState(f.ID, s.fp)
-	if !ok || dl.State == ShareStateDone {
+	if dl, ok := h.store.ShareDownloadState(f.ID, s.fp); ok && dl.State == ShareStateDone {
 		return
 	}
 	h.store.SetShareDownload(f.ID, s.fp, ShareStateCanceled, "")

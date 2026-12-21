@@ -319,7 +319,7 @@ func migrateV1ToV2(tx *sql.Tx, ownerFP string) error {
 // 等列继续沿用；本步只补上承载分享本身与接收端下载状态的两张表：
 //
 //   - shares：发送者视角的分享 manifest（本地源路径只存这里，不上线）；
-//   - share_downloads：接收者视角的分享卡状态机（” 未下载 / active 用户已
+//   - share_downloads：接收者视角的分享卡状态机（"" 未下载 / active 用户已
 //     启动 / done 已完成），驱动「下载 / 继续下载 / 已下载」的展示，
 //     并保证重启后只续传用户启动过的下载。
 func migrateV2ToV3(tx *sql.Tx, ownerFP string) error {

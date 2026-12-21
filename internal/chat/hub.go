@@ -2135,15 +2135,19 @@ func probeRecvFile(share bool, target string) (string, os.FileInfo, bool, bool) 
 // beginRecv 收到文件预告：先做空间预检与同名决策，再回复发送方。
 // 同名策略为 probe 时不立即创建文件，等发送方比对完 hash 再决定
 // 「复用 / 续传 / 从头发」。分享驱动（f.ShareID 非空）额外要求：本机确实
-// 请求过这个分享、且传输 ID 与按本机指纹派生的值一致——不满足整包拒绝；
-// 数据写 <落盘路径>.part 暂存，验收（大小 + 最终 sha256）通过才原子改名。
+// 请求过这个分享——不满足整包拒绝；独立文件分享还要求传输 ID 与按本机
+// 指纹派生的值一致。文件夹内文件的授权由 begin 帧校验（传输 ID=派生值）
+// 与本函数里 recvDir 的分享一致性检查承担：文件夹内的文件 ID 是发送方
+// 随机生成的，不可能等于派生值。数据写 <落盘路径>.part 暂存，验收
+// （大小 + 最终 sha256）通过才原子改名。
 func (s *session) beginRecv(f *proto.Frame) {
 	if f.ID == "" || f.FileSize < 0 {
 		return
 	}
 	share := f.ShareID != ""
-	if share && (!s.shareRequested(f.ShareID) || !s.expectShareXfer(f.ShareID, f.ID)) {
-		// 没请求过的分享、或传输 ID 与本机派生值不符：整包拒绝，绝不落盘。
+	if share && (!s.shareRequested(f.ShareID) || (f.FolderID == "" && !s.expectShareXfer(f.ShareID, f.ID))) {
+		// 没请求过的分享、或独立文件分享的传输 ID 与本机派生值不符：
+		// 整包拒绝，绝不落盘。
 		_ = s.write(&proto.Frame{Type: proto.TypeFileReply, ID: f.ID, Action: "reject", Reason: "没有这个分享的下载请求"})
 		return
 	}
@@ -2169,8 +2173,10 @@ func (s *session) beginRecv(f *proto.Frame) {
 		s.recvMu.Lock()
 		rd := s.recvDirs[f.FolderID]
 		s.recvMu.Unlock()
-		if rd == nil || (rd.shareID != "") != share {
-			return // 没有对应的文件夹传输，或分享标记与 begin 不一致
+		if rd == nil || rd.shareID != f.ShareID {
+			// 没有对应的文件夹传输，或文件夹批次的分享归属与本帧不一致
+			// （防止同一批次 ID 被跨分享/跨普通传输复用）。
+			return
 		}
 		var ok bool
 		target, ok = folderRecvPath(rd, f.RelPath)
