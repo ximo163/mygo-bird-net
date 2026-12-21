@@ -174,6 +174,7 @@ var errCanceled = errors.New("已取消连接")
 // NewHub 创建枢纽。dataDir 是身份、数据库与锁文件的数据目录；设备名来自身份文件
 // （首次运行随机生成，之后可在设置里修改）。Windows 可传 downloadsDir 指定 exe 同级
 // downloads/；不传时默认放在 dataDir/downloads（测试与非 Windows 平台的行为）。
+// run() 在所有平台都带参调用（非 Windows 上是空串），空串等同不传。
 func NewHub(dataDir string, windowsDownloads ...string) (*Hub, error) {
 	id, err := identity.Load(dataDir)
 	if err != nil {

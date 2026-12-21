@@ -8,7 +8,7 @@ BirdNet 的业务核心：`Hub` 管连接与会话，`Store` 管持久化。本�
 
 | API | 说明 |
 |---|---|
-| `NewHub(dataDir, windowsDownloads...)` | 加载/生成身份（internal/identity）、打开 Store；Windows 可传 exe 同级 `downloads/` 作为独立下载目录；启动时清理历史遗留的自连联系人（FP==自己） |
+| `NewHub(dataDir, windowsDownloads...)` | 加载/生成身份（internal/identity）、打开 Store；显式传下载目录（Windows 为 exe 同级 `downloads/`，`run()` 在所有平台都带参调用、非 Windows 传空串——空串等同不传，回落 `dataDir/downloads`）；启动时清理历史遗留的自连联系人（FP==自己） |
 | `Fingerprint()` / `Name()` | 本机指纹 / 当前设备名 |
 | `SetName(name)` | 改设备名，持久化到身份文件，并向所有在线好友广播 `rename` 帧（对端只更新 Name，不动 Alias 备注，也绝不抹掉可重连地址 `addr`——它是自动重连唯一依赖的持久化状态） |
 
@@ -276,4 +276,4 @@ Xfer{ ID, Dir("in"/"out"), Kind("file"/"folder"), Peer, Name, Path, Size, At }
 
 ## 测试
 
-`hub_test.go` 是**真实 TLS 回环集成测试**：两个 Hub 在本机互连（信封路径下），覆盖同意流程、取消、改名同步、自动同意、自连拒绝、文件夹打包内容校验、联系人持久化等。`envelope_wire_test.go` 是**应用层信封线上集成测试**：手工编写的线上对端走完整握手接入被测 Hub，做抓包面验证（线上只见 envelope、不见业务明文）与篡改/重放/乱序/跨会话/坏 key-confirm 负路径。`tls_security_test.go` 覆盖 TLS 身份绑定与协议版本拒绝。`relay_e2e_test.go` 是**中继离线私聊端到端测试**：真实中继服务 + 两个真实 Hub，覆盖离线文本全链路（含中继库哨兵扫描）、幂等去重、无路由报错、outbox 退避补投、pin 纪律。`group_test.go` 是**群聊三客户端回环测试**：三个真实 Hub 直连 + 真实 loopback 中继，覆盖建群/邀请/移除/退出、ownerless、离线群消息、重复投递幂等、部分已读。`migrate_test.go` 是 **schema v1→v2 迁移测试**：真实 v1 旧库验证备份生成、回填去重、relay_peers 合并、失败回滚。见[测试](../testing.md)。
+`hub_test.go` 是**真实 TLS 回环集成测试**：两个 Hub 在本机互连（信封路径下），覆盖同意流程、取消、改名同步、自动同意、自连拒绝、文件夹打包内容校验、联系人持久化等。`envelope_wire_test.go` 是**应用层信封线上集成测试**：手工编写的线上对端走完整握手接入被测 Hub，做抓包面验证（线上只见 envelope、不见业务明文）与篡改/重放/乱序/跨会话/坏 key-confirm 负路径。`tls_security_test.go` 覆盖 TLS 身份绑定与协议版本拒绝。`relay_e2e_test.go` 是**中继离线私聊端到端测试**：真实中继服务 + 两个真实 Hub，覆盖离线文本全链路（含中继库哨兵扫描）、幂等去重、无路由报错、outbox 退避补投、pin 纪律。`group_test.go` 是**群聊三客户端回环测试**：三个真实 Hub 直连 + 真实 loopback 中继，覆盖建群/邀请/移除/退出、ownerless、离线群消息、重复投递幂等、部分已读。`migrate_test.go` 是 **schema v1→v2 迁移测试**：真实 v1 旧库验证备份生成、回填去重、relay_peers 合并、失败回滚。`runtime_proc_test.go` 是**运行时进程验收测试**：三个客户端核心子进程 + 仓外构建的真实 `cmd/birdnet-relay` 进程（re-exec 手法，`go test ./...` 常规执行），覆盖掉线/重启恢复/中继取回/分享下载/密文哨兵/磁盘布局的进程级全链路。见[测试](../testing.md)。

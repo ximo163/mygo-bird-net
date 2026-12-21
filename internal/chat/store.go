@@ -185,6 +185,9 @@ CREATE TABLE IF NOT EXISTS relay_outbox (
 // NewStore 打开 base 下的数据库并把它升到当前 schema 版本；调用方显式传
 // downloads 时用它做下载目录（Windows 客户端传 exe 同级 downloads/，布局
 // 契约见 main 包 data_dir.go 与 AGENTS.md 规则四），不传则默认 base/downloads。
+// 空串等同不传：run() 在非 Windows 平台不派生 exe 同级目录时也带着参数调用
+// （NewHub(dir, "")），空串必须和不传参同形，绝不能变成「下载目录是空路径」
+// 让应用在 Linux/macOS/Android 一起不来。
 // ownerFP 是本机指纹：v1 旧库迁移时回填发出消息的发送者、此后写入消息时
 // 「发出」方向的发送者归属都用它。首次运行会把 base 里的旧 JSON 数据一次
 // 性导入（见 legacy.go），导入成功后归档到 base/legacy-backup/；对旧库做
@@ -192,7 +195,7 @@ CREATE TABLE IF NOT EXISTS relay_outbox (
 // 都返回错误——调用方把它当启动错误冒泡，绝不带病运行。
 func NewStore(base string, ownerFP string, windowsDownloads ...string) (*Store, error) {
 	downloadsDir := filepath.Join(base, "downloads")
-	if len(windowsDownloads) > 0 {
+	if len(windowsDownloads) > 0 && windowsDownloads[0] != "" {
 		downloadsDir = windowsDownloads[0]
 	}
 	if err := os.MkdirAll(base, 0o755); err != nil {

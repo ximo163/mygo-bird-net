@@ -194,6 +194,7 @@
 | `TestStoreWALMode` | 库确实运行在 WAL 模式，全新安装也写入 `legacy_migrated` 标记 |
 | `TestStoreXferCRUD` | 传输任务表增删改查、按方向/对端筛选 |
 | `TestStoreWindowsDownloadsDir` | Windows 下载目录独立于 `BirdNetData/`：显式传入的 exe 同级 `downloads/` 被采用、不再创建 `base/downloads`（`NewStore` 不按 GOOS 分叉，Linux 上同样可钉住该形状） |
+| `TestNewHubEmptyDownloadsArg` | **生产调用形状根因守卫**：`run()` 在所有平台都带参调用 `NewHub`（非 Windows 上传空串），空串必须与不传参同形——阶段 6 曾因空串被当成「显式指定的空路径」`mkdir ""` 失败，应用在 Linux/macOS/Android 一启动就报初始化失败；`NewStore(base, fp, "")` 同形一并钉住 |
 | `TestDataDirUsesExecutableDirectory` | Windows 数据目录必须等于 exe 同级 `BirdNetData/`，禁止回退到 `%APPDATA%` 或跟随工作目录 |
 | `TestAcquireInstanceLock` / `TestAcquireInstanceLockStale` | 第二个实例被 PID 锁拒绝；陈旧锁（进程已不存在）自动清理后可启动 |
 | `TestStartupErrorView` | 启动失败（锁冲突 / 库打不开）时窗口内显示原因，不白屏、不静默退出 |
@@ -208,6 +209,38 @@
 | `TestClientLayoutDefaultDownloads` | 不显式传下载目录（桌面 Linux/macOS 接线）时默认 `base/downloads`——两种平台形态都钉住 |
 | `TestNoAppDataWiring` | 规则四机械守卫：扫描生产 `.go` 源，禁止出现 `os.UserConfigDir(` / `Getenv("APPDATA")`（即 `%APPDATA%` 路径）；「%APPDATA% 目录零数据」的运行时断言只能在真实 Windows 上核实 |
 | `TestDataDirUsesExecutableDirectory`（cmd/birdnet-relay） | 中继程序同一布局规则：`dataDir()` 等于 exe 同级 `BirdNetData/`，`relay.db` 与 `identity.json` 落在其中 |
+
+## 运行时进程验收测试（internal/chat/runtime_proc_test.go）
+
+阶段 6 验收项「三客户端 + 真实中继的运行时脚本化验证（隔离目录起进程，尽量自动化为
+Go 测试）」：**真实进程级**全链路——不是进程内回环。随 `go test ./...` 常规执行
+（本页所有等待时限的理由同前：兜死锁不卡负载，空载实测全场景约 5s）。
+
+- **中继是真实程序**：测试内 `go build` 把 `cmd/birdnet-relay` 编进测试临时目录
+  （构建到仓外、零仓内产物），隔离目录里作为真实进程启动，数据走它自己的默认
+  布局（exe 同级 `BirdNetData/`）；分发 URL 从它的真实 stdout 解析。
+- **三个客户端是真实子进程**：go test 标准的 re-exec 手法——测试二进制以
+  `-test.run=^TestRuntimeClientProcess$` 自启为客户端核心进程（未设环境变量时该
+  测试自跳过），各自隔离数据目录（`BirdNetData/` + `downloads/`，接线与 `run()`
+  同形）、真实身份/Store/TLS 监听、固定端口（重启后地址不变）、真实自动重连。
+  父进程经 stdin/stdout 的 JSON 行驱动与断言。
+
+| 场景步骤 | 断言 |
+|---|---|
+| 两两配对 | 三对真实 TLS + X25519 握手；relay-info（离线投递材料）双向缓存齐 |
+| 建群邀请 | 群状态经直连到达两名成员 |
+| 在线群消息 | 直连送达双方 |
+| 成员真掉线 | SIGKILL 子进程（真实「断电」，非优雅关闭）；甲乙感知离线 |
+| 掉线期间群消息 | 在线成员直连收到；离线成员那份经**真实中继进程**暂存 |
+| 重启恢复 | 同数据目录/同端口重启：自动重连修回会话（真实路径），中继轮询取回离线群消息（发送者归属仍正确） |
+| 创建者退出 | ownerless 后群聊继续；已退出的创建者**不再**收到群消息（负断言带宽限） |
+| 分享 → 显式下载 | 复制分享快照真实落在发送方 `downloads/BirdNetShares/`；卡片到达时接收方磁盘零文件（按需分享硬性要求）；点「下载」后内容逐字节验收落盘 |
+| 密文存储哨兵 | 硬杀中继保留 WAL 残留后扫真盘 `relay.db*` 与运行日志：群名/正文/文件名/源路径/指纹/设备名等哨兵零命中，扫描面非空自检 |
+| 磁盘布局 | 三个客户端隔离目录逐目录断言：只有 `BirdNetData/` + `downloads/`，身份与库都在 `BirdNetData/` 里；中继数据目录 `relay.db` + `identity.json` 在位 |
+
+桌面端「真实界面」的人工验收不在此测试范围（headless 容器无显示）：界面行为由
+main 包 headless 视图测试覆盖，真机项登记在 plans/resilient-shimmying-steele.md
+验收对账的漏点清单。
 
 所有 Store 单测都用 `t.TempDir()` + `defer s.Close()`；Windows 上不关数据库连接会导致临时目录清理失败。
 

@@ -225,6 +225,36 @@ func TestStoreWindowsDownloadsDir(t *testing.T) {
 	}
 }
 
+// TestNewHubEmptyDownloadsArg 生产调用形状守卫：main 的 run() 在所有平台都
+// 带参调用 NewHub（Windows 传 exe 同级 downloads/，非 Windows 传空串——
+// 阶段 6 验收曾因此回归：空串被当成「显式指定了空路径」，MkdirAll("") 失败
+// 让应用在 Linux/macOS/Android 一启动就报初始化失败）。空串必须与不传参
+// 完全同形：不报错、下载目录回落 base/downloads。测试同时钉住 NewStore
+// 的同一形状（NewHub 只是透传）。
+func TestNewHubEmptyDownloadsArg(t *testing.T) {
+	base := t.TempDir()
+	h, err := NewHub(base, "")
+	if err != nil {
+		t.Fatalf("NewHub(base, \"\") 必须与不传参同形，实际报错: %v", err)
+	}
+	defer h.Close()
+	want := filepath.Join(base, "downloads")
+	if got := h.Store().DownloadsDir(); got != want {
+		t.Fatalf("空串参数后下载目录 = %q, 应回落默认 %q", got, want)
+	}
+	if _, err := os.Stat(want); err != nil {
+		t.Fatalf("默认下载目录未创建: %v", err)
+	}
+	s, err := NewStore(t.TempDir(), ownerFPTest, "")
+	if err != nil {
+		t.Fatalf("NewStore(base, fp, \"\") 必须与不传参同形，实际报错: %v", err)
+	}
+	defer s.Close()
+	if got, want := s.DownloadsDir(), filepath.Join(s.BaseDir(), "downloads"); got != want {
+		t.Fatalf("下载目录 = %q, 应为 %q", got, want)
+	}
+}
+
 // TestStoreXferCRUD 传输任务表的增删改查在 SQLite 上等价旧 JSON 行为。
 func TestStoreXferCRUD(t *testing.T) {
 	s, err := NewStore(t.TempDir(), ownerFPTest)
