@@ -95,7 +95,7 @@ func (a *application) chatPane(c *ui.Context, p palette) {
 			ui.List(c, &a.chatList, len(a.msgs), func(i int) { a.msgRow(c, i, p) }).Grow(1).Justify(ui.End).
 				Padding(14, 16).Children(func() {
 				if len(a.msgs) == 0 {
-					ui.Text(c, "还没有消息，打个招呼吧；也可以把文件拖进来发送").TextColor(p.faint).FontSize(12.5).Padding(12)
+					ui.Text(c, "还没有消息，打个招呼吧；也可以把文件拖进来分享").TextColor(p.faint).FontSize(12.5).Padding(12)
 				}
 			})
 			// 拖放悬停提示：文件悬停在窗口上时出现，松开即发送。
@@ -103,7 +103,7 @@ func (a *application) chatPane(c *ui.Context, p palette) {
 				hint := ui.Row(c.Key("drop-hint")).Transition(reveal).Margin(8, 16, 12, 16).Padding(10, 14).Gap(8).
 					Radius(12).Background(p.hover).Center().Children(func() {
 					ui.Icon(c, iconFolderOpen).Size(16, 16).TextColor(p.accent)
-					ui.Textf(c, "松开发送到「%s」（文件夹按原目录结构发送）", a.contactName(a.current)).
+					ui.Textf(c, "松开分享到「%s」（文件夹按原目录结构分享，每次显式选分享方式）", a.contactName(a.current)).
 						FontSize(12.5).TextColor(p.accent)
 				})
 				_ = hint
@@ -113,10 +113,10 @@ func (a *application) chatPane(c *ui.Context, p palette) {
 		ui.Row(c).Padding(10, 12).Gap(8).AlignItems(ui.End).
 			BorderWidth(1, 0, 0, 0).BorderColor(p.hairline).Children(func() {
 			if !isGroup {
-				if iconButton(c.Key("folder"), iconFolder, 17, p.muted, "发送文件夹").Clicked() {
+				if iconButton(c.Key("folder"), iconFolder, 17, p.muted, "分享文件夹").Clicked() {
 					a.sendFolder()
 				}
-				if iconButton(c.Key("file"), iconClip, 17, p.muted, "发送文件").Clicked() {
+				if iconButton(c.Key("file"), iconClip, 17, p.muted, "分享文件").Clicked() {
 					a.sendFile()
 				}
 			}
@@ -251,6 +251,8 @@ func (a *application) msgRow(c *ui.Context, i int, p palette) {
 			}
 			bubble.Children(func() {
 				switch m.Kind {
+				case "share":
+					a.shareCardRow(c, i, m, muted, p)
 				case "file", "folder":
 					label := "文件"
 					if m.Kind == "folder" {
@@ -338,6 +340,95 @@ func (a *application) msgRow(c *ui.Context, i int, p palette) {
 	})
 }
 
+// shareCardRow 渲染按需分享的分享卡：标题是分享名，余下按方向分流——
+// 发出卡看本地 manifest（在 = 生效中，不在 = 已取消），收到卡看下载状态机。
+func (a *application) shareCardRow(c *ui.Context, i int, m chat.Msg, muted ui.Color, p palette) {
+	ui.Text(c, m.Name).FontWeight(600)
+	if m.Dir == "out" {
+		a.shareCardOut(c, i, m, muted, p)
+		return
+	}
+	a.shareCardIn(c, i, m, muted, p)
+}
+
+// shareCardOut 渲染发出的分享卡。分享生效与否完全由 manifest 是否在缓存里
+// 决定：CancelShare 删除 manifest，所以缓存缺失即「已取消」，不留假按钮。
+// 生效中的原地链接永远带「直链共享中」徽章——它是应用内的可靠标识（资源
+// 管理器的图标标记只是 cosmetic，可能标记失败）。
+func (a *application) shareCardOut(c *ui.Context, i int, m chat.Msg, muted ui.Color, p palette) {
+	sh, active := a.outShares[m.ShareID]
+	if !active {
+		ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
+			ui.Textf(c, "分享 · %s · %s", fmtSize(m.Size), timeLabel(m.At)).FontSize(11).TextColor(muted)
+			readStateIcon(c, m.Read, p.onAccent)
+		})
+		ui.Text(c, "已取消").FontSize(11).TextColor(muted)
+		return
+	}
+	modeLabel := "复制分享"
+	if sh.Mode == chat.ShareModeLink {
+		modeLabel = "原地链接"
+		// 「直链共享中」徽章：应用内始终存在的可靠标识。
+		ui.Row(c).Gap(4).AlignItems(ui.Center).Background(p.onAccent.Alpha(0.16)).Radius(999).Padding(3, 9).Children(func() {
+			ui.Icon(c, iconLink).Size(11, 11).TextColor(p.onAccent)
+			ui.Text(c, "直链共享中").FontSize(10.5).FontWeight(600).TextColor(p.onAccent).SingleLine()
+		})
+	}
+	ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
+		ui.Textf(c, "%s · %s · %s", modeLabel, fmtSize(m.Size), timeLabel(m.At)).FontSize(11).TextColor(muted)
+		readStateIcon(c, m.Read, p.onAccent)
+	})
+	ui.Text(c, "对方点「下载」后才开始传输").FontSize(11).TextColor(muted)
+	ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
+		if bubbleTextButton(c.Key(fmt.Sprintf("share-cancel-%d", a.msgs[i].id)), iconX, "取消分享", muted) {
+			a.cancelShare(m.ShareID)
+		}
+	})
+}
+
+// shareCardIn 渲染收到的分享卡：下载状态机驱动按钮——未下载显示「下载」；
+// active（用户启动过但重启/中断后未完成）显示「继续下载」，绝不自动开始；
+// done 显示「已下载」与落盘位置；canceled 显示「已取消」，不再提供入口。
+func (a *application) shareCardIn(c *ui.Context, i int, m chat.Msg, muted ui.Color, p palette) {
+	dl, tracked := a.inShares[m.ShareID]
+	state := ""
+	if tracked {
+		state = dl.State
+	}
+	ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
+		ui.Textf(c, "分享 · %s · %s", fmtSize(m.Size), timeLabel(m.At)).FontSize(11).TextColor(muted)
+	})
+	switch state {
+	case chat.ShareStateDone:
+		ui.Text(c, "已下载").FontSize(11).TextColor(muted)
+		if dl.Path != "" {
+			ui.Text(c, "已保存到 "+dl.Path).FontSize(11).TextColor(muted)
+			if !a.isMobile {
+				ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
+					if bubbleTextButton(c.Key(fmt.Sprintf("share-reveal-%d", a.msgs[i].id)), iconFolderOpen, "打开所在文件夹", muted) {
+						a.revealPath(dl.Path)
+					}
+					if bubbleTextButton(c.Key(fmt.Sprintf("share-copypath-%d", a.msgs[i].id)), iconCopy, "复制路径", muted) {
+						a.copyPath(c, dl.Path)
+					}
+				})
+			}
+		}
+	case chat.ShareStateCanceled:
+		ui.Text(c, "已取消：发送方取消了这个分享").FontSize(11).TextColor(muted)
+	case chat.ShareStateActive:
+		ui.Text(c, "下载未完整——点「继续下载」续传，不点绝不自动开始").FontSize(11).TextColor(muted)
+		if pillButton(c.Key(fmt.Sprintf("share-resume-%d", a.msgs[i].id)), iconDownload, "继续下载").Clicked() {
+			a.requestShare(a.current, m.ShareID)
+		}
+	default:
+		ui.Text(c, "对方分享了这项内容，点「下载」后才开始传输").FontSize(11).TextColor(muted)
+		if pillButton(c.Key(fmt.Sprintf("share-dl-%d", a.msgs[i].id)), iconDownload, "下载").Clicked() {
+			a.requestShare(a.current, m.ShareID)
+		}
+	}
+}
+
 // bubbleTextButton 是气泡内的文字链接按钮（如「打开所在文件夹」）：
 // 图标 + 文字说明用途，悬停浮出软底色。
 func bubbleTextButton(c *ui.Context, icon *ui.SVG, label string, color ui.Color) bool {
@@ -364,9 +455,9 @@ func timeLabel(at string) string {
 }
 
 // msgCopyText 是右键气泡「复制消息」写入剪贴板的内容：文本消息取原文，
-// 文件/文件夹取保存路径（拿不到路径则退回名称）。
+// 文件/文件夹取保存路径（拿不到路径则退回名称），分享卡取分享名。
 func msgCopyText(m chat.Msg) string {
-	if m.Kind == "file" || m.Kind == "folder" {
+	if m.Kind == "file" || m.Kind == "folder" || m.Kind == "share" {
 		if m.Path != "" {
 			return m.Path
 		}

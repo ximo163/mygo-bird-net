@@ -63,7 +63,7 @@ Windows 由 `data_dir.go` 的 `dataDir()` 通过 `os.Executable()` 获取 exe �
 
 ### 表
 
-当前 schema 版本为 **v2**（`meta.schema_version`；v1 是引导基线，迁移机制见下一节）。
+当前 schema 版本为 **v3**（`meta.schema_version`；v1 是引导基线，迁移机制见下一节）。
 
 | 表 | 内容 |
 |---|---|

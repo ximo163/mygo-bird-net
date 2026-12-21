@@ -34,7 +34,7 @@ type Frame struct {
     RelPath      string `json:"relPath,omitempty"`      // 文件/目录在文件夹内的相对路径
     TotalSize    int64  `json:"totalSize,omitempty"`    // begin 帧：总字节数
     // 预检 / 同名策略 / 断点续传：
-    Action     string `json:"action,omitempty"`     // reply: send / probe / reject；xfer: state
+    Action     string `json:"action,omitempty"`     // reply: send / probe / reject；xfer: state；share: card / request / reject / cancel
     Mode       string `json:"mode,omitempty"`       // probe: overwrite / resume
     Offset     int64  `json:"offset,omitempty"`     // probe: 对端已有长度；resume: 续传起点
     Hash       string `json:"hash,omitempty"`       // probe: 对端文件 sha256（hex）
@@ -53,6 +53,9 @@ type Frame struct {
     GroupOwnerless bool          `json:"groupOwnerless,omitempty"` // 创建者已退出：管理暂停
     GroupMembers   []GroupMember `json:"groupMembers,omitempty"`   // 成员快照（含 left 状态）
     GroupKey       []byte        `json:"groupKey,omitempty"`       // epoch 群密钥（32 字节，只经点对点密封出现）
+    // 按需分享（阶段 5）：
+    ShareID   string `json:"shareId,omitempty"`   // 分享驱动的传输帧（folder/begin、file-offer）携带的所属分享 ID
+    ShareKind string `json:"shareKind,omitempty"` // share(card): file / folder
 }
 
 // GroupMember 是群成员快照里的一名成员（group-state 帧）：
@@ -86,6 +89,7 @@ type Frame struct {
 | `folder` | → 对端 | 文件夹传输控制：begin / dir / end，按 RelPath 还原目录结构 | ID / FolderName / FolderAction / RelPath / TotalSize |
 | `folder-reply` | ← 接收方 | 文件夹预检应答：send / reject（空间不足整包拒绝） | ID / Action / Reason |
 | `xfer` | 双向 | 握手后交换未完成任务表：本机没接收完的传输 ID 列表，对端据此自动续传 | Action(state) / Xfers |
+| `share` | 双向 | 按需分享：`card` 分享卡广播（ShareKind/Name/FileSize）/ `request` 下载请求 / `reject` 拒绝（附 Reason）/ `cancel` 取消分享；分享驱动的传输帧（folder/begin、file-offer）ID 为按接收者派生的传输 ID 并带 ShareID | ID / Action / ShareID / ShareKind / Name / FileSize / Reason |
 | `relay-info` | → 对端 | 本机中继收件地址公告（离线消息可经此投递；只经密文会话传输） | RelayURL / RelayPin / RelayHandle / RelayCapability |
 | `group-state` | 创建者 → 各成员 | 群状态：成员快照 + epoch 群密钥 + revision（建群/邀请/移除/改名/退出公告；只经点对点密封信道传输——直连走会话信封，离线走 ECIES 信封投中继邮箱） | GroupID / GroupTitle / GroupEpoch / GroupRevision / GroupCreator / GroupOwnerless / GroupMembers / GroupKey |
 | `group-envelope` | 成员 → 成员 | 群密文信封经直连会话透传（Envelope 字段装群信封 JSON，外层仍是会话信封；离线路径不走本帧，群信封直接投中继邮箱） | Envelope（mode=group：内层为 GroupPayload） |

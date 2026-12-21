@@ -64,6 +64,14 @@ const (
 // shareRootName 是复制分享快照的根目录名（在下载目录下）。
 const shareRootName = "BirdNetShares"
 
+// ShareMarkError 是原地链接文件夹的标记失败：界面用 errors.As 识别它，
+// 弹「仍要继续吗」征得用户明确同意后以 allowMarkFail=true 重试同一调用；
+// 除此之外的标记失败不该被静默放过。
+type ShareMarkError struct{ Err error }
+
+func (e *ShareMarkError) Error() string { return "标记分享文件夹失败：" + e.Err.Error() }
+func (e *ShareMarkError) Unwrap() error { return e.Err }
+
 // ---- 持久化：shares（发送者 manifest）----
 
 // Share 是一条分享的本地 manifest。Path 只存发送者本地（copy 指向快照，
@@ -306,7 +314,7 @@ func (h *Hub) CreateShare(fp, path, mode string, allowMarkFail bool) (Share, err
 	} else if kind == "folder" {
 		if err := sharemark.Mark(trimmed, h.store, shareIconPath()); err != nil {
 			if !allowMarkFail {
-				return Share{}, fmt.Errorf("标记分享文件夹失败：%w", err)
+				return Share{}, &ShareMarkError{Err: err}
 			}
 			// 标记是 cosmetic：用户明确选择继续，分享照常建立，但必须让
 			// 用户知道资源管理器里不会显示分享图标。

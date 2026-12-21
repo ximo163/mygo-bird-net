@@ -97,6 +97,26 @@ type application struct {
 	showReq bool
 	req     *chat.PairRequest
 
+	// 按需分享（阶段 5）：每次分享必须由用户在弹窗里显式二选一（复制/原地
+	// 链接），没有默认、没有记忆——shareItems 是本批要分享的路径（stat 已
+	// 在后台完成），shareFP 是打开弹窗时的会话对象。
+	showShare  bool
+	shareFP    string
+	shareItems []sharePickItem
+	// 原地链接文件夹标记失败时的阻塞询问（与同名冲突同一模式：markAskMu
+	// 串行化，接收 goroutine 在 channel 上等 UI 的选择）。
+	markAskMu   sync.Mutex
+	showMarkAsk bool
+	markAskName string
+	markAskErr  string
+	markAskCh   chan bool
+	// 分享卡渲染缓存：openChat 与分享相关消息事件时一次性查询重建，视图
+	// 逐帧只读缓存、不查库。outShares 按分享 ID 存发送方 manifest（缓存里
+	// 找不到 = 已取消：取消分享即删除 manifest）；inShares 按分享 ID 存
+	// 接收方下载状态（"" 未下载 / active / done / canceled）。
+	outShares map[string]chat.Share
+	inShares  map[string]chat.ShareDownload
+
 	progress *chat.Progress // 当前聊天最近的文件传输进度
 
 	failPort   string // 最近一次连接失败的目标端口（用于给出防火墙放行命令）
@@ -335,6 +355,41 @@ func (a *application) refreshGroupRead() {
 	a.groupMembersN = n
 }
 
+// refreshShareCaches 重建当前会话的分享卡缓存：发出的 manifest（徽章与取消
+// 入口）与收到的下载状态（下载/继续下载/已下载/已取消）。openChat 与分享
+// 相关消息事件（分享卡到达/被拒/被取消/下载完成）时调用——事件驱动的一次
+// 性查询，视图逐帧渲染时只读缓存、不查库。群聊不分享文件，缓存清空。
+func (a *application) refreshShareCaches() {
+	if a.isGroupChat() || a.current == "" || a.hub == nil {
+		a.outShares = nil
+		a.inShares = nil
+		return
+	}
+	out := map[string]chat.Share{}
+	for _, sh := range a.hub.Store().SharesByPeer(a.current) {
+		out[sh.ID] = sh
+	}
+	a.outShares = out
+	in := a.hub.Store().ShareDownloadsByPeer(a.current)
+	if in == nil {
+		in = map[string]chat.ShareDownload{}
+	}
+	a.inShares = in
+}
+
+// answerMarkAsk 把用户在「标记失败仍要继续吗」弹窗里的选择送回等待中的
+// 分享 goroutine（与 answerConflict 同一模式）。
+func (a *application) answerMarkAsk(cont bool) {
+	a.showMarkAsk = false
+	a.markAskName = ""
+	a.markAskErr = ""
+	if a.markAskCh != nil {
+		ch := a.markAskCh
+		a.markAskCh = nil
+		ch <- cont
+	}
+}
+
 // displayName 返回显示名：备注优先，其次设备名，最后是短指纹。
 func displayName(c chat.ContactInfo) string {
 	if c.Alias != "" {
@@ -374,6 +429,7 @@ func (a *application) openChat(fp string) {
 	if a.isGroupChat() {
 		a.refreshGroupRead()
 	}
+	a.refreshShareCaches()
 	a.hub.Store().ClearUnread(fp)
 	a.refreshContacts()
 	go a.sendReceipts(fp)
@@ -399,6 +455,12 @@ func (a *application) sendReceipts(fp string) {
 // appendMsg 把一条消息加入当前聊天（或刷新联系人列表 + 未读计数）。
 // 带同 ID 的消息（传输中占位 → 完成/失败）在原位替换，不重复添加。
 func (a *application) appendMsg(fp string, m chat.Msg) {
+	// 分享相关消息（分享卡到达/被拒/被取消后 Hub 的原卡重播、下载完成后
+	// 带 share_id 的完成消息）都可能改变卡片状态：重建一次缓存（事件驱动
+	// 的一次性查询），发出的分享取消后没有事件，由取消动作自己刷新。
+	if (m.Kind == "share" || m.ShareID != "") && fp == a.current {
+		a.refreshShareCaches()
+	}
 	if m.ID != "" {
 		for i := range a.msgs {
 			if a.msgs[i].ID == m.ID {
