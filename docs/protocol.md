@@ -217,7 +217,7 @@ Alice（发送方）                 birdnet-relay                Bob（接收�
 4. **双重去重**：信封摘要（`envelope_dedup`，中继 at-least-once 重投）+ `(conv_id, sender_fp, msg_id)` 唯一索引（直连+中继双路重复）
 5. 短事务落库后才算受理：直连路径随即完成，中继路径落库成功后才 ack——落库失败不 ack，中继会重投（幂等兜底）
 
-**群已读回执**：`SendGroupRead` 把已读消息 ID 列表装群信封发给全部在册成员；接收方记入 `read_receipts`（`(conv_id, sender_fp, msg_id, reader)` 幂等），发送方气泡显示「已读 x/n」（n = 除我外的在册成员数）。
+**群已读回执**：`SendGroupRead` 把已读消息 ID 列表装群信封发给全部在册成员；接收方记入 `read_receipts`（`(conv_id, msg_id, fp)` 主键——fp 是阅读者，重复回执幂等），发送方气泡显示「已读 x/n」（n = 除我外的在册成员数）。
 
 ## 自连拒绝
 
