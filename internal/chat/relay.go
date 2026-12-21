@@ -5,8 +5,9 @@
 // 它在中继上的邮箱——中继只见密文。本机收到自己邮箱里的信封后验签、解密、
 // 落库并幂等确认（ack）。
 //
-// 存储是临时结构：relay_config / relay_peers / relay_outbox 三张表直接在
-// dbSchema 里建好；阶段 4 的迁移框架会把它们并入正式 schema。
+// 存储是 schema v2 的正式结构：本机配置在 relay_config，待投递队列在
+// relay_outbox（v1 时代的临时表 relay_peers 已由迁移并入 contacts 的正式列：
+// device_id / pubkey / bundle / relay_* ——中继材料就是联系人属性的一部分）。
 package chat
 
 import (
@@ -24,7 +25,7 @@ import (
 	"birdnet/internal/relayclient"
 )
 
-// ---- 存储结构（临时，阶段 4 正式 schema 化）----
+// ---- 存储结构 ----
 
 // RelayConfig 是本机的中继配置：URL+pin 由用户粘贴/扫码确认（禁止静默 TOFU），
 // 邮箱凭证本地生成、只存本机（中继只存哈希）。
@@ -36,7 +37,7 @@ type RelayConfig struct {
 	Capability string
 }
 
-// RelayPeer 是一个联系人的中继收件地址与离线加密材料。
+// RelayPeer 是一个联系人的中继收件地址与离线加密材料（contacts 表的列）。
 type RelayPeer struct {
 	FP       string
 	PubKey   []byte // 对端 ed25519 公钥（验离线消息签名）
@@ -93,15 +94,21 @@ func (s *Store) ClearRelayConfig() error {
 }
 
 // SaveRelayPeerCrypto 缓存对端的离线加密材料（每次直连握手后刷新：
-// bundle 里的轮换预密钥会过期，在线会话是唯一的刷新渠道）。
+// bundle 里的轮换预密钥会过期，在线会话是唯一的刷新渠道）。材料来自已认证
+// 的 TLS 会话（证书绑定指纹、bundle 验签通过），因此同时记 bundle_verified=1
+// ——群聊邀请的前置条件「已验证签名 prekey bundle」由此成立。
 func (s *Store) SaveRelayPeerCrypto(fp string, pubKey []byte, deviceID string, bundle []byte) {
+	if fp == "" {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, err := s.db.Exec(`INSERT INTO relay_peers(fp, pubkey, device_id, bundle, updated_at)
-		VALUES(?, ?, ?, ?, ?)
-		ON CONFLICT(fp) DO UPDATE SET pubkey=excluded.pubkey,
-			device_id=excluded.device_id, bundle=excluded.bundle, updated_at=excluded.updated_at`,
-		fp, pubKey, deviceID, bundle, time.Now().Format(time.RFC3339)); err != nil {
+	if _, err := s.db.Exec(`INSERT OR IGNORE INTO contacts(fp, added_at) VALUES(?, ?)`, fp, time.Now().Format(time.RFC3339)); err != nil {
+		log.Printf("缓存对端加密材料失败: %v", err)
+		return
+	}
+	if _, err := s.db.Exec(`UPDATE contacts SET pubkey = ?, device_id = ?, bundle = ?, bundle_verified = 1 WHERE fp = ?`,
+		pubKey, deviceID, bundle, fp); err != nil {
 		log.Printf("缓存对端加密材料失败: %v", err)
 	}
 }
@@ -115,21 +122,19 @@ func (s *Store) SaveRelayPeerRoute(fp, url, pin, handle, cap string) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, err := s.db.Exec(`INSERT INTO relay_peers(fp, relay_url, relay_pin, relay_handle, relay_cap, updated_at)
-		VALUES(?, ?, ?, ?, ?, ?)
-		ON CONFLICT(fp) DO UPDATE SET relay_url=excluded.relay_url, relay_pin=excluded.relay_pin,
-			relay_handle=excluded.relay_handle, relay_cap=excluded.relay_cap, updated_at=excluded.updated_at`,
-		fp, url, pin, handle, cap, time.Now().Format(time.RFC3339)); err != nil {
+	if _, err := s.db.Exec(`INSERT OR IGNORE INTO contacts(fp, added_at) VALUES(?, ?)`, fp, time.Now().Format(time.RFC3339)); err != nil {
+		log.Printf("保存对端中继地址失败: %v", err)
+		return
+	}
+	if _, err := s.db.Exec(`UPDATE contacts SET relay_url = ?, relay_pin = ?, relay_handle = ?, relay_cap = ? WHERE fp = ?`,
+		url, pin, handle, cap, fp); err != nil {
 		log.Printf("保存对端中继地址失败: %v", err)
 	}
 }
 
 // RelayPeer 取一个联系人的中继材料；缺任一关键字段时 ok=false（不能离线投递）。
 func (s *Store) RelayPeer(fp string) (RelayPeer, bool) {
-	var p RelayPeer
-	err := s.db.QueryRow(`SELECT fp, pubkey, device_id, bundle, relay_url, relay_pin, relay_handle, relay_cap
-		FROM relay_peers WHERE fp = ?`, fp).
-		Scan(&p.FP, &p.PubKey, &p.DeviceID, &p.Bundle, &p.RelayURL, &p.RelayPin, &p.Handle, &p.Cap)
+	p, err := s.relayPeer(fp)
 	if err != nil {
 		return RelayPeer{}, false
 	}
@@ -138,10 +143,20 @@ func (s *Store) RelayPeer(fp string) (RelayPeer, bool) {
 	return p, ok
 }
 
-// relayPeersWithCrypto 返回全部有离线加密材料的联系人（轮询时试解密用）。
+func (s *Store) relayPeer(fp string) (RelayPeer, error) {
+	var p RelayPeer
+	err := s.db.QueryRow(`SELECT pubkey, device_id, bundle, relay_url, relay_pin, relay_handle, relay_cap
+		FROM contacts WHERE fp = ?`, fp).
+		Scan(&p.PubKey, &p.DeviceID, &p.Bundle, &p.RelayURL, &p.RelayPin, &p.Handle, &p.Cap)
+	p.FP = fp
+	return p, err
+}
+
+// relayPeersWithCrypto 返回全部有离线加密材料的联系人（轮询时试解密用，
+// 也用于群密钥分发时找 bundle）。
 func (s *Store) relayPeersWithCrypto() []RelayPeer {
 	rows, err := s.db.Query(`SELECT fp, pubkey, device_id, bundle, relay_url, relay_pin, relay_handle, relay_cap
-		FROM relay_peers WHERE length(pubkey) = 32 AND length(bundle) > 0`)
+		FROM contacts WHERE length(pubkey) = 32 AND length(bundle) > 0`)
 	if err != nil {
 		return nil
 	}

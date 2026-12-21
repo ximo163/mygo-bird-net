@@ -166,7 +166,7 @@ func NewHub(dataDir string, windowsDownloads ...string) (*Hub, error) {
 	if err != nil {
 		return nil, fmt.Errorf("加载身份失败: %w", err)
 	}
-	store, err := NewStore(dataDir, windowsDownloads...)
+	store, err := NewStore(dataDir, id.Fingerprint, windowsDownloads...)
 	if err != nil {
 		return nil, err
 	}
