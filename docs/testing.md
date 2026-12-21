@@ -35,6 +35,8 @@
 | `TestReconnectStopsOnFingerprintChange` | 同一保存地址出现新身份：自动重连撞上指纹不匹配 → 提示重新确认恰好一次并停止反复拨号、绝不与新身份建会话、原联系人保留待确认 |
 | `TestRestartSameDirRestoresBothSides` | issue #33 对照组：A 退出后同数据目录原地重启（无任何持久化状态损坏）→ 双向在线恢复、A 给 B 发消息直连送达、不弹同意——钉住「重启 → 重连」机器本身无恙 |
 | `TestRestartReconnectAfterRename` | **issue #33 根因守卫**：双方各自改设备名后，对端处理 rename 帧只许更新 Name——修复前处理器用只有 Name 的记录整行 UPSERT，把通讯录里唯一持久化的可重连地址 `contacts.addr` 抹空（改名当下双在线无感，重启后自动重连互相拨不出，双向在线永久卡死、发消息落离线路径报「没有对方的中继收件地址或加密材料」）；测试随后按字面场景重启 A，断言地址保留、双向恢复在线、消息直连送达、不弹同意 |
+| `TestRespondKeepsAddedAtOnReconnect` | **issue #37 同意入册路径守卫**：已是好友的对端重拨进来（自动同意走 `Respond`）后，通讯录里它的 `AddedAt`（加好友时间）必须不变——修复前 Respond 保存联系人只带回 Name/Alias，`SaveContact` 整行 UPSERT 见空值填当前时间，老好友每次重连加好友时间都被改写成本次连接时间；测试用「把记录改写成哨兵时间再重连」比对 |
+| `TestConnectKeepsAddedAtOnReconnect` | **issue #37 拨号路径守卫**：已有联系人重新拨号（出站走 `connect`）后，拨号方通讯录里的 `AddedAt` 同样不变——与 rename 抹 addr（#33）同族：凡「更新个别字段的路径」必须从旧记录带回其余持久化字段，`Addr` 例外（两条重连路径都按当前连接现算，比旧值可靠） |
 | `TestSelfConnectRejected` | 连自己：报「不能添加自己」，不建联系人 |
 | `TestRandomDeviceName` | 随机名不重复、重开不变、改名持久化 |
 | `TestContactPersistence` | Store 重开后联系人仍在（注意用假指纹，真指纹会被自连清理） |

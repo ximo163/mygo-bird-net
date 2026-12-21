@@ -780,6 +780,93 @@ func TestRestartReconnectAfterRename(t *testing.T) {
 	}
 }
 
+// contactOf 取通讯录里某指纹的联系人记录。
+func contactOf(store *Store, fp string) (Contact, bool) {
+	for _, c := range store.ListContacts() {
+		if c.FP == fp {
+			return c, true
+		}
+	}
+	return Contact{}, false
+}
+
+// addedAtSentinel 模拟「很久以前加的好友」：SaveContact 只在 AddedAt 为空时
+// 填当前时间、显式值原样落盘，把记录改写成这个哨兵时间再重连，重连路径有没有
+// 把加好友时间带回原值一比就见分晓。
+const addedAtSentinel = "2020-01-01T00:00:00Z"
+
+// TestRespondKeepsAddedAtOnReconnect 是 issue #37 的同意入册路径守卫：已是好友
+// 的对端重新拨进来时，入站自动同意走 Respond，那里保存联系人只带回了
+// Name/Alias——而 SaveContact 是整行 UPSERT、见空值就填当前时间，老好友每
+// 重连一次「加好友时间」AddedAt 就被重置成本次连接时间（与 #33 rename 抹
+// addr 同族：更新个别字段的路径必须带回其余持久化字段）。把 Bob 侧记录改写
+// 成哨兵时间再让 Alice 重拨，重连后必须仍是哨兵值。
+func TestRespondKeepsAddedAtOnReconnect(t *testing.T) {
+	alice, bob := connectedHubs(t)
+	port := bob.Listening()
+
+	old, ok := contactOf(bob.Store(), alice.Fingerprint())
+	if !ok {
+		t.Fatal("配对后 Bob 通讯录里没有 Alice")
+	}
+	old.AddedAt = addedAtSentinel
+	if err := bob.Store().SaveContact(old); err != nil {
+		t.Fatalf("改写 AddedAt: %v", err)
+	}
+
+	// 断开后重拨：Bob 侧已是好友，入站自动同意重新走 Respond 保存联系人。
+	alice.Disconnect(bob.Fingerprint())
+	waitFor(t, waitQuick, func() bool { return !bob.IsOnline(alice.Fingerprint()) }, "Bob 侧应看到 Alice 离线")
+	if _, err := alice.Connect(fmt.Sprintf("127.0.0.1:%d", port), bob.Fingerprint()); err != nil {
+		t.Fatalf("重连失败: %v", err)
+	}
+	waitFor(t, waitQuick, func() bool { return bob.IsOnline(alice.Fingerprint()) }, "重连上线")
+
+	// 核心回归点：同意入册不得改写加好友时间（Respond 里保存联系人先于
+	// registerSession，见到上线即已落盘）。
+	got, ok := contactOf(bob.Store(), alice.Fingerprint())
+	if !ok {
+		t.Fatal("重连后 Bob 通讯录里没有 Alice")
+	}
+	if got.AddedAt != addedAtSentinel {
+		t.Fatalf("同意入册路径重连把加好友时间重置了: AddedAt=%q，应保持哨兵值 %q", got.AddedAt, addedAtSentinel)
+	}
+}
+
+// TestConnectKeepsAddedAtOnReconnect 是 issue #37 的拨号路径守卫：已有联系人
+// 重新拨号时，connect 保存联系人同样只带回了 Name/Alias，拨号方通讯录里的
+// 「加好友时间」每次重连都被 SaveContact 填成当前时间。把 Alice 侧记录改写
+// 成哨兵时间再重拨，重连后必须仍是哨兵值。
+func TestConnectKeepsAddedAtOnReconnect(t *testing.T) {
+	alice, bob := connectedHubs(t)
+	port := bob.Listening()
+
+	old, ok := contactOf(alice.Store(), bob.Fingerprint())
+	if !ok {
+		t.Fatal("配对后 Alice 通讯录里没有 Bob")
+	}
+	old.AddedAt = addedAtSentinel
+	if err := alice.Store().SaveContact(old); err != nil {
+		t.Fatalf("改写 AddedAt: %v", err)
+	}
+
+	// 断开后 Alice 重新拨号（主动重连走 connect）。
+	alice.Disconnect(bob.Fingerprint())
+	waitFor(t, waitQuick, func() bool { return !alice.IsOnline(bob.Fingerprint()) }, "Alice 侧应看到 Bob 离线")
+	if _, err := alice.Connect(fmt.Sprintf("127.0.0.1:%d", port), bob.Fingerprint()); err != nil {
+		t.Fatalf("重连失败: %v", err)
+	}
+
+	// 核心回归点：connect 里保存联系人先于返回，Connect 返回即可断言。
+	got, ok := contactOf(alice.Store(), bob.Fingerprint())
+	if !ok {
+		t.Fatal("重连后 Alice 通讯录里没有 Bob")
+	}
+	if got.AddedAt != addedAtSentinel {
+		t.Fatalf("拨号路径重连把加好友时间重置了: AddedAt=%q，应保持哨兵值 %q", got.AddedAt, addedAtSentinel)
+	}
+}
+
 // TestReconnectStopsOnFingerprintChange 同一 IP/端口出现新身份时：
 // 后台自动重连撞上指纹不匹配，必须停止对该联系人的反复拨号并提示用户
 // 重新确认（不静默重试，更不静默信任新身份）；原联系人记录保留待确认。
