@@ -105,16 +105,23 @@ func (s *Store) schemaVersionNow() (int, error) {
 	return n, nil
 }
 
-// userDataPresent 判断库里有没有用户数据：旧程序写过的库一定有联系人、
-// 消息、会话或待投递队列之一，或带着旧版 JSON 导入标记 / 阶段 3 的
+// userDataPresent 判断库里有没有用户数据：用过的库一定有联系人、消息、
+// 会话、传输记录或待投递队列之一，或配过中继、动过设置，或带着阶段 3 的
 // relay_peers 表。全新的引导基线全部为空——没有可失去的东西，不备份。
+//
+// 注意不能看 meta.legacy_migrated：importLegacy 在全新安装（一个旧 JSON
+// 都没有）时也写这个标记，靠它判断会把新装机器误判成「有用户数据」、
+// 每次迁移都给空库做备份。旧 JSON 导入进来的数据本身（联系人/消息/传输
+// 记录行）已经覆盖了那条路径。
 func (s *Store) userDataPresent() bool {
 	for _, q := range []string{
 		`SELECT 1 FROM contacts LIMIT 1`,
 		`SELECT 1 FROM messages LIMIT 1`,
 		`SELECT 1 FROM conversations LIMIT 1`,
+		`SELECT 1 FROM transfers LIMIT 1`,
 		`SELECT 1 FROM relay_outbox LIMIT 1`,
-		`SELECT 1 FROM meta WHERE key = 'legacy_migrated' LIMIT 1`,
+		`SELECT 1 FROM relay_config WHERE url <> '' LIMIT 1`,
+		`SELECT 1 FROM settings WHERE listen_port <> 0 OR conflict_policy <> 'suffix' LIMIT 1`,
 	} {
 		var one int
 		if err := s.db.QueryRow(q).Scan(&one); err == nil {
@@ -199,7 +206,8 @@ func migrateV1ToV2(tx *sql.Tx, ownerFP string) error {
 	}
 	for _, a := range alters {
 		if _, err := tx.Exec(a.ddl); err != nil {
-			return fmt.Errorf("加列 %s 失败: %w", a.table+"."+strings.Fields(a.ddl)[4], err)
+			// ALTER TABLE x ADD COLUMN y：[0]ALTER [1]TABLE [2]x [3]ADD [4]COLUMN [5]y
+			return fmt.Errorf("加列 %s 失败: %w", a.table+"."+strings.Fields(a.ddl)[5], err)
 		}
 	}
 	// 新表：群密钥（按 epoch 留存旧世代）、分享密钥（阶段 5）、收发序号
@@ -262,6 +270,13 @@ func migrateV1ToV2(tx *sql.Tx, ownerFP string) error {
 	}
 	// 阶段 3 的临时表 relay_peers 并入 contacts 正式列后删除。
 	if tableExists(tx, "relay_peers") {
+		// relay_peers 里可能有没有联系人行的指纹（对方曾直连但没成为好友），
+		// 先把它们补成行——否则 DROP 后这批材料静默消失。material 随下一行
+		// UPDATE 并进正式列；added_at 取材料最后的更新时间。
+		if _, err := tx.Exec(`INSERT OR IGNORE INTO contacts(fp, added_at)
+			SELECT fp, COALESCE(updated_at, '') FROM relay_peers`); err != nil {
+			return fmt.Errorf("补齐 relay_peers 孤儿联系人失败: %w", err)
+		}
 		if _, err := tx.Exec(`UPDATE contacts SET
 			device_id = COALESCE((SELECT device_id FROM relay_peers WHERE relay_peers.fp = contacts.fp), device_id),
 			pubkey = COALESCE((SELECT pubkey FROM relay_peers WHERE relay_peers.fp = contacts.fp), pubkey),

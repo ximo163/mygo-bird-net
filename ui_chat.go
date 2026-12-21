@@ -26,6 +26,7 @@ func (a *application) chatPane(c *ui.Context, p palette) {
 			online = ct.Online
 		}
 	}
+	isGroup := a.isGroupChat()
 	ui.Column(c).Fill().Children(func() {
 		// 头部：桌面端顶部条给系统按钮让位并可拖动窗口。不固定高度，内边距自适应。
 		head := ui.Row(c).Padding(a.topInset()+4, 16, 8, 16).Gap(10).
@@ -41,25 +42,44 @@ func (a *application) chatPane(c *ui.Context, p palette) {
 				}
 			}
 			ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(1).Children(func() {
-				ui.Text(c, a.contactName(a.current)).FontSize(15).FontWeight(600).SingleLine().Shrink(1).MinWidth(0)
-				if online {
-					ui.Text(c, "在线 · TLS 加密").FontSize(11.5).TextColor(p.accent).SingleLine().Shrink(1).MinWidth(0)
+				if isGroup {
+					title := "群聊"
+					if g, ok := a.currentGroup(); ok {
+						title = g.Title
+					}
+					ui.Text(c, title).FontSize(15).FontWeight(600).SingleLine().Shrink(1).MinWidth(0)
+					sub := fmt.Sprintf("%d 名成员 · 群密钥加密", a.groupMembersN+1)
+					if g, ok := a.currentGroup(); ok && g.Ownerless {
+						sub = fmt.Sprintf("%d 名成员 · 创建者已退出（管理暂停）", a.groupMembersN+1)
+					}
+					ui.Text(c, sub).FontSize(11.5).TextColor(p.faint).SingleLine().Shrink(1).MinWidth(0)
 				} else {
-					ui.Text(c, "离线").FontSize(11.5).TextColor(p.faint).SingleLine().Shrink(1).MinWidth(0)
+					ui.Text(c, a.contactName(a.current)).FontSize(15).FontWeight(600).SingleLine().Shrink(1).MinWidth(0)
+					if online {
+						ui.Text(c, "在线 · TLS 加密").FontSize(11.5).TextColor(p.accent).SingleLine().Shrink(1).MinWidth(0)
+					} else {
+						ui.Text(c, "离线").FontSize(11.5).TextColor(p.faint).SingleLine().Shrink(1).MinWidth(0)
+					}
 				}
 			})
-			if iconButton(c.Key("peer-menu"), iconMore, 17, p.muted, "联系人选项").Clicked() {
+			if isGroup {
+				if iconButton(c.Key("group-menu"), iconMore, 17, p.muted, "群管理").Clicked() {
+					a.renameTitle = ""
+					a.showGroupManage = true
+				}
+			} else if iconButton(c.Key("peer-menu"), iconMore, 17, p.muted, "联系人选项").Clicked() {
 				a.peerAlias = a.contactAlias(a.current)
 				a.showPeer = true
 			}
 		})
-		// 消息区（也是文件拖放的投放目标：悬停高亮，松开发送）。
+		// 消息区（也是文件拖放的投放目标：悬停高亮，松开发送；群聊只收发文本，
+		// 拖进群的文件不发送）。
 		body := ui.Column(c).Grow(1)
-		over := body.FileDragOver()
+		over := body.FileDragOver() && !isGroup
 		if over {
 			body.BorderWidth(1, 0, 1, 0).BorderColor(p.accent)
 		}
-		if files := body.DroppedFiles(); len(files) > 0 {
+		if files := body.DroppedFiles(); len(files) > 0 && !isGroup {
 			a.sendDropped(files)
 		}
 		body.Children(func() {
@@ -86,11 +106,13 @@ func (a *application) chatPane(c *ui.Context, p palette) {
 		// 输入区
 		ui.Row(c).Padding(10, 12).Gap(8).AlignItems(ui.End).
 			BorderWidth(1, 0, 0, 0).BorderColor(p.hairline).Children(func() {
-			if iconButton(c.Key("folder"), iconFolder, 17, p.muted, "发送文件夹").Clicked() {
-				a.sendFolder()
-			}
-			if iconButton(c.Key("file"), iconClip, 17, p.muted, "发送文件").Clicked() {
-				a.sendFile()
+			if !isGroup {
+				if iconButton(c.Key("folder"), iconFolder, 17, p.muted, "发送文件夹").Clicked() {
+					a.sendFolder()
+				}
+				if iconButton(c.Key("file"), iconClip, 17, p.muted, "发送文件").Clicked() {
+					a.sendFile()
+				}
 			}
 			// 稳定的 key：编辑器元素不随发送重建，清空靠 *draft 指针同步，
 			// 因此发送后焦点留在输入框里。
@@ -114,7 +136,7 @@ func (a *application) draftKey(k ui.TextKey) bool {
 }
 
 // sendDraft 发送输入框里的文本。清空靠 *draft 指针同步，编辑器元素保持
-// 稳定，所以发送后输入框不失去焦点。
+// 稳定，所以发送后输入框不失去焦点。群会话走群密文信封（逐成员投递）。
 func (a *application) sendDraft() {
 	text := strings.TrimSpace(a.draft)
 	if text == "" || a.current == "" || a.hub == nil {
@@ -123,7 +145,13 @@ func (a *application) sendDraft() {
 	fp := a.current
 	a.draft = ""
 	go func() {
-		if _, err := a.hub.SendText(fp, text); err != nil {
+		var err error
+		if chat.IsGroupID(fp) {
+			_, err = a.hub.SendGroupText(fp, text)
+		} else {
+			_, err = a.hub.SendText(fp, text)
+		}
+		if err != nil {
 			a.update(func() {
 				a.toast = err.Error()
 				if a.draft == "" {
@@ -267,10 +295,20 @@ func (a *application) msgRow(c *ui.Context, i int, p palette) {
 						})
 					}
 				default:
+					// 群里收到的消息标注发送者（单聊气泡方向已够区分）。
+					if a.isGroupChat() && m.Dir == "in" {
+						ui.Text(c, a.senderName(a.current, m.SenderFP)).FontSize(11).FontWeight(600).
+							TextColor(p.accent.Alpha(0.85)).SingleLine()
+					}
 					ui.Text(c, m.Text)
 					ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
 						ui.Text(c, timeLabel(m.At)).FontSize(10).TextColor(muted)
-						if m.Dir == "out" && !m.Pending && !m.Failed {
+						switch {
+						case a.isGroupChat() && m.Dir == "out" && !m.Pending && !m.Failed:
+							// 群发出的消息：已读 x/n（x=读过的人数，n=除我外的在册成员数）。
+							x := a.groupReadCounts[m.ID]
+							ui.Textf(c, "已读 %d/%d", x, a.groupMembersN).FontSize(10).TextColor(muted)
+						case m.Dir == "out" && !m.Pending && !m.Failed:
 							readStateIcon(c, m.Read, p.onAccent)
 						}
 					})

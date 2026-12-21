@@ -90,6 +90,14 @@ type Hub struct {
 	OnConflict func(req ConflictRequest) ConflictDecision
 	// OnNotice 用于把传输被拒等提示送回 UI（在 goroutine 上触发）。
 	OnNotice func(text string)
+	// OnGroupEvent 在群列表/成员/状态发生变化时触发（goroutine 上）：
+	// groupID 是变化的群，界面据此刷新侧栏与群成员面板。
+	OnGroupEvent func(groupID string)
+
+	// 群聊（阶段 4）：逐收件人投递状态与「暂时解不开」的群信封暂存，
+	// 见 group.go。groupStash 由 relayMu 保护。
+	groupDelivery groupDelivery
+	groupStash    map[string]*groupStashEntry
 
 	listenMu   sync.Mutex
 	listener   net.Listener
@@ -352,6 +360,7 @@ type inbound struct {
 	r     *bufio.Reader // 读 hello 用的 reader：其中可能已缓冲对端流水发来的 key-init，必须带进会话
 	hello *proto.Frame
 	dh    cryptoenvelope.Hello
+	timer *time.Timer // 同意窗口到期即拒绝；答复时停掉，避免挂着整棵会话树跑 300 秒
 }
 
 // helloFrame 构造带协议版本与签名密钥材料的本机握手帧。
@@ -459,8 +468,9 @@ func (h *Hub) acceptInbound(raw net.Conn) {
 	}
 
 	// 5 分钟内没有答复就关闭（给用户足够时间注意弹窗）。
-	timer := time.AfterFunc(300*time.Second, func() { h.Respond(req.id, false) })
-	_ = timer
+	// 计时器存在请求上，答复/到期时停掉——否则每个未答复的入连都挂着一颗
+	// 300 秒的定时器（测试里成百上千个入连会拖到超时）。
+	req.timer = time.AfterFunc(300*time.Second, func() { h.Respond(req.id, false) })
 
 	if h.OnPairRequest != nil {
 		h.OnPairRequest(PairRequest{ID: req.id, Name: hello.Name, FP: peerFP, Addr: tlsConn.RemoteAddr().String()})
@@ -477,6 +487,9 @@ func (h *Hub) Respond(id string, allow bool) error {
 	h.pendMu.Unlock()
 	if !ok {
 		return errors.New("请求不存在或已处理")
+	}
+	if req.timer != nil {
+		req.timer.Stop()
 	}
 	if !allow {
 		_ = req.tls.Close()
@@ -1725,6 +1738,21 @@ func (s *session) handleFrame(frame *proto.Frame) {
 	case proto.TypeRelayInfo:
 		// 对端公告它在中继上的离线收件地址（密文会话内，身份已认证）。
 		s.handleRelayInfo(frame)
+	case proto.TypeGroupEnvelope:
+		// 群密文信封经直连透传：外层会话信封已经证明对端身份与链路完整性，
+		// 内层群信封再按群密钥/签名/成员资格受理（见 group.go）。
+		if len(frame.Envelope) == 0 {
+			return
+		}
+		var env cryptoenvelope.Envelope
+		if err := json.Unmarshal(frame.Envelope, &env); err != nil {
+			return
+		}
+		s.hub.recvGroupEnvelope(frame.Envelope, &env)
+	case proto.TypeGroupState:
+		// 群状态（成员快照 + epoch 密钥）：会话信封已认证发送者身份，
+		// recvGroupState 里再按「只有创建者可管理」的群语义校验。
+		s.hub.recvGroupState(s.fp, frame)
 	case proto.TypeRename:
 		// 对端改了设备名：更新本机记录（保留备注），刷新界面。
 		if frame.Name != "" && frame.Name != s.name {

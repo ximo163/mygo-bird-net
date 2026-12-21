@@ -97,16 +97,15 @@ func (s *Store) ClearRelayConfig() error {
 // bundle 里的轮换预密钥会过期，在线会话是唯一的刷新渠道）。材料来自已认证
 // 的 TLS 会话（证书绑定指纹、bundle 验签通过），因此同时记 bundle_verified=1
 // ——群聊邀请的前置条件「已验证签名 prekey bundle」由此成立。
+// 只做 UPDATE、不 INSERT：调用方（cachePeerCrypto）只在已建立的会话上触发，
+// 而拨号/同意的两条路径都在会话注册前落库了联系人（见 Respond/connect）。
+// 静默插出一行空资料联系人反而会掩盖「材料来自非联系人」的异常。
 func (s *Store) SaveRelayPeerCrypto(fp string, pubKey []byte, deviceID string, bundle []byte) {
 	if fp == "" {
 		return
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, err := s.db.Exec(`INSERT OR IGNORE INTO contacts(fp, added_at) VALUES(?, ?)`, fp, time.Now().Format(time.RFC3339)); err != nil {
-		log.Printf("缓存对端加密材料失败: %v", err)
-		return
-	}
 	if _, err := s.db.Exec(`UPDATE contacts SET pubkey = ?, device_id = ?, bundle = ?, bundle_verified = 1 WHERE fp = ?`,
 		pubKey, deviceID, bundle, fp); err != nil {
 		log.Printf("缓存对端加密材料失败: %v", err)
@@ -122,10 +121,6 @@ func (s *Store) SaveRelayPeerRoute(fp, url, pin, handle, cap string) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, err := s.db.Exec(`INSERT OR IGNORE INTO contacts(fp, added_at) VALUES(?, ?)`, fp, time.Now().Format(time.RFC3339)); err != nil {
-		log.Printf("保存对端中继地址失败: %v", err)
-		return
-	}
 	if _, err := s.db.Exec(`UPDATE contacts SET relay_url = ?, relay_pin = ?, relay_handle = ?, relay_cap = ? WHERE fp = ?`,
 		url, pin, handle, cap, fp); err != nil {
 		log.Printf("保存对端中继地址失败: %v", err)
@@ -456,11 +451,13 @@ func (h *Hub) trySubmitOutbox(e relayOutboxEntry) {
 	if !ok {
 		// 对方的中继材料没了（删好友等）：再投递也没有意义。
 		h.store.DropRelayOutbox(e.Seq)
+		h.onRelayGaveUp(e.Peer, e.MsgID)
 		return
 	}
 	client, err := relayclient.New(peer.RelayURL, peer.RelayPin)
 	if err != nil {
 		h.store.DropRelayOutbox(e.Seq)
+		h.onRelayGaveUp(e.Peer, e.MsgID)
 		return
 	}
 	if err := client.Submit(peer.Handle, peer.Cap, e.MsgID, e.Envelope, relayDialTimeout); err != nil {
@@ -468,6 +465,7 @@ func (h *Hub) trySubmitOutbox(e relayOutboxEntry) {
 		return
 	}
 	h.store.DropRelayOutbox(e.Seq)
+	h.onRelayStored(e.Peer, e.MsgID)
 }
 
 // relayOutboxLoop 是离线投递的后台循环：定时扫到期队列项逐条尝试。
@@ -563,15 +561,23 @@ func (h *Hub) relayPollLoop(stop chan struct{}) {
 }
 
 // processRelayMessage 处理一封取回的离线信封：解得开且是文本就落库上屏；
-// 其余情况（垃圾 / 解不开 / 非文本业务帧）都只记录日志语义上的丢弃——
-// 调用方对所有取回消息一律 ack（见 relayPollLoop 注释）。
+// 群密文信封（mode=group）走群受理管线；离线群状态帧（ECIES 里装着
+// group-state）应用成员/密钥变更。其余情况（垃圾 / 解不开 / 非文本业务帧）
+// 都只记录日志语义上的丢弃——调用方对所有取回消息一律 ack（见
+// relayPollLoop 注释）；群消息在「短事务落库成功」后才算受理（见 group.go）。
 func (h *Hub) processRelayMessage(m relay.Message) {
 	var env cryptoenvelope.Envelope
 	if err := json.Unmarshal(m.Envelope, &env); err != nil {
 		return // 不是信封 JSON：垃圾，确认丢弃
 	}
+	if env.Mode == cryptoenvelope.ModeGroup {
+		// 群密文信封：验签/验密钥/验成员/去重/落库全在 recvGroupEnvelope
+		// 里做，任何一步失败只丢这一条（中继 ack 走幂等去重）。
+		h.recvGroupEnvelope(m.Envelope, &env)
+		return
+	}
 	if env.Mode != "prekey" {
-		return // 不是离线信封：本阶段只收离线私聊，确认丢弃
+		return // 不是离线信封：确认丢弃
 	}
 	plain, senderFP, ok := h.tryOpenOffline(&env)
 	if !ok {
@@ -581,8 +587,14 @@ func (h *Hub) processRelayMessage(m relay.Message) {
 	if err := json.Unmarshal(plain, &frame); err != nil {
 		return
 	}
-	// 阶段 3 只支持离线文本；其它业务帧（file-offer/folder 等）不在离线
-	// 通道受理——但它们是合法密封内容，确认丢弃而不是占配额。
+	// 离线群状态帧（ECIES 密封的点对点群密钥/成员快照）：发送者身份已由
+	// ECIES 验签绑定到联系人，recvGroupState 里再按群语义校验。
+	if frame.Type == proto.TypeGroupState {
+		h.recvGroupState(senderFP, &frame)
+		return
+	}
+	// 其它业务帧（file-offer/folder 等）不在离线通道受理——但它们是合法
+	// 密封内容，确认丢弃而不是占配额。
 	if frame.Type != proto.TypeText || strings.TrimSpace(frame.Text) == "" {
 		return
 	}
