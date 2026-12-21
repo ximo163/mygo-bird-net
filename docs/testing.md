@@ -33,6 +33,8 @@
 | `TestRenamePropagation` | SetName 广播 rename，对端更新 Name 且不动 Alias |
 | `TestKnownContactAutoAccept` | 已是好友重连：自动同意，不再弹请求，状态即时上线 |
 | `TestReconnectStopsOnFingerprintChange` | 同一保存地址出现新身份：自动重连撞上指纹不匹配 → 提示重新确认恰好一次并停止反复拨号、绝不与新身份建会话、原联系人保留待确认 |
+| `TestRestartSameDirRestoresBothSides` | issue #33 对照组：A 退出后同数据目录原地重启（无任何持久化状态损坏）→ 双向在线恢复、A 给 B 发消息直连送达、不弹同意——钉住「重启 → 重连」机器本身无恙 |
+| `TestRestartReconnectAfterRename` | **issue #33 根因守卫**：双方各自改设备名后，对端处理 rename 帧只许更新 Name——修复前处理器用只有 Name 的记录整行 UPSERT，把通讯录里唯一持久化的可重连地址 `contacts.addr` 抹空（改名当下双在线无感，重启后自动重连互相拨不出，双向在线永久卡死、发消息落离线路径报「没有对方的中继收件地址或加密材料」）；测试随后按字面场景重启 A，断言地址保留、双向恢复在线、消息直连送达、不弹同意 |
 | `TestSelfConnectRejected` | 连自己：报「不能添加自己」，不建联系人 |
 | `TestRandomDeviceName` | 随机名不重复、重开不变、改名持久化 |
 | `TestContactPersistence` | Store 重开后联系人仍在（注意用假指纹，真指纹会被自连清理） |
