@@ -491,6 +491,46 @@ func TestE2ERateLimit(t *testing.T) {
 	}
 }
 
+// TestE2ECancelRateLimit cancel 同样耗限流令牌：连续 cancel 抽干小令牌桶后，
+// 下一次被限流拒绝（修复前 cancel 不过闸，持 capability 者可高频撤回制造
+// SQLite 写路径 churn）。对照组：限流余量耗尽时 poll/ack 不受影响——它们
+// 本来就不耗令牌，维持现状。
+func TestE2ECancelRateLimit(t *testing.T) {
+	srv, _ := newE2EServer(t, relay.Options{Rate: 1, Burst: 2})
+	c := e2eClient(t, srv)
+	creds := mustCreds(t)
+	mustRegister(t, c, creds) // 1 token（桶 2→1）
+
+	// 连续 cancel 第 1 次：拿到最后一个令牌、过闸进到业务层——目标消息不存在，
+	// 按撤回语义报「无法撤回」而不是限流错。
+	err := c.Cancel(creds.Handle, creds.Capability, "never-submitted", 5*time.Second) // 1 token（桶空）
+	if err == nil || !strings.Contains(err.Error(), "无法撤回") {
+		t.Fatalf("第 1 次 cancel 应过闸后按撤回语义报错，得到 %v", err)
+	}
+	// 连续 cancel 第 2 次：桶空，被限流拒绝——修复前这里仍会报「无法撤回」。
+	err = c.Cancel(creds.Handle, creds.Capability, "never-submitted", 5*time.Second)
+	if err == nil || !strings.Contains(err.Error(), "频繁") {
+		t.Fatalf("桶空后的连续 cancel 应被限流拒绝，得到 %v", err)
+	}
+
+	// 对照组：poll/ack 不耗令牌，限流下照常工作。等桶补回一个令牌完成邮箱认证
+	//（auth-response 耗令牌），随后在限流余量重新见底时 poll/ack 不受影响。
+	time.Sleep(1100 * time.Millisecond)
+	conn, err := c.Connect(creds, 5*time.Second)
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer conn.Close()
+	if msgs, err := conn.Poll(10); err != nil {
+		t.Fatalf("限流下 poll 不应受影响: %v", err)
+	} else if len(msgs) != 0 {
+		t.Fatalf("未被投递过的邮箱 poll 应为空，得到 %d 条", len(msgs))
+	}
+	if err := conn.Ack([]string{"never-submitted"}); err != nil {
+		t.Fatalf("限流下 ack 不应受影响: %v", err)
+	}
+}
+
 // TestE2EPinStableAcrossRestart 同一数据目录重启：pin 不变（身份密钥持久化）。
 func TestE2EPinStableAcrossRestart(t *testing.T) {
 	dir := t.TempDir()

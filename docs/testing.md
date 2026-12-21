@@ -93,7 +93,7 @@
 | `TestE2ECiphertextOnlyStorage` | **密文存储验证**：投递密文 + 尝试明文后扫描 relay.db/WAL——secret/capability/正文/文件名/路径/群名哨兵全部不得出现；反向佐证密文摘要确实在库（扫描有效） |
 | `TestE2EAuthFailure` | 错误 secret、未注册邮箱认证失败；未认证 poll/ack/revoke 协议层拒绝（裸连接验证服务端防线） |
 | `TestE2EWrongPin` | **错误 pin 全失败路径**：Ping/Register/Connect/Submit 全部在建连阶段失败（`ErrPinMismatch`），正确 pin 对照组能通 |
-| `TestE2EWrongCapability` / `TestE2EQuota` / `TestE2ETTL` / `TestE2ECancelAndRevoke` / `TestE2EGroupAdminUnimplemented` / `TestE2ERateLimit` / `TestE2EPinStableAcrossRestart` | 错误 capability 拒绝、服务端配额生效、短 TTL 过期取不出、撤回与吊销全路径、group-admin 显式未启用、限流令牌桶、同数据目录重启 pin 不变 |
+| `TestE2EWrongCapability` / `TestE2EQuota` / `TestE2ETTL` / `TestE2ECancelAndRevoke` / `TestE2EGroupAdminUnimplemented` / `TestE2ERateLimit` / `TestE2ECancelRateLimit` / `TestE2EPinStableAcrossRestart` | 错误 capability 拒绝、服务端配额生效、短 TTL 过期取不出、撤回与吊销全路径、group-admin 显式未启用、限流令牌桶、**cancel 亦耗限流令牌**（连续撤回抽干小桶后被拒；对照组 poll/ack 不耗令牌不受限流影响）、同数据目录重启 pin 不变 |
 
 ## 中继客户端测试（internal/relayclient/client_test.go）
 
