@@ -25,6 +25,14 @@ agent 会一直错下去。**AGENTS.md 是本仓对一切 AI 助手的强制约�
 动手前按 AGENTS.md 规则一读 `docs/` 对应分册（任务类型→必读分册的对照表在
 AGENTS.md）；架构总览与线程模型见 `docs/architecture.md`。
 
+**UI 参照项目**：本应用的 UI 就是参照官方示例 **mygo-music**（调色板系统、
+SVG 网格图标、组件动画、隐藏标题栏自绘顶栏、布局结构；README「UI 标准遵循
+官方 mygo-music 示例实践」即指此）。流水线任务容器里它经编排器
+`reference_repos` 自动落在 **`/work/refs/mygo-music/`**（只读、不进提交）——
+写 UI/动画/组件前先看它怎么做的，照它的形状写；结构问题参照它的仓库布局
+（薄 main.go + internal/app 单包 + 领域包）。详见 AGENTS.md 规则一的
+「UI 参照项目」节。
+
 ## 怎么编译和测试
 
     go build ./...            # 纯 Go 无 cgo，Linux 容器可编译（接线时已验证）
