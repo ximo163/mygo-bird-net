@@ -91,7 +91,7 @@ hello 互认之后、业务帧启动之前，会话必须完成 X25519 密钥协
 
 ### 接收
 
-`readLoop` 分发各帧：`text` 落盘 + 回调（带 ID，老版本对端不带 ID 就本机生成，只是没有回执）；`read` 帧由 `recvRead` 处理——`Store.MarkMsgsRead` 按 ID 标记已读并回调 `OnRead`；`group-envelope` / `group-state` 帧分流到群受理管道（见 [group.go](#groupgo--去中心化群聊)）；文件帧由 `beginRecv`/`recvChunk`/`endRecv`/`recvResume`/`recvSkip` 处理。`beginRecv` 先做空间预检（`spaceEnough`，Windows `GetDiskFreeSpaceEx` / Unix `Statfs`，预留 1 MiB）与同名决策，再回 `file-reply`，不足直接 `reject` 且不创建任何文件。`folder` 帧由 `handleFolder` 处理：begin 按**文件夹总字节数**一次性预检、决定整个文件夹的同名策略（只弹一次窗），dir 建子目录（含空目录），end 记一条 `Kind=folder` 消息；文件夹内文件按 RelPath 落盘、不单独记消息，RelPath 做 `..` 逃逸校验。
+`readLoop` 分发各帧：`text` 落盘 + 回调（带 ID，老版本对端不带 ID 就本机生成，只是没有回执）；`read` 帧由 `recvRead` 处理——`Store.MarkMsgsRead` 按 ID 标记已读并回调 `OnRead`；`group-envelope` / `group-state` 帧分流到群受理管道（见 [group.go](#groupgo)）；文件帧由 `beginRecv`/`recvChunk`/`endRecv`/`recvResume`/`recvSkip` 处理。`beginRecv` 先做空间预检（`spaceEnough`，Windows `GetDiskFreeSpaceEx` / Unix `Statfs`，预留 1 MiB）与同名决策，再回 `file-reply`，不足直接 `reject` 且不创建任何文件。`folder` 帧由 `handleFolder` 处理：begin 按**文件夹总字节数**一次性预检、决定整个文件夹的同名策略（只弹一次窗），dir 建子目录（含空目录），end 记一条 `Kind=folder` 消息；文件夹内文件按 RelPath 落盘、不单独记消息，RelPath 做 `..` 逃逸校验。
 
 `recvResume` 打开已有半成品并 `Seek` 到断点；`recvSkip` 保留原文件一个字节都不写；`cleanupRecv` 断开时只关句柄、**保留半成品**供下次续传，对端目录里多出来的文件一律不动。
 
@@ -141,7 +141,7 @@ Msg{ ID, Dir, Kind, Text, Name, Size, Path, At, Read, Pending, Failed,
      SenderFP, SenderDeviceID, GroupEpoch } // v2 起：发送者归属与群密钥世代
 ```
 
-当前 schema 版本为 **v2**（`meta.schema_version`；v1 是引导基线，迁移机制见下文 [migrate.go](#migratego--schema-迁移-runner)）。
+当前 schema 版本为 **v2**（`meta.schema_version`；v1 是引导基线，迁移机制见下文 [migrate.go](#migratego-schema-runner)）。
 
 | 表 | 内容 |
 |---|---|
@@ -187,7 +187,7 @@ Msg{ ID, Dir, Kind, Text, Name, Size, Path, At, Read, Pending, Failed,
 
 私聊中继是**可选项**：对端在线时永远走直连；对方不在线时，若手头有它的中继收件地址（`relay-info`）与签名密钥 bundle，文本消息用 ECIES 信封密封后投进它在中继上的邮箱。协议与部署见[协议与流程](../protocol.md)「密文中继协议」节、[中继部署](../relay-deploy.md)；客户端封装见 [internal/relayclient](relayclient.md)。
 
-存储已并入正式 schema：`relay_config` / `relay_outbox` 两表建库即有；每个联系人的加密材料与投递地址存 `contacts` 正式列（v1→v2 迁移把阶段 3 的临时表 `relay_peers` 合并进去后删除，孤儿指纹先补成行不静默丢失——见 [migrate.go](#migratego--schema-迁移-runner)）。`SaveRelayPeerCrypto` / `RelayPeer` 等 API 在 contacts 列上读写。
+存储已并入正式 schema：`relay_config` / `relay_outbox` 两表建库即有；每个联系人的加密材料与投递地址存 `contacts` 正式列（v1→v2 迁移把阶段 3 的临时表 `relay_peers` 合并进去后删除，孤儿指纹先补成行不静默丢失——见 [migrate.go](#migratego-schema-runner)）。`SaveRelayPeerCrypto` / `RelayPeer` 等 API 在 contacts 列上读写。
 
 | API | 说明 |
 |---|---|
@@ -200,7 +200,7 @@ Msg{ ID, Dir, Kind, Text, Name, Size, Path, At, Read, Pending, Failed,
 
 **加密材料缓存**：每次直连握手后缓存对端公钥/deviceId/签名 bundle（`cachePeerCrypto`）——轮换预密钥会过期，在线会话是唯一的刷新渠道；从来没直连过的联系人无法离线投递。
 
-中继接收管道按信封 `mode` 分流：`prekey` 走私聊文本落库；`group` 走群消息受理管道（`recvGroupEnvelope`，见 [group.go](#groupgo--去中心化群聊)）；解出的 ECIES 明文若是 `group-state` 帧则走群状态受理（`recvGroupState`）。
+中继接收管道按信封 `mode` 分流：`prekey` 走私聊文本落库；`group` 走群消息受理管道（`recvGroupEnvelope`，见 [group.go](#groupgo)）；解出的 ECIES 明文若是 `group-state` 帧则走群状态受理（`recvGroupState`）。
 
 ## migrate.go —— schema 迁移 runner
 
