@@ -43,14 +43,18 @@ type Msg struct {
 	Read    bool   `json:"read,omitempty"`    // 发出的消息：对方已读（单对钩→双对钩）
 	Pending bool   `json:"pending,omitempty"` // 仅 UI：传输中的占位气泡（不落盘，完成后按 ID 原位替换）
 	Failed  bool   `json:"failed,omitempty"`  // 仅 UI：这次传输失败了（不落盘）
+
+	// 群消息的发送者归属（schema v2 起落库；单聊里 in=对端、out=本机）。
+	SenderFP       string `json:"senderFp,omitempty"`
+	SenderDeviceID string `json:"senderDev,omitempty"`
+	GroupEpoch     int    `json:"groupEpoch,omitempty"`
 }
 
 // Store 管理本地留存：联系人、聊天记录、传输任务与收到的文件。
 //
 // 结构化数据全部落在 base 下的单个 SQLite 文件 birdnet.db（WAL 模式）。
 // Windows 的 base 是 exe 同级 BirdNetData/，文件本体仍单独放在 downloadsDir
-// （exe 同级 downloads/），库里只存路径与大小。对外 API 与旧版 JSON 存储完全一致，
-// 调用方（Hub / 界面层）无需改动。
+// （exe 同级 downloads/），库里只存路径与大小。
 //
 // 并发模型：SQLite 是单写者，s.mu 只用来把写事务串行化；读操作不加锁，
 // 靠 WAL 快照与写事务并发执行。事务里只放几条 SQL，绝不做文件/网络 IO。
@@ -58,15 +62,17 @@ type Store struct {
 	mu           sync.Mutex // 串行化写事务（读不受影响）
 	base         string
 	downloadsDir string
+	ownerFP      string // 本机指纹：消息回填与落库时「发出消息」的发送者
 	db           *sql.DB
 	closed       bool
 }
 
 const dbFileName = "birdnet.db"
 
-// dbSchema 一次把当前功能与后续群聊 / BT 需要的表都建好，避免二次迁移。
-// 单聊的 conv_id 就是对端指纹；conversation_members / read_receipts /
-// files / transfer_pieces 是群聊与 BT 阶段的预留结构，当前不写入。
+// dbSchema 是 v1 引导基线：新装机器先建出这一套，再由 migrate.go 的迁移
+// runner 升到当前版本（schemaVersion）。历史小版本的形状差异（如阶段 3 的
+// 临时表 relay_peers）由迁移步骤自己兼容，这里不再创建。conversation_members
+// / read_receipts / files / transfer_pieces 在 v1 就是预留结构，v2 起启用。
 const dbSchema = `
 CREATE TABLE IF NOT EXISTS meta (
   key TEXT PRIMARY KEY,
@@ -161,17 +167,6 @@ CREATE TABLE IF NOT EXISTS relay_config (
   secret TEXT NOT NULL DEFAULT '',
   capability TEXT NOT NULL DEFAULT ''
 );
-CREATE TABLE IF NOT EXISTS relay_peers (
-  fp TEXT PRIMARY KEY,
-  pubkey BLOB,
-  device_id TEXT NOT NULL DEFAULT '',
-  bundle BLOB,
-  relay_url TEXT NOT NULL DEFAULT '',
-  relay_pin TEXT NOT NULL DEFAULT '',
-  relay_handle TEXT NOT NULL DEFAULT '',
-  relay_cap TEXT NOT NULL DEFAULT '',
-  updated_at TEXT NOT NULL DEFAULT ''
-);
 CREATE TABLE IF NOT EXISTS relay_outbox (
   seq INTEGER PRIMARY KEY AUTOINCREMENT,
   peer TEXT NOT NULL,
@@ -184,10 +179,14 @@ CREATE TABLE IF NOT EXISTS relay_outbox (
 );
 `
 
-// NewStore 打开 base 下的数据库；Windows 下 downloadsDir 是 exe 同级 downloads/，
-// 其余平台默认放在 base/downloads。首次运行会把 base 里的旧 JSON 数据
-// 一次性导入（见 legacy.go），导入成功后归档到 base/legacy-backup/。
-func NewStore(base string, windowsDownloads ...string) (*Store, error) {
+// NewStore 打开 base 下的数据库并把它升到当前 schema 版本；Windows 下
+// downloadsDir 是 exe 同级 downloads/，其余平台默认放在 base/downloads。
+// ownerFP 是本机指纹：v1 旧库迁移时回填发出消息的发送者、此后写入消息时
+// 「发出」方向的发送者归属都用它。首次运行会把 base 里的旧 JSON 数据一次
+// 性导入（见 legacy.go），导入成功后归档到 base/legacy-backup/；对旧库做
+// 结构迁移前会在 base/backups/ 下生成完整备份（见 migrate.go）。任一步失败
+// 都返回错误——调用方把它当启动错误冒泡，绝不带病运行。
+func NewStore(base string, ownerFP string, windowsDownloads ...string) (*Store, error) {
 	downloadsDir := filepath.Join(base, "downloads")
 	if runtime.GOOS == "windows" && len(windowsDownloads) > 0 {
 		downloadsDir = windowsDownloads[0]
@@ -224,7 +223,7 @@ func NewStore(base string, windowsDownloads ...string) (*Store, error) {
 			return nil, fmt.Errorf("设置 %s 失败: %w", pragma, err)
 		}
 	}
-	s := &Store{base: base, downloadsDir: downloadsDir, db: db}
+	s := &Store{base: base, downloadsDir: downloadsDir, ownerFP: ownerFP, db: db}
 	if err := s.initSchema(); err != nil {
 		_ = db.Close()
 		return nil, err
@@ -233,9 +232,14 @@ func NewStore(base string, windowsDownloads ...string) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	if err := s.migrateSchema(ownerFP); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	if err := s.pruneExpiredXfers(); err != nil {
 		log.Printf("清理过期传输任务失败: %v", err)
 	}
+	s.pruneExpiredCrypto()
 	return s, nil
 }
 
@@ -357,9 +361,19 @@ func (s *Store) RemoveContact(fp string) error {
 // ---- 聊天记录 ----
 
 // AppendMsg 追加一条聊天记录。事务里只写两条 SQL，不做任何 IO。
+// 单聊的发送者归属自动落库：收到的消息发送者是对端（conv_id 即对端指纹），
+// 发出的消息发送者是本机；群消息走 AppendGroupMsg（发送者在密文里自报）。
 func (s *Store) AppendMsg(fp string, m Msg) {
 	if m.At == "" {
 		m.At = time.Now().Format(time.RFC3339)
+	}
+	if m.SenderFP == "" {
+		switch m.Dir {
+		case "in":
+			m.SenderFP = fp
+		case "out":
+			m.SenderFP = s.ownerFP
+		}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -374,10 +388,10 @@ func (s *Store) AppendMsg(fp string, m Msg) {
 		return
 	}
 	if _, err := tx.Exec(`INSERT INTO messages
-		(conv_id, msg_id, dir, kind, text, name, path, size, at, read, pending, failed)
-		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		(conv_id, msg_id, dir, kind, text, name, path, size, at, read, pending, failed, sender_fp)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		fp, m.ID, m.Dir, m.Kind, m.Text, m.Name, m.Path, m.Size, m.At,
-		boolInt(m.Read), boolInt(m.Pending), boolInt(m.Failed)); err != nil {
+		boolInt(m.Read), boolInt(m.Pending), boolInt(m.Failed), m.SenderFP); err != nil {
 		log.Printf("追加消息失败: %v", err)
 		return
 	}
@@ -429,10 +443,10 @@ func placeholders(n int) string {
 	return strings.TrimSuffix(strings.Repeat("?,", n), ",")
 }
 
-// History 返回某联系人的最近 limit 条记录（时间正序）。
-// 走 (conv_id, seq DESC) 索引，limit<=0 时返回全部。
+// History 返回某会话的最近 limit 条记录（时间正序）。单聊与群聊共用：
+// conv_id 是对端指纹或群 ID。走 (conv_id, seq DESC) 索引，limit<=0 时返回全部。
 func (s *Store) History(fp string, limit int) []Msg {
-	q := `SELECT msg_id, dir, kind, text, name, path, size, at, read, pending, failed
+	q := `SELECT msg_id, dir, kind, text, name, path, size, at, read, pending, failed, sender_fp, sender_device_id, group_epoch
 		FROM messages WHERE conv_id = ? ORDER BY seq DESC`
 	args := []any{fp}
 	if limit > 0 {
@@ -450,7 +464,7 @@ func (s *Store) History(fp string, limit int) []Msg {
 		var m Msg
 		var read, pending, failed int
 		if err := rows.Scan(&m.ID, &m.Dir, &m.Kind, &m.Text, &m.Name, &m.Path, &m.Size,
-			&m.At, &read, &pending, &failed); err != nil {
+			&m.At, &read, &pending, &failed, &m.SenderFP, &m.SenderDeviceID, &m.GroupEpoch); err != nil {
 			continue
 		}
 		m.Read, m.Pending, m.Failed = read != 0, pending != 0, failed != 0

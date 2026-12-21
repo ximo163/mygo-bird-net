@@ -50,10 +50,10 @@ func (s *Store) importLegacy() error {
 	if err := importHistory(tx, s.base); err != nil {
 		return err
 	}
-	for _, kv := range [][2]string{{"legacy_migrated", "1"}, {"schema_version", "1"}} {
-		if _, err := tx.Exec(`INSERT OR REPLACE INTO meta(key, value) VALUES(?, ?)`, kv[0], kv[1]); err != nil {
-			return err
-		}
+	// 只写 legacy_migrated；schema_version 归 migrate.go 的迁移 runner 维护
+	// （两个标记职责不同：前者表示旧 JSON 已导入，后者表示库结构版本）。
+	if _, err := tx.Exec(`INSERT OR REPLACE INTO meta(key, value) VALUES('legacy_migrated', '1')`); err != nil {
+		return err
 	}
 	if err := tx.Commit(); err != nil {
 		return err

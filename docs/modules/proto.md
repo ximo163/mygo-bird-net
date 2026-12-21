@@ -1,6 +1,6 @@
 # internal/proto（传输帧）
 
-应用层协议的编解码：**一行 JSON 经 TLS 收发，换行分隔**（JSONL over TLS）。文件分块的二进制数据由 JSON 序列化自动 base64。本包只有三个函数和一个结构体，无状态。
+应用层协议的编解码：**一行 JSON 经 TLS 收发，换行分隔**（JSONL over TLS）。文件分块的二进制数据由 JSON 序列化自动 base64。本包只有三个函数和几个纯数据结构，无状态。
 
 帧分两层：**握手帧**（`hello` / `key-init` / `key-confirm`，明文但 hello 携带签名密钥材料）与**信封帧**（`envelope`，握手完成后一切业务帧的唯一载体——业务帧密封后线上不再单独出现，详见[协议与流程](../protocol.md)的「应用层密文信封」节）。
 
@@ -44,7 +44,25 @@ type Frame struct {
     RelayPin        string `json:"relayPin,omitempty"`        // 中继证书 SPKI 的 SHA-256（hex）
     RelayHandle     string `json:"relayHandle,omitempty"`     // 对端在中继上的收件邮箱句柄
     RelayCapability string `json:"relayCapability,omitempty"` // 向该邮箱投递的 scoped capability
+    // group-state（群状态帧，经会话信封或 ECIES 点对点密封传输，群成员/密钥同步）：
+    GroupID        string        `json:"groupId,omitempty"`        // 群 ID（g: 前缀）
+    GroupTitle     string        `json:"groupTitle,omitempty"`     // 群名称（改名/建群时携带）
+    GroupEpoch     uint32        `json:"groupEpoch,omitempty"`     // 本状态对应的群密钥世代
+    GroupRevision  int64         `json:"groupRev,omitempty"`       // 成员/状态变更序号（每次变更 +1）
+    GroupCreator   string        `json:"groupCreator,omitempty"`   // 创建者指纹（群生命周期内不变）
+    GroupOwnerless bool          `json:"groupOwnerless,omitempty"` // 创建者已退出：管理暂停
+    GroupMembers   []GroupMember `json:"groupMembers,omitempty"`   // 成员快照（含 left 状态）
+    GroupKey       []byte        `json:"groupKey,omitempty"`       // epoch 群密钥（32 字节，只经点对点密封出现）
 }
+
+// GroupMember 是群成员快照里的一名成员（group-state 帧）：
+//   FP 成员指纹（证书派生）/ Name 设备名 / DeviceID 设备 ID / Role（creator/member）/ State（member/left）
+
+// GroupPayload 是群密文信封（envelope mode=group）里的明文负载，不经 Frame 传输——
+// 它密封在群信封内层：Type（text 群文本 / read 已读回执）、SenderFP 与 SenderPub
+// （自报指纹 + Ed25519 公钥，公钥 SHA-256 必须等于自报指纹，自证身份，并对
+// 「域+群ID+epoch+序号+明文」签名）、SenderDev / SenderName、ID 与 Text（text）、
+// Read（read：已读的消息 ID 列表）。
 ```
 
 ## 帧类型
@@ -69,6 +87,8 @@ type Frame struct {
 | `folder-reply` | ← 接收方 | 文件夹预检应答：send / reject（空间不足整包拒绝） | ID / Action / Reason |
 | `xfer` | 双向 | 握手后交换未完成任务表：本机没接收完的传输 ID 列表，对端据此自动续传 | Action(state) / Xfers |
 | `relay-info` | → 对端 | 本机中继收件地址公告（离线消息可经此投递；只经密文会话传输） | RelayURL / RelayPin / RelayHandle / RelayCapability |
+| `group-state` | 创建者 → 各成员 | 群状态：成员快照 + epoch 群密钥 + revision（建群/邀请/移除/改名/退出公告；只经点对点密封信道传输——直连走会话信封，离线走 ECIES 信封投中继邮箱） | GroupID / GroupTitle / GroupEpoch / GroupRevision / GroupCreator / GroupOwnerless / GroupMembers / GroupKey |
+| `group-envelope` | 成员 → 成员 | 群密文信封经直连会话透传（Envelope 字段装群信封 JSON，外层仍是会话信封；离线路径不走本帧，群信封直接投中继邮箱） | Envelope（mode=group：内层为 GroupPayload） |
 | `bye` | 双向 | 断开 / 拒绝同意 / 「对方是自己」信号（Bye 带签名） | Bye / Signature / Reason |
 | `ping` | → 对端 | 30s 保活（90s 无帧判离线） | — |
 

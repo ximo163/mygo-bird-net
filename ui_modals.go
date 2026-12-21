@@ -5,6 +5,8 @@ import (
 	"strings"
 	"time"
 
+	"birdnet/internal/chat"
+
 	"github.com/egoist/mygo/ui"
 )
 
@@ -226,6 +228,166 @@ func (a *application) modals(c *ui.Context) {
 			if pillButton(c.Key("conflict-suffix"), iconFolderOpen, "新尾缀存放").Clicked() {
 				a.answerConflict("suffix")
 			}
+		})
+	})
+
+	// 新建群聊
+	a.animatedModal(c, "modal-create-group", &a.showCreateGroup, func() {
+		ui.Text(c, "新建群聊").FontSize(17).FontWeight(600)
+		ui.Column(c).Gap(8).Padding(10, 0).Children(func() {
+			ui.Text(c, "群名称").TextColor(p.muted)
+			ui.TextInput(c, &a.groupTitle).Placeholder("例如：周末爬山").AutoFocus()
+			if len(a.contacts) == 0 {
+				ui.Text(c, "还没有好友：先添加好友并直连配对一次，才能邀请入群").
+					FontSize(12).TextColor(p.muted)
+			} else {
+				ui.Text(c, "选择成员（至少一名；群密钥经已验证的加密材料点对点分发）").
+					FontSize(12).TextColor(p.muted)
+				ui.Scroll(c.Key("group-members-pick")).Width(340).Height(180).Children(func() {
+					ui.Column(c).Grow(1).Gap(2).Children(func() {
+						for _, ct := range a.contacts {
+							ct := ct
+							sel := a.groupSel[ct.FP]
+							ui.Row(c.Key("pick-" + ct.FP)).FillWidth().AlignItems(ui.Center).Children(func() {
+								cb := ui.Checkbox(c, &sel, displayName(ct))
+								if !a.invitable[ct.FP] {
+									cb.Disabled(true)
+								}
+								if a.groupSel[ct.FP] != sel {
+									a.groupSel[ct.FP] = sel
+								}
+								ui.Spacer(c)
+								if !a.invitable[ct.FP] {
+									ui.Text(c, "需先直连配对").FontSize(11).TextColor(p.faint).SingleLine()
+								}
+							})
+						}
+					})
+				})
+				ui.Text(c, "「需先直连配对」：还没有对方的已验证加密材料，群密钥发不过去；先与其互连一次再邀请。").
+					FontSize(11).TextColor(p.faint)
+			}
+			ui.Row(c).Gap(8).Justify(ui.End).Padding(4, 0).Children(func() {
+				if ui.PrimaryButton(c.Key("create"), "创建群聊").Clicked() {
+					a.createGroup()
+				}
+			})
+		})
+	})
+
+	// 群管理：成员列表 + 创建者管理（邀请/移除/改名）+ 退出。
+	a.animatedModal(c, "modal-group-manage", &a.showGroupManage, func() {
+		g, ok := a.currentGroup()
+		if !ok {
+			ui.Text(c, "群不存在").FontSize(15).TextColor(p.muted)
+			return
+		}
+		meFP := a.hub.Fingerprint()
+		isCreator := g.Creator == meFP
+		canManage := isCreator && !g.Ownerless
+		ui.Text(c, g.Title).FontSize(17).FontWeight(600).SingleLine().Shrink(1).MinWidth(0)
+		ui.Column(c).Gap(8).Padding(10, 0).Children(func() {
+			if g.Ownerless {
+				ui.Row(c.Key("ownerless-note")).Transition(reveal).Children(func() {
+					ui.Text(c, "创建者已退出：邀请、移除与改名已暂停，普通聊天继续；本群不会自动推选新管理员。").
+						FontSize(12).TextColor(p.muted)
+				})
+			}
+			// 成员列表（含已退出标注），人数多时可滚动。
+			memberN := 0
+			for _, m := range a.groupMembers {
+				if m.State == "member" {
+					memberN++
+				}
+			}
+			ui.Textf(c, "成员（%d 名在册）", memberN).TextColor(p.muted)
+			ui.Scroll(c.Key("group-members")).Width(340).Height(150).Children(func() {
+				ui.Column(c).Grow(1).Gap(2).Children(func() {
+					for _, m := range a.groupMembers {
+						m := m
+						ui.Row(c.Key("gm-" + m.FP)).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+							ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(1).Children(func() {
+								ui.Text(c, a.senderName(g.ID, m.FP)).FontSize(13).SingleLine().Shrink(1).MinWidth(0)
+								var tags []string
+								if m.FP == meFP {
+									tags = append(tags, "我")
+								}
+								if m.Role == "creator" {
+									tags = append(tags, "创建者")
+								}
+								switch m.State {
+								case "left":
+									tags = append(tags, "已退出")
+								case "removed":
+									tags = append(tags, "已被移除")
+								}
+								if len(tags) > 0 {
+									ui.Text(c, strings.Join(tags, " · ")).FontSize(11).TextColor(p.faint).SingleLine()
+								}
+							})
+							if canManage && m.State == "member" && m.FP != meFP {
+								if iconButton(c.Key("kick"), iconX, 13, p.danger, "移除 "+a.senderName(g.ID, m.FP)).Clicked() {
+									a.removeFromGroup(m.FP)
+								}
+							}
+						})
+					}
+				})
+			})
+			// 创建者管理区：邀请 / 改名。ownerless 或普通成员不显示。
+			if canManage {
+				ui.Text(c, "邀请新成员（入群后只收新消息）").TextColor(p.muted).Padding(4, 0, 0, 0)
+				inGroup := make(map[string]bool, len(a.groupMembers))
+				for _, m := range a.groupMembers {
+					if m.State == "member" {
+						inGroup[m.FP] = true
+					}
+				}
+				var candidates []chat.ContactInfo // 可邀请的联系人（在通讯录、不在群里、有可验证材料）
+				for _, ct := range a.contacts {
+					if a.invitable[ct.FP] && !inGroup[ct.FP] {
+						candidates = append(candidates, ct)
+					}
+				}
+				if len(candidates) == 0 {
+					ui.Text(c, "暂无可邀请的好友（需在通讯录、不在群里、且已直连配对过）").
+						FontSize(11.5).TextColor(p.faint)
+				} else {
+					ui.Scroll(c.Key("group-invite")).Width(340).Height(110).Children(func() {
+						ui.Column(c).Grow(1).Gap(2).Children(func() {
+							for _, ct := range candidates {
+								ct := ct
+								ui.Row(c.Key("inv-" + ct.FP)).FillWidth().AlignItems(ui.Center).Children(func() {
+									ui.Text(c, displayName(ct)).FontSize(13).Grow(1).Shrink(1).MinWidth(0).SingleLine()
+									if ui.Button(c.Key("invite"), "邀请").Clicked() {
+										a.inviteToGroup(ct.FP)
+									}
+								})
+							}
+						})
+					})
+				}
+				ui.Text(c, "群名称").TextColor(p.muted).Padding(4, 0, 0, 0)
+				ui.Row(c).Gap(8).Children(func() {
+					ui.TextInput(c, &a.renameTitle).Placeholder("新群名称").Grow(1)
+					if ui.Button(c.Key("rename"), "改名").Clicked() {
+						a.renameGroup()
+					}
+				})
+			} else if !isCreator {
+				ui.Text(c, "只有创建者可以管理成员与群名").FontSize(11.5).TextColor(p.faint)
+			}
+			// 退出群聊：创建者退出不解散群，只转入 ownerless。
+			ui.Column(c).Gap(4).Padding(6, 0, 0, 0).Children(func() {
+				if ui.Button(c.Key("leave"), "退出群聊").TextColor(p.danger).Clicked() {
+					a.leaveCurrentGroup()
+				}
+				if isCreator && !g.Ownerless {
+					ui.Text(c, "你是创建者：退出不会解散群，管理功能将暂停（群转为无创建者状态）。").
+						FontSize(11).TextColor(p.faint)
+				}
+			})
+			ui.Textf(c, "群 ID %s", g.ID).FontSize(11).TextColor(p.faint)
 		})
 	})
 }

@@ -77,6 +77,35 @@
 | `TestConfigureRelayPinImmutable` | pin 纪律：换 pin 重配必须显式拒绝；同地址重配沿用原邮箱；显式清除后可换中继并生成新邮箱 |
 | `TestRelayInfoFrameShape` | 未配置中继不产生 relay-info 帧；配置后帧携带 pin/handle/capability |
 
+## 群聊三客户端回环测试（internal/chat/group_test.go）
+
+**三个真实 Hub（TLS 回环两两直连）+ 真实 loopback 中继**：建群、状态分发、epoch 轮换、群信封封解、投递、落库全走真实路径（重复投递与拒收负路径用白盒构造信封直接喂受理管线）。
+
+| 测试 | 覆盖 |
+|---|---|
+| `TestGroupCreateChatAndPartialRead` | **验收主测**：建群（含邀请分发）→ 群文本送达两名成员（发送者归属正确）→ 逐收件人投递状态如实（在线 = delivered）→ **部分已读**：只有一人读时「已读 x」如实记 1，第二人读后变 2（按人记账不按回执次数） |
+| `TestGroupNewMemberNoHistory` | 新成员只收入群后的消息：邀请前进群的历史它看不到，老成员照常 |
+| `TestGroupRemoveMember` | 移除成员：世代轮换；留下的成员收到新快照（被移除者不在其中）；被移除者解不开新消息，且用旧世代密钥伪造/重发的消息因「发送者已不在册」被其他成员拒收 |
+| `TestGroupLeaveRotatesKey` | 普通成员退出：本地立即标 left、此后发送报错；创建者受理公告并轮换世代；留下的成员拿到新密钥照常聊天 |
+| `TestGroupCreatorLeavesOwnerless` | 创建者退出：群不解散、转 ownerless 公告到各成员；管理暂停（无人能邀请/移除/改名，含已退出的创建者本人）；普通聊天继续；成员仍可退出 |
+| `TestGroupOfflineViaRelay` | 离线群消息：入群状态经 ECIES 投中继邮箱；群文本逐成员提交——在线 = delivered、离线 = queued→stored；离线成员轮询取回 mode=group 信封落库；**中继库明文哨兵扫描**（密文存储验证） |
+| `TestGroupDuplicateDelivery` | 重复投递幂等：同一信封原文两次受理只落一条（envelope_dedup）；同消息 ID 重密封（不同 nonce/序号）被 `(conv_id, sender_fp, msg_id)` 唯一索引挡下 |
+| `TestGroupSeqMonotonic` | 群序号（crypto_replay）同发送者严格单调递增 |
+| `TestGroupNonMemberCannotSend` | 非成员/未受邀者不能发群消息；未知群的信封直接丢弃（不解、不炸） |
+| `TestGroupCreatorOfflineInvite` | 创建者离线时群照常运转：成员间互发不受影响（发送者逐成员提交，不经创建者中转）；离线创建者的投递状态不谎报 delivered |
+
+## schema 迁移测试（internal/chat/migrate_test.go）
+
+**真实 v1 旧库**（v1 引导基线手工建出，不带 schema_version 标记）走完整迁移 runner：
+
+| 测试 | 覆盖 |
+|---|---|
+| `TestMigrateV1ToV2` | **验收主测**：带用户数据的 v1 库迁到 v2——`backups/` 生成恰好 1 个迁移前备份且内容完整（3 条消息原样）；schema_version 落定；发送者按方向回填（收 = 对端指纹、发 = 本机）；同 ID 重复消息去重后只剩一条；唯一索引立得住（手工插重复被拒）；新表新列齐备 |
+| `TestMigrateRelayPeersMerge` | 阶段 3 形状的库：relay_peers 材料并入 contacts 正式列；不在通讯录的孤儿指纹补成行不丢失；表删除 |
+| `TestMigrateFailureRollback` | 迁移中途确定性失败：整体回滚——不留半个迁移的库（v2 列/新表都不在）、数据完好、schema_version 不落，错误明确写「已回滚」 |
+| `TestMigrateFreshInstallNoBackup` | 全新安装：引导基线无用户数据直接迁移，**不生成备份**（没有可失去的东西）；schema 落定 v2 |
+| `TestMigrateConfiguredRelayCountsAsUserData` | 只配过中继、没有任何消息的库也算用户数据，迁移前必须备份 |
+
 ## 中继服务测试（internal/relay）
 
 `relay_internal_test.go`（存储层单测，`nowFunc` 假时钟）+ `relay_e2e_test.go`（真实 TLS 回环端到端，明文拒绝测试按验收要求独立成测）：
@@ -147,6 +176,10 @@
 | `TestModalEntranceAnimation` | 弹窗入场动画**确实在播**：打开后 `Tester.Advance(60ms)` 前后比对 `Image().Pix` 像素必须变化，收敛后弹窗仍在（挡住「写了动画但被框架跳过」的假实现） |
 | `TestPortOccupiedDialog` | 端口占用弹窗渲染、点「使用此端口」回传输入值、关掉弹窗回传 0（不卡协商 goroutine） |
 | `TestListenPortPersist` | 固定监听端口写入 `settings` 表，重开 Hub 仍在 |
+| `TestCreateGroupModalRender` | 建群弹窗渲染：群名输入、成员勾选列表；无加密材料的联系人禁选并标注「需先直连配对」；勾选/取消勾选写回 `groupSel` |
+| `TestCreateGroupModalAction` | 点「创建群聊」真实建群：未选成员不落群（hub 校验至少一名成员）；勾选后库里真实出现群且成员在册 |
+| `TestGroupManageModalCreator` | 创建者视角群管理弹窗：成员列表/邀请/移除/改名/退出齐全且点击后真实落地（成员入册退册、群名变更）；创建者退出后群转 ownerless——管理区消失、显示管理暂停提示 |
+| `TestGroupManageModalMemberView` | 普通成员视角：只读成员列表 + 退出，无邀请/移除/改名入口；退出后自己的记录变 left |
 | QR 相关（main_qr_test.go） | `parseQR` 解析、`firewallCommand` 命令生成 |
 
 ## 冒烟测试（手动）

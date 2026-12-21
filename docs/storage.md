@@ -19,6 +19,7 @@ Windows：
 │   ├── birdnet.db-wal   # WAL 日志（运行时出现，最后一个连接关闭时 checkpoint）
 │   ├── birdnet.db-shm   # WAL 共享内存索引（运行时出现）
 │   ├── instance.lock    # 单实例锁（写有 PID，退出时删除）
+│   ├── backups/         # schema 迁移前的 VACUUM INTO 完整备份（仅升级旧库时生成）
 │   └── legacy-backup/   # 导入成功后归档的旧 JSON 数据（可选，旧版升级才有）
 │       ├── contacts.json
 │       ├── settings.json
@@ -62,28 +63,40 @@ Windows 由 `data_dir.go` 的 `dataDir()` 通过 `os.Executable()` 获取 exe �
 
 ### 表
 
+当前 schema 版本为 **v2**（`meta.schema_version`；v1 是引导基线，迁移机制见下一节）。
+
 | 表 | 内容 |
 |---|---|
 | `meta` | `legacy_migrated` / `schema_version` 标记 |
-| `contacts` | 联系人（`fp` 主键；`alias` 备注与 `name` 设备名独立字段） |
-| `conversations` | 会话：`id`（**单聊 = 对端指纹**）、`kind`（`direct`，群聊预留 `group`）、`title` |
-| `messages` | 消息：`seq` 自增主键、`conv_id`、`msg_id`、`dir`、`kind`、`text/name/path/size`、`at`、`read/pending/failed` |
+| `contacts` | 联系人（`fp` 主键；`alias` 备注与 `name` 设备名独立字段）。v2 起兼存中继材料：公钥 `pubkey` / `device_id` / 签名 `bundle` / `bundle_verified`（离线 ECIES 密封目标，直连配对时验签缓存）+ 对端中继地址 `relay_url` / `relay_pin` / `relay_handle` / `relay_cap`（relay-info 帧同步） |
+| `conversations` | 会话：`id`（**单聊 = 对端指纹，群聊 = `g:` 前缀群 ID**）、`kind`（`direct` / `group`）、`title`；v2 起群会话含 `creator` / `ownerless` / `revision` / `epoch`（群状态序号与密钥世代，`relay_handle` 为阶段 5 预留） |
+| `messages` | 消息：`seq` 自增主键、`conv_id`、`msg_id`、`dir`、`kind`、`text/name/path/size`、`at`、`read/pending/failed`；v2 起 `sender_fp` / `sender_device_id`（群消息归属，单聊也记录）、`group_epoch`（消息所属密钥世代）、`env_digest`（信封去重摘要），`share_id` / `xfer_id` 为阶段 5 预留 |
 | `conv_state` | 每会话的 `unread`、`last_read_seq`、`pinned` |
 | `settings` | 单行（`id=1`）：`conflict_policy` / `listen_port` |
-| `transfers` | 未完成的传输任务（断点续传锚点） |
+| `transfers` | 未完成的传输任务（断点续传锚点）；v2 起的 `conv_id` / `recipient` / `share_id` / `route` / `resume_state` 是阶段 5 预留列，当前不写入 |
 | `relay_config` | 本机中继配置单行（`id=1`）：URL / pin / 邮箱 `handle` / `secret` / `capability`——**凭证只存本机**，中继只存它们的哈希 |
-| `relay_peers` | 每个联系人的中继材料：公钥 / `device_id` / 签名 `bundle`（离线 ECIES 密封目标）+ 中继 `relay_url` / `relay_pin` / `relay_handle` / `relay_cap`（投递地址） |
-| `relay_outbox` | 待投递的离线消息：`peer` / `msg_id` / `envelope`（已密封信封 BLOB）/ 退避状态；`UNIQUE(peer, msg_id)` 入队幂等 |
-| `conversation_members` | **预留**：群成员与各自的已读位点 |
-| `read_receipts` | **预留**：群聊按成员的已读回执（当前单聊用 `messages.read`） |
-| `files` | **预留**：文件元数据（`sha256` / `size` / `rel_path` / `ref_count`），大 Blob 不入库 |
-| `transfer_pieces` | **预留**：BT 分片的 per-peer 状态 |
+| `relay_outbox` | 待投递的离线信封：`peer` / `msg_id` / `envelope`（已密封信封 BLOB）/ 退避状态；`UNIQUE(peer, msg_id)` 入队幂等 |
+| `conversation_members` | 群成员快照：`conv_id` + `fp` 主键，`role`（creator/member）/ `state`（member/left）/ `device_id` / `name` / 中继地址列 / `joined_rev` / `last_read_seq` |
+| `read_receipts` | 群聊按成员的已读回执：`conv_id` + `msg_id` + `fp`（阅读者）主键，重复回执幂等（单聊仍用 `messages.read`） |
+| `group_keys` | epoch 群密钥：`group_id` + `epoch` 主键；旧世代保留到中继 TTL（7 天）供迟到消息解密，过期启动时清理 |
+| `crypto_replay` | 群序号状态：`conv_id` + `sender_fp` 主键，`max_seq` 为每个发送者已见的最大群序号（发送侧是本机的持久序号计数器） |
+| `envelope_dedup` | 已受理信封的摘要（`digest` 主键 + `seen_at`）：中继 at-least-once 重投的第一道去重，按 TTL 清理 |
+| `share_keys` / `share_marks` | **预留**（阶段 5）：分享密钥 / 原地链接标记，当前不写入 |
+| `files` / `transfer_pieces` | **预留**（BT 分片阶段）：文件元数据 / per-peer 分片状态，当前不写入 |
 
-预留表在本次一并建好，是为了后续群聊 / BT 不再做二次迁移；当前版本不写入。
+阶段 3 的临时表 `relay_peers` 已在 v1→v2 迁移中并入 `contacts` 正式列并删除：孤儿指纹（曾直连配对但不是好友）先补成联系人行再合并材料，不静默丢失。`relay_outbox` 里存的是**已密封的信封 BLOB**（不是明文）——即使离线消息在队列里等待投递，本机数据库里也只有密文 + 明文在 `messages` 表的本机发件记录（与在线消息同等处理）。
 
-中继三表（`relay_config` / `relay_peers` / `relay_outbox`）是**临时结构**：直接在 `dbSchema` 里随库建好，阶段 4 的 schema 迁移框架落地时会把它们并入正式迁移链。`relay_outbox` 里存的是**已密封的信封 BLOB**（不是明文）——即使离线消息在队列里等待投递，本机数据库里也只有密文 + 明文在 `messages` 表的本机发件记录（与在线消息同等处理）。
+索引：`(conv_id, seq DESC)` 让 `History` 的分页变成 `WHERE conv_id=? ORDER BY seq DESC LIMIT ?`，只取需要的行，不再读整个历史文件；`(conv_id, msg_id)` 支撑已读回执的 `UPDATE ... WHERE msg_id IN (...)`；v2 起还有**部分唯一索引** `idx_messages_conv_sender_msg ON messages(conv_id, sender_fp, msg_id) WHERE msg_id <> ''`——同一条消息无论被中继重复投递还是直连+中继双路到达，数据库层面只落一次（幂等兜底）。
 
-索引：`(conv_id, seq DESC)` 让 `History` 的分页变成 `WHERE conv_id=? ORDER BY seq DESC LIMIT ?`，只取需要的行，不再读整个历史文件；`(conv_id, msg_id)` 支撑已读回执的 `UPDATE ... WHERE msg_id IN (...)`。
+### schema 迁移 runner（migrate.go）
+
+`dbSchema` 是 v1 引导基线：新装机器先建出这一套，再由 `migrateSchema(ownerFP)` 逐级升到当前版本（`schemaVersion`，当前 2）；已有机器按 `meta.schema_version` 找到起点。启动顺序：`initSchema` → `importLegacy`（旧 JSON 一次性导入）→ `migrateSchema` → `pruneExpiredXfers` / `pruneExpiredCrypto`。
+
+- **每步一个事务**：失败整体回滚并把错误冒泡成启动错误（界面层渲染 startupErr），绝不带病运行
+- **迁移前备份**：对「之前版本的程序写过的」库（有 schema_version 标记，或无标记但 `userDataPresent`——有联系人/消息/会话/传输/待投递、配过中继、动过设置、或带阶段 3 的 relay_peers 表），先 `VACUUM INTO` 在 `BirdNetData/backups/` 下生成完整备份（`birdnet-v<N>-<时间戳>.db`，WAL 内容一并打包的紧凑单文件）；全新安装的引导基线没有可失去的状态，不备份。**备份绝不写系统 Temp**（AGENTS.md 规则四）
+- **版本过新即拒绝启动**：库的 schema_version 比程序支持的高时明确报错「请升级 BirdNet 后再启动」，不瞎猜结构
+- **v1 → v2 内容**：群聊/分享需要的列（messages 发送者归属与世代、contacts 中继材料、conversations 群状态、conversation_members 快照字段）一次到位；relay_peers 合并删除；旧消息按方向回填 `sender_fp`（收到 = 对端指纹，发出 = 本机 `ownerFP`——所以 `NewStore` 需要本机指纹参数）；去重后建 `(conv_id, sender_fp, msg_id)` 部分唯一索引
+- **过期密码材料清理**（`pruneExpiredCrypto`，启动时跑，失败只记日志）：`envelope_dedup` 摘要与非当前世代的旧 `group_keys` 都按中继 TTL（7 天）保留——离线成员最迟在 TTL 内取走延迟消息与密钥；当前 epoch 的密钥永远保留
 
 ### 关键行为变化（对外 API 不变）
 
@@ -95,7 +108,7 @@ Windows 由 `data_dir.go` 的 `dataDir()` 通过 `os.Executable()` 获取 exe �
 | `SaveXfer` / `DropXfer` | 原子替换整个 `transfers.json` | 单条 UPSERT / DELETE |
 | 崩溃一致性 | 追加半行可能损坏；`os.WriteFile` 非原子 | 事务 + WAL，半截写入不会破坏库 |
 
-`Store` 的全部对外方法签名保持不变（`History` / `AppendMsg` / `MarkMsgsRead` / `Unread` / `ClearHistory` / `UniquePath` / `Xfers` 等），所以 Hub 与界面层零改动。
+`Store` 的查询/写入方法签名沿用旧版（`History` / `AppendMsg` / `MarkMsgsRead` / `Unread` / `ClearHistory` / `UniquePath` / `Xfers` 等）；构造函数 `NewStore(base, ownerFP, ...)` 自 v2 起多一个本机指纹参数（迁移回填与群消息发送者归属用）。
 
 ## 各文件内容
 

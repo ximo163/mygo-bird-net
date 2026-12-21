@@ -91,7 +91,7 @@ hello 互认之后、业务帧启动之前，会话必须完成 X25519 密钥协
 
 ### 接收
 
-`readLoop` 分发各帧：`text` 落盘 + 回调（带 ID，老版本对端不带 ID 就本机生成，只是没有回执）；`read` 帧由 `recvRead` 处理——`Store.MarkMsgsRead` 按 ID 标记已读并回调 `OnRead`；文件帧由 `beginRecv`/`recvChunk`/`endRecv`/`recvResume`/`recvSkip` 处理。`beginRecv` 先做空间预检（`spaceEnough`，Windows `GetDiskFreeSpaceEx` / Unix `Statfs`，预留 1 MiB）与同名决策，再回 `file-reply`，不足直接 `reject` 且不创建任何文件。`folder` 帧由 `handleFolder` 处理：begin 按**文件夹总字节数**一次性预检、决定整个文件夹的同名策略（只弹一次窗），dir 建子目录（含空目录），end 记一条 `Kind=folder` 消息；文件夹内文件按 RelPath 落盘、不单独记消息，RelPath 做 `..` 逃逸校验。
+`readLoop` 分发各帧：`text` 落盘 + 回调（带 ID，老版本对端不带 ID 就本机生成，只是没有回执）；`read` 帧由 `recvRead` 处理——`Store.MarkMsgsRead` 按 ID 标记已读并回调 `OnRead`；`group-envelope` / `group-state` 帧分流到群受理管道（见 [group.go](#groupgo--去中心化群聊)）；文件帧由 `beginRecv`/`recvChunk`/`endRecv`/`recvResume`/`recvSkip` 处理。`beginRecv` 先做空间预检（`spaceEnough`，Windows `GetDiskFreeSpaceEx` / Unix `Statfs`，预留 1 MiB）与同名决策，再回 `file-reply`，不足直接 `reject` 且不创建任何文件。`folder` 帧由 `handleFolder` 处理：begin 按**文件夹总字节数**一次性预检、决定整个文件夹的同名策略（只弹一次窗），dir 建子目录（含空目录），end 记一条 `Kind=folder` 消息；文件夹内文件按 RelPath 落盘、不单独记消息，RelPath 做 `..` 逃逸校验。
 
 `recvResume` 打开已有半成品并 `Seek` 到断点；`recvSkip` 保留原文件一个字节都不写；`cleanupRecv` 断开时只关句柄、**保留半成品**供下次续传，对端目录里多出来的文件一律不动。
 
@@ -104,7 +104,8 @@ hello 互认之后、业务帧启动之前，会话必须完成 X25519 密钥协
 | `Settings` / `SaveSettings` | 读写 `settings` 表单行：`ConflictPolicy`（`ConflictSuffix` 默认自动加尾缀 / `ConflictAsk` 每次询问）+ `ListenPort`（固定监听端口，0=未确定） |
 | `OnConflict` | 接收方遇到同名且策略为 ask 时回调；UI 阻塞等用户点「覆盖复用 / 断点续传 / 新尾缀」，未接 UI 时兜底为另存 |
 | `OnNotice` | 把「磁盘空间不足，已拒绝」等提示回传 UI |
-| `OnRead(fp, ids)` | 对方回执已读时触发：UI 把对应发出的消息从单对钩改成双对钩 |
+| `OnRead(fp, ids)` | 对方回执已读时触发：UI 把对应发出的消息从单对钩改成双对钩（群聊里 fp 为群 ID，配合 `GroupReadCounts` 刷新「已读 x/n」） |
+| `OnGroupEvent(groupID)` | 群列表/成员/状态变化时触发（建群、入群、成员变更、ownerless 公告等）：UI 据此刷新群列表与群管理弹窗缓存 |
 
 ### 工具函数
 
@@ -136,22 +137,29 @@ Windows 固定布局（见 [数据存储](../storage.md)）：
 
 ```go
 Contact{ FP, Alias, Name, Addr, AddedAt }
-Msg{ ID, Dir, Kind, Text, Name, Size, Path, At, Read, Pending, Failed }
+Msg{ ID, Dir, Kind, Text, Name, Size, Path, At, Read, Pending, Failed,
+     SenderFP, SenderDeviceID, GroupEpoch } // v2 起：发送者归属与群密钥世代
 ```
+
+当前 schema 版本为 **v2**（`meta.schema_version`；v1 是引导基线，迁移机制见下文 [migrate.go](#migratego--schema-迁移-runner)）。
 
 | 表 | 内容 |
 |---|---|
-| `contacts` | 联系人（`fp` 主键；`alias` 备注与 `name` 设备名独立字段） |
-| `conversations` | 会话；单聊 `id = 对端指纹`，`kind=direct`（群聊预留 `group`） |
-| `messages` | 消息，`seq` 自增主键 + `(conv_id, seq DESC)` 索引；`Pending`/`Failed` 仅 UI 用，正常不落盘 |
+| `contacts` | 联系人（`fp` 主键；`alias` 备注与 `name` 设备名独立字段）。v2 起兼存中继材料：`pubkey` / `device_id` / 签名 `bundle` / `bundle_verified`（离线 ECIES 密封目标，直连握手时验签缓存）+ 对端中继地址 `relay_url` / `relay_pin` / `relay_handle` / `relay_cap` |
+| `conversations` | 会话；单聊 `id = 对端指纹`（`kind=direct`），群聊 `id = g: 前缀群 ID`（`kind=group`，含 `creator` / `ownerless` / `revision` / `epoch`） |
+| `messages` | 消息，`seq` 自增主键 + `(conv_id, seq DESC)` 索引；v2 起带发送者归属 `sender_fp` / `sender_device_id` 与 `group_epoch`，并有 `(conv_id, sender_fp, msg_id)` 部分唯一索引（重复投递幂等兜底）；`Pending`/`Failed` 仅 UI 用，正常不落盘 |
 | `conv_state` | 每会话 `unread` / `last_read_seq` / `pinned` |
 | `settings` | 单行设置（`conflict_policy` / `listen_port`） |
 | `transfers` | 未完成传输任务 |
 | `relay_config` | 本机中继配置单行（`id=1`）：URL / pin / 邮箱 handle / secret / capability（凭证只存本机，中继只存哈希） |
-| `relay_peers` | 每个联系人的中继材料：公钥 / deviceId / 签名 bundle（离线加密目标）+ 中继 URL / pin / handle / capability（投递地址） |
-| `relay_outbox` | 待投递的离线消息（密封信封 + 退避状态）；`UNIQUE(peer, msg_id)` 入队幂等 |
-| `conversation_members` / `read_receipts` / `files` / `transfer_pieces` | 群聊 / BT 预留，当前不写入 |
-| `meta` | 迁移标记 |
+| `relay_outbox` | 待投递的离线信封（私聊/群聊共用；密封信封 + 退避状态）；`UNIQUE(peer, msg_id)` 入队幂等 |
+| `conversation_members` | 群成员快照：`conv_id` + `fp` 主键，`role`（creator/member）/ `state`（member/left）/ `device_id` / `name` |
+| `read_receipts` | 群聊按成员的已读回执：`conv_id` + `msg_id` + `fp`（阅读者）主键，重复回执幂等（单聊仍用 `messages.read`） |
+| `group_keys` | epoch 群密钥：`group_id` + `epoch` 主键；旧世代保留到中继 TTL（7 天）供迟到消息解密，过期启动时清理 |
+| `crypto_replay` | 群序号状态：`conv_id` + `sender_fp` 主键（发送侧是本机的持久序号计数器，接收侧记每个发送者已见的最大序号） |
+| `envelope_dedup` | 已受理信封的摘要（`digest` 主键）：中继 at-least-once 重投的第一道去重，按 TTL 清理 |
+| `share_keys` / `share_marks` / `files` / `transfer_pieces` | 分享 / BT 预留，当前不写入 |
+| `meta` | `legacy_migrated`（旧 JSON 导入）与 `schema_version`（结构迁移）两个独立标记 |
 
 ### API（签名与旧版 JSON 存储完全一致）
 
@@ -179,7 +187,7 @@ Msg{ ID, Dir, Kind, Text, Name, Size, Path, At, Read, Pending, Failed }
 
 私聊中继是**可选项**：对端在线时永远走直连；对方不在线时，若手头有它的中继收件地址（`relay-info`）与签名密钥 bundle，文本消息用 ECIES 信封密封后投进它在中继上的邮箱。协议与部署见[协议与流程](../protocol.md)「密文中继协议」节、[中继部署](../relay-deploy.md)；客户端封装见 [internal/relayclient](relayclient.md)。
 
-存储是**临时结构**（`relay_config` / `relay_peers` / `relay_outbox` 三张表直接在 `dbSchema` 建好；阶段 4 的迁移框架会把它们并入正式 schema）。
+存储已并入正式 schema：`relay_config` / `relay_outbox` 两表建库即有；每个联系人的加密材料与投递地址存 `contacts` 正式列（v1→v2 迁移把阶段 3 的临时表 `relay_peers` 合并进去后删除，孤儿指纹先补成行不静默丢失——见 [migrate.go](#migratego--schema-迁移-runner)）。`SaveRelayPeerCrypto` / `RelayPeer` 等 API 在 contacts 列上读写。
 
 | API | 说明 |
 |---|---|
@@ -187,10 +195,52 @@ Msg{ ID, Dir, Kind, Text, Name, Size, Path, At, Read, Pending, Failed }
 | `Hub.ClearRelay()` / `RelayConfigured()` | 清除配置并停后台循环（中继上的存量消息由 TTL 自然过期）/ 是否已配置 |
 | `Hub.SendText` 离线路径 | 对方不在线 → `sendTextOffline`：ECIES 密封（目标=缓存的对端 bundle）→ 入 `relay_outbox` 队列 + 立即尝试一次投递。消息立即记入本机发件并上屏——语义是「已投到本机发件队列」，不代表对方已收到；无中继材料时报错不静默丢 |
 | `relayOutboxLoop` | 后台循环：扫到期的 outbox 项逐条 `Submit`；失败按指数退避（5s 翻倍封顶 30 分钟）推迟，成功删项。中继不可达不丢消息 |
-| `relayPollLoop` | 长连接轮询本机邮箱：取回的信封逐只试解密（外层无发送者身份——对通讯录每个有材料的联系人试开，验 Ed25519 签名归属）；是文本就落库上屏（**按消息 ID 幂等去重**），其余确认丢弃。所有取回消息一律 ack（解不开的永远不会变得可解，留着只占配额）。断线按退避重连 |
+| `relayPollLoop` | 长连接轮询本机邮箱：取回的信封按 `mode` 分流受理（见下）；私聊文本落库上屏（**按消息 ID 幂等去重**），解不开的确认丢弃。所有取回消息一律 ack（解不开的永远不会变得可解，留着只占配额）。断线按退避重连 |
 | `session.announceRelayInfo` / `handleRelayInfo` | 会话建立后公告本机收件地址；对端的公告经密文会话到达（身份已认证，不是网络 TOFU），存为离线投递的目标地址 |
 
 **加密材料缓存**：每次直连握手后缓存对端公钥/deviceId/签名 bundle（`cachePeerCrypto`）——轮换预密钥会过期，在线会话是唯一的刷新渠道；从来没直连过的联系人无法离线投递。
+
+中继接收管道按信封 `mode` 分流：`prekey` 走私聊文本落库；`group` 走群消息受理管道（`recvGroupEnvelope`，见 [group.go](#groupgo--去中心化群聊)）；解出的 ECIES 明文若是 `group-state` 帧则走群状态受理（`recvGroupState`）。
+
+## migrate.go —— schema 迁移 runner
+
+`dbSchema`（store.go）是 **v1 引导基线**：新装机器先建出这一套，再由 `migrateSchema(ownerFP)` 按 `meta.schema_version` 逐级升到当前版本（`schemaVersion`，当前 2）。`schema_version` 与 `legacy_migrated` 是两个独立标记：后者只表示「旧版 JSON 数据已导入」（legacy.go），结构版本归本 runner 独家维护。启动顺序：`initSchema` → `importLegacy` → `migrateSchema` → `pruneExpiredXfers` / `pruneExpiredCrypto`。失败冒泡成启动错误（`NewStore` → `NewHub` → 界面层 startupErr 错误面板），绝不带病运行。
+
+- **每步一个事务**：失败整体回滚（错误信息明确写「已回滚」），不留下半个迁移的库
+- **迁移前备份**：对「之前版本的程序写过的」库（有 schema_version 标记，或无标记但 `userDataPresent`——有联系人/消息/会话/传输/待投递、配过中继、动过设置，或带阶段 3 的 relay_peers 表），先 `VACUUM INTO` 在 `BirdNetData/backups/` 生成完整备份（`birdnet-v<N>-<纳秒时间戳>.db`，WAL 内容一并打包的紧凑单文件）。全新安装的引导基线没有可失去的状态，不备份（**注意不能看 legacy_migrated**——全新安装也写那个标记）。备份绝不写系统 Temp（AGENTS.md 规则四）
+- **版本过新即拒绝启动**：库的 schema_version 比程序支持的高时明确报错，不瞎猜结构
+- **v1 → v2 内容**（`migrateV1ToV2`）：messages 加 `sender_fp`/`sender_device_id`/`group_epoch`/分享与传输关联列（`share_id`/`xfer_id` 为阶段 5 预留）/`env_digest`；contacts 加 deviceId/pubkey/bundle/验证状态/relay 地址列；conversations 加 creator/ownerless/revision/epoch；conversation_members 加 deviceId/name/state/joined_rev 等；transfers 加阶段 5 预留列；新建 `group_keys`/`share_keys`/`crypto_replay`/`envelope_dedup`/`share_marks`；阶段 3 的 `relay_peers` 并入 contacts 后 DROP（孤儿指纹先补成联系人行）；旧消息按方向回填发送者（收到 = 对端指纹即 conv_id，发出 = 本机 ownerFP——所以 `NewStore` 需要本机指纹参数）；去重后建 `(conv_id, sender_fp, msg_id)` 部分唯一索引（`msg_id = ''` 的历史行不进索引）
+- **过期密码材料清理**（`pruneExpiredCrypto`，启动时跑，失败只记日志下次重试）：`envelope_dedup` 摘要与非当前世代的旧 `group_keys` 按中继 TTL（7 天）保留——离线成员最迟在 TTL 内取走延迟消息与密钥；当前 epoch 的密钥永远保留
+
+## group.go —— 去中心化群聊
+
+群聊没有服务端，也没有中继侧的管理帧：全部状态同步与消息分发都在成员之间点对点完成（在线直连透传，离线投中继邮箱）。中继协议的 `group-admin` 始终未启用——群对中继不可见。协议细节（帧字段表、epoch 语义、接收管道）见[协议与流程](../protocol.md)「去中心化群聊」节；群信封算法（`SealGroup`/`OpenGroup`）见 [internal/cryptoenvelope](cryptoenvelope.md)。
+
+### 群身份与成员模型
+
+- **群 ID 独立命名空间**：`g:` + 24 字节随机 hex（`newGroupID`），不复用联系人指纹；`IsGroupID` 判断会话种类
+- **创建者管理**：`CreateGroup` / `InviteGroupMember` / `RemoveGroupMember` / `RenameGroup` 只有创建者可用（`mutateGroupAsCreator` 统一骨架：落库 → 全量重发状态）；普通成员只能 `LeaveGroup`
+- **邀请前提 `CanInvite`**：被邀请者必须是缓存过**已验签** prekey bundle 的联系人（`contacts.bundle_verified`，来自至少一次直连握手）——群密钥要经 ECIES 发给它，没有材料就发不出去，邀请在落地前报错
+- **ownerless**：创建者 `LeaveGroup` 不解散群——会话行标 `ownerless=1`，邀请/移除/改名全部拒绝（报错「创建者已退出，群管理已暂停」），普通聊天继续，**不自动选举**新管理员
+- **revision 只由创建者推进**：成员对「他人退出」的本地标注不改 revision（否则多写者并发时序号错位，创建者后续状态帧会被误判为旧状态丢弃）；创建者状态帧带严格递增 revision，乱序/重复的不应用
+
+### epoch 群密钥
+
+- 每群一把当前 epoch 的 AES-256 密钥（`group_keys` 表按 `(group_id, epoch)` 留存）；成员变更（邀请/移除/退出）时创建者 `RotateGroupKey` 出新世代并全量重发状态；改名不换密钥
+- 旧世代保留到中继 TTL（7 天）供离线成员的迟到消息解密，过期由 `pruneExpiredCrypto` 清理；接收时 `GroupEpochKeys` 逐代试解密
+- **密钥绝不进群信封**：只经点对点密封信道分发——在线成员走会话信封（`session.write`），离线成员把 group-state 帧 JSON 用 ECIES 密封后投中继邮箱（`distributeGroupState`，与离线私聊同一条 outbox 退避队列）
+
+### 群消息收发
+
+- **发送**（`SendGroupText`）：本机留档先落库（`AppendGroupMsg`——失败即报错，绝不「已发送但静默落库失败」），然后**冻结当前成员快照**逐成员提交：在线直连透传 `group-envelope` 帧（会话信封里装群信封 JSON），离线投中继邮箱；逐收件人如实记录 `delivered`/`queued`/`stored`/`failed`（`GroupDelivery` 可查），不谎报全员送达。新成员只收入群后的消息（按冻结快照投递，不补历史）
+- **群信封**（cryptoenvelope `mode=group`）：负载 `proto.GroupPayload` 自报发送者指纹 + Ed25519 公钥（公钥 SHA-256 必须等于自报指纹，自证身份）+ 对「域+群ID+epoch+序号+明文」的签名——共享群密钥无法归属发送者，签名是第二重证明。序号为发送者持久序号（`crypto_replay` 单调递增；群密文不要求严格连续，双路可能乱序到）
+- **接收管道**（`recvGroupEnvelope` → `openGroupEnvelope` → `commitGroupInbound`）：验外层 mode/sid → 逐世代试 AEAD → 验签名 + 发送者仍在册（被移除者用旧密钥发的消息在此被拒）→ 双重去重（`envelope_dedup` 信封摘要 + `(conv_id, sender_fp, msg_id)` 唯一索引）→ 短事务落库。中继路径落库成功后才 ack；落库失败不 ack，中继重投有幂等兜底
+- **暂存重试**：新世代密文先于状态帧到达时（解不开），暂存有界队列（32 封 / 10 分钟，`groupStash`），状态帧落地后 `retryStashedGroups` 重试
+- **群已读**（`SendGroupRead` / `SaveGroupRead`）：已读 ID 列表装群信封发全部在册成员；`read_receipts` 主键幂等记账，发送方按 `GroupReadCounts` 显示「已读 x/n」
+
+### 群状态受理（recvGroupState）
+
+信任边界：信道已认证发送者（会话证书指纹 / ECIES 验签）。规则：**未知群**只受理创建者亲自发来的、且自己在成员快照里的邀请（必须带初始密钥）；**已知群**创建者的全量状态可信（成员/密钥/改名/ownerless），但只应用严格递增 revision——乱序/重复的旧状态丢弃，防止成员表与密钥回滚；**普通成员的帧**只可信它「自报退出」（成员表里它标 left 且不带密钥），其余字段一概不应用，防止伪造退出帧抹掉别人。创建者收到成员退出公告后轮换世代并重发状态（`rotateAfterLeave`）。
 
 ## xfer.go —— 传输任务表（断点续传）
 
@@ -226,4 +276,4 @@ Xfer{ ID, Dir("in"/"out"), Kind("file"/"folder"), Peer, Name, Path, Size, At }
 
 ## 测试
 
-`hub_test.go` 是**真实 TLS 回环集成测试**：两个 Hub 在本机互连（信封路径下），覆盖同意流程、取消、改名同步、自动同意、自连拒绝、文件夹打包内容校验、联系人持久化等。`envelope_wire_test.go` 是**应用层信封线上集成测试**：手工编写的线上对端走完整握手接入被测 Hub，做抓包面验证（线上只见 envelope、不见业务明文）与篡改/重放/乱序/跨会话/坏 key-confirm 负路径。`tls_security_test.go` 覆盖 TLS 身份绑定与协议版本拒绝。`relay_e2e_test.go` 是**中继离线私聊端到端测试**：真实中继服务 + 两个真实 Hub，覆盖离线文本全链路（含中继库哨兵扫描）、幂等去重、无路由报错、outbox 退避补投、pin 纪律。见[测试](../testing.md)。
+`hub_test.go` 是**真实 TLS 回环集成测试**：两个 Hub 在本机互连（信封路径下），覆盖同意流程、取消、改名同步、自动同意、自连拒绝、文件夹打包内容校验、联系人持久化等。`envelope_wire_test.go` 是**应用层信封线上集成测试**：手工编写的线上对端走完整握手接入被测 Hub，做抓包面验证（线上只见 envelope、不见业务明文）与篡改/重放/乱序/跨会话/坏 key-confirm 负路径。`tls_security_test.go` 覆盖 TLS 身份绑定与协议版本拒绝。`relay_e2e_test.go` 是**中继离线私聊端到端测试**：真实中继服务 + 两个真实 Hub，覆盖离线文本全链路（含中继库哨兵扫描）、幂等去重、无路由报错、outbox 退避补投、pin 纪律。`group_test.go` 是**群聊三客户端回环测试**：三个真实 Hub 直连 + 真实 loopback 中继，覆盖建群/邀请/移除/退出、ownerless、离线群消息、重复投递幂等、部分已读。`migrate_test.go` 是 **schema v1→v2 迁移测试**：真实 v1 旧库验证备份生成、回填去重、relay_peers 合并、失败回滚。见[测试](../testing.md)。

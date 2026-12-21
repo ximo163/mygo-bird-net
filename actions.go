@@ -413,3 +413,100 @@ func portOf(addr string) string {
 	}
 	return ""
 }
+
+// ---- 群聊动作 ----
+
+// createGroup 建群：勾选的成员 + 群名交给枢纽（成员资格/密钥分发失败都
+// 报错回来），成功后直接打开新群。
+func (a *application) createGroup() {
+	title := strings.TrimSpace(a.groupTitle)
+	var members []string
+	for _, ct := range a.contacts {
+		if a.groupSel[ct.FP] {
+			members = append(members, ct.FP)
+		}
+	}
+	go func() {
+		g, err := a.hub.CreateGroup(title, members)
+		a.update(func() {
+			if err != nil {
+				a.toast = err.Error()
+				return
+			}
+			a.showCreateGroup = false
+			a.refreshGroups()
+			a.openChat(g.ID)
+		})
+	}()
+}
+
+// inviteToGroup 把一名联系人邀请进当前群（仅创建者、且对方直连配对过）。
+func (a *application) inviteToGroup(fp string) {
+	gid := a.current
+	go func() {
+		err := a.hub.InviteGroupMember(gid, fp)
+		a.update(func() {
+			if err != nil {
+				a.toast = err.Error()
+				return
+			}
+			a.refreshGroups()
+			a.refreshGroupRead()
+		})
+	}()
+}
+
+// removeFromGroup 把一名成员移出当前群（仅创建者）。
+func (a *application) removeFromGroup(fp string) {
+	gid := a.current
+	go func() {
+		err := a.hub.RemoveGroupMember(gid, fp)
+		a.update(func() {
+			if err != nil {
+				a.toast = err.Error()
+				return
+			}
+			a.refreshGroups()
+			a.refreshGroupRead()
+		})
+	}()
+}
+
+// renameGroup 创建者改群名。
+func (a *application) renameGroup() {
+	title := strings.TrimSpace(a.renameTitle)
+	if title == "" {
+		a.toast = "群名称不能为空"
+		return
+	}
+	gid := a.current
+	go func() {
+		err := a.hub.RenameGroup(gid, title)
+		a.update(func() {
+			if err != nil {
+				a.toast = err.Error()
+				return
+			}
+			a.renameTitle = ""
+			a.refreshGroups()
+		})
+	}()
+}
+
+// leaveCurrentGroup 退出当前群：普通成员退出后不能再收发；创建者退出不解散
+// 群（标 ownerless，管理暂停）。
+func (a *application) leaveCurrentGroup() {
+	gid := a.current
+	go func() {
+		err := a.hub.LeaveGroup(gid)
+		a.update(func() {
+			if err != nil {
+				a.toast = err.Error()
+				return
+			}
+			a.showGroupManage = false
+			a.refreshGroups()
+			a.toast = "已退出群聊"
+		})
+	}()
+}

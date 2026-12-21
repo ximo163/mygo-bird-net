@@ -11,6 +11,9 @@ import (
 	"time"
 )
 
+// ownerFPTest 是测试里的「本机指纹」：v2 迁移回填发出消息的发送者用它。
+const ownerFPTest = "e3f32d1ed21819545f323b7fd8463f52bb3fb3fb61d6b41cf8e3c2acaa45203b"
+
 func writeLegacyJSON(t *testing.T, path string, v any) {
 	t.Helper()
 	data, err := json.Marshal(v)
@@ -62,7 +65,7 @@ func TestStoreLegacyImport(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	s, err := NewStore(dir)
+	s, err := NewStore(dir, ownerFPTest)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -103,7 +106,7 @@ func TestStoreLegacyImport(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	s2, err := NewStore(dir)
+	s2, err := NewStore(dir, ownerFPTest)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -119,7 +122,7 @@ func TestStoreLegacyImport(t *testing.T) {
 // TestStoreHistoryPaging 分页走索引返回最后 N 条且保持正序；
 // 已读回执变成一条 UPDATE，只影响目标消息。
 func TestStoreHistoryPaging(t *testing.T) {
-	s, err := NewStore(t.TempDir())
+	s, err := NewStore(t.TempDir(), ownerFPTest)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -148,7 +151,7 @@ func TestStoreHistoryPaging(t *testing.T) {
 // TestStoreConcurrentReadWrite 多 goroutine 并发写消息、并发读历史：
 // 写由 Store.mu 串行、读走 WAL 快照，不应丢消息或报 database is locked。
 func TestStoreConcurrentReadWrite(t *testing.T) {
-	s, err := NewStore(t.TempDir())
+	s, err := NewStore(t.TempDir(), ownerFPTest)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -186,7 +189,7 @@ func TestStoreConcurrentReadWrite(t *testing.T) {
 
 // TestStoreWALMode 确认库确实运行在 WAL 模式（读不阻塞写）。
 func TestStoreWALMode(t *testing.T) {
-	s, err := NewStore(t.TempDir())
+	s, err := NewStore(t.TempDir(), ownerFPTest)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -211,7 +214,7 @@ func TestStoreWindowsDownloadsDir(t *testing.T) {
 		t.Skip("Windows 专用目录布局")
 	}
 	base, downloads := t.TempDir(), t.TempDir()
-	s, err := NewStore(base, downloads)
+	s, err := NewStore(base, ownerFPTest, downloads)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -226,7 +229,7 @@ func TestStoreWindowsDownloadsDir(t *testing.T) {
 
 // TestStoreXferCRUD 传输任务表的增删改查在 SQLite 上等价旧 JSON 行为。
 func TestStoreXferCRUD(t *testing.T) {
-	s, err := NewStore(t.TempDir())
+	s, err := NewStore(t.TempDir(), ownerFPTest)
 	if err != nil {
 		t.Fatal(err)
 	}
