@@ -371,8 +371,28 @@ func TestRenamePropagation(t *testing.T) {
 	}
 	waitFor(t, waitQuick, func() bool { return bob.IsOnline(alice.Fingerprint()) }, "上线")
 
-	// Bob 先给 Alice 设个备注，之后改名不应覆盖备注。
-	bob.Store().SaveContact(Contact{FP: alice.Fingerprint(), Alias: "老A"})
+	// Bob 先给 Alice 设个备注，之后改名不应覆盖备注。设备注必须照生产
+	// renameCurrent（actions.go）的形状写：取整条旧记录、只改 Alias 再
+	// 写回——SaveContact 是整行 UPSERT、空值也覆盖，只带 FP/Alias 的
+	// 写法会把握手落盘的可重连地址连同旧 AddedAt 一起抹掉（#33 rename
+	// 帧、#37 Respond/connect 同族坑；本夹具原来正是这么写的，issue #42）。
+	old, ok := contactOf(bob.Store(), alice.Fingerprint())
+	if !ok {
+		t.Fatal("配对后 Bob 通讯录里没有 Alice")
+	}
+	old.Alias = "老A"
+	if err := bob.Store().SaveContact(old); err != nil {
+		t.Fatalf("设置备注: %v", err)
+	}
+
+	// 夹具守卫（issue #42）：设备注不得顺手抹掉可重连地址——自动重连
+	// 唯一依赖的持久化状态就是它。这句在旧夹具形状（只带 FP/Alias 的
+	// 整行 UPSERT）下必须当场红：谁把写法改回去，报错就指向夹具本身，
+	// 而不是等日后在这条测试上补重连断言时，才撞上「看起来毫无问题的
+	// 夹具」的神秘失败。
+	if got, _ := contactOf(bob.Store(), alice.Fingerprint()); got.Addr == "" {
+		t.Fatalf("设备注夹具把 Bob 通讯录里 Alice 的可重连地址抹掉了: %+v", got)
+	}
 
 	alice.SetName("Alicia")
 	waitFor(t, waitQuick, func() bool {
