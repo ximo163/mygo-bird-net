@@ -1,7 +1,7 @@
 把 issue 拆成能独立跑的小 issue。（本段已按 mygo-bird-net 细化拆分粒度：
 自然边界是**模块/能力**——协议帧族（internal/proto + internal/chat 一条链）、
 存储面（store.go / xfer.go）、身份与加密（internal/identity、internal/cryptoenvelope）、
-UI 交互（internal/app 的 ui_*.go + actions.go）；一个子 issue 是一个可独立验证的行为，每片的
+UI 交互（ui_*.go + actions.go）；一个子 issue 是一个可独立验证的行为，每片的
 完成标准必须含 AGENTS.md 规则二的文档同步面与 docs/testing.md 测试登记。）
 
 - 每个子 issue 都要能独立验证做完：能写成「要什么、改哪里、怎么算做完」，

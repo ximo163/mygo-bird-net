@@ -3,7 +3,7 @@
 ## 本仓的验收面与证据形态
 
 - 产品是双端 GUI（Windows exe / Android APK）。容器里可跑的只读验证：`go build ./...`、`go vet ./...`、`go test ./...`——全部纯 Go（SQLite 用 modernc.org/sqlite 无 cgo、集成测试是 TLS 回环、视图测试 ui.NewTester headless），不需要任何外部服务。GUI 真实渲染与 Android 真机行为容器里验不了：这些面的「落地」判据降级为「代码 + 测试 + 手册」三面证据，真机验收归所有者。
-- **在库测试现状**：2026-12-22 实测 `go test ./...` 全绿（接线时 2026-12-20 密文中继 WIP 的在库红已转绿）。审计先跑一遍 `go test ./...` 记录基线，再逐条对账——WIP 红不自动等于漏点，但需求原句点名的能力必须有它**自己的**绿证据（file:line 或你跑过的命令输出）；拿在库红当任何一条的「落地」证据都是错判。
+- **在库测试现状**：截至接线时（2026-12-20）main 上 internal/chat、internal/cryptoenvelope、internal/identity 的在库测试红（密文中继 WIP）。审计先跑一遍 `go test ./...` 记录基线，再逐条对账——WIP 红不自动等于漏点，但需求原句点名的能力必须有它**自己的**绿证据（file:line 或你跑过的命令输出）；拿在库红当任何一条的「落地」证据都是错判。
 - **文档在册习惯**（本仓台账，AGENTS.md 规则二的全表）：新功能登记 docs/index.md 功能特性列表 + README.md 对应段 + 相关流程页 + docs/testing.md 测试登记；新模块必须有 docs/modules/<模块>.md 分册 + mkdocs.yml nav + docs/index.md 导航表三处登记；协议帧表在 docs/protocol.md 与 docs/modules/proto.md 两处；取舍与已知限制登记 docs/roadmap.md。
 - **「取舍措辞」grep 的主靶**：docs/roadmap.md（已知限制与路线）、docs/conventions.md（实现纪律）、plans/（实施计划归档）——每一处「尚未接线 / 不可兼得 / 已知限制」都要问「有 issue 号吗」。
 - 什么算仓内证据：file:line；你跑过的只读命令与输出（如 `go test ./internal/chat -run TestSendFile`、grep 手册登记）；手册页条目（AGENTS.md 规则二要求的功能/模块/测试登记）。
