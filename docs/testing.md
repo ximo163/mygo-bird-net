@@ -30,7 +30,7 @@
 | 同意流程 | 入站弹请求 → Respond 同意 → 双方都保存联系人、双向 hello |
 | 同意方落盘 | `TestResponderSavesContact`：同意后联系人出现在通讯录 |
 | `TestCancelConnectWhileWaitingConsent` | 等待同意期间取消，Connect 返回取消错误 |
-| `TestRenamePropagation` | SetName 广播 rename，对端更新 Name 且不动 Alias |
+| `TestRenamePropagation` | SetName 广播 rename，对端更新 Name 且不动 Alias；设备注夹具照生产 `renameCurrent`（actions.go）取整条旧记录只改 Alias，并断言夹具不得把握手保存的可重连地址抹空（issue #42：#33/#37「整行 UPSERT 空 Addr 抹持久化字段」同族坑的测试夹具面残留——只带 FP/Alias 的写法会抹空 `contacts.addr`，谁日后在这条测试上补重连断言就会撞上神秘失败） |
 | `TestKnownContactAutoAccept` | 已是好友重连：自动同意，不再弹请求，状态即时上线 |
 | `TestReconnectStopsOnFingerprintChange` | 同一保存地址出现新身份：自动重连撞上指纹不匹配 → 提示重新确认恰好一次并停止反复拨号、绝不与新身份建会话、原联系人保留待确认 |
 | `TestRestartSameDirRestoresBothSides` | issue #33 对照组：A 退出后同数据目录原地重启（无任何持久化状态损坏）→ 双向在线恢复、A 给 B 发消息直连送达、不弹同意——钉住「重启 → 重连」机器本身无恙 |
