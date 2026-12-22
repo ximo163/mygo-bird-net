@@ -132,7 +132,7 @@ cmd/birdnet-relay/           # 独立中继服务（控制台程序）：main.go
 | `actions.go` | 用户动作的实现：`connectAddrs`（多地址依次尝试，等待同意期间弹窗可取消）、`scanQR`（相机拍照 → gozxing 解码）、`showMyQR`/`regenQR`（按勾选 IP 集合生成二维码）、`sendFile`/`sendFolder`/`sendDropped`/`sendPaths`（发送入口，文件夹按原结构发送）、`revealPath`（`explorer /select` 定位）、`firewallCommand`（UAC 提权放行命令） |
 | `ui_main.go` | 根视图 `view()`：移动端侧栏/聊天互斥 + 滑动过渡；桌面端侧栏 + 聊天双栏；toast 分发 |
 | `ui_chat.go` | `chatPane`：头部（在线状态/TLS 标识）、消息列表、传输进度条、输入区；`msgRow` 气泡（发出=强调色/收到=灰底，`Selectable` 可复制，新消息入场动画，文件旁定位按钮）；消息区是**拖放投放目标**（悬停高亮 + 提示条，松开发送） |
-| `ui_modals.go` | 九个弹窗；添加好友含「扫码添加 / IP 直连」两个 tab 与防火墙提示；二维码弹窗为「左二维码卡片 + 右地址勾选列表」两栏布局；建群弹窗为群名输入 + 成员勾选（无可验证加密材料的联系人禁选并标注「需先直连配对」）；群管理弹窗为成员列表 + 创建者的邀请/移除/改名 + 退出（ownerless 群显示管理暂停提示） |
+| `ui_modals.go` | 十二个弹窗；添加好友含「扫码添加 / IP 直连」两个 tab 与防火墙提示；二维码弹窗为「左二维码卡片 + 右地址勾选列表」两栏布局；建群弹窗为群名输入 + 成员勾选（无可验证加密材料的联系人禁选并标注「需先直连配对」）；群管理弹窗为成员列表 + 创建者的邀请/移除/改名 + 退出（ownerless 群显示管理暂停提示） |
 | `ui_kit.go` | `paletteFor` 明暗两套调色板、`useAccent`（绿强调色及其悬停/按压态）、`iconButton`（悬停浮起+按压缩放动画）、`pillButton`、`reveal`（展开收起过渡）、`modalBackdrop`（弹窗遮罩淡入淡出过渡）、`animatedModal`（带入场/退场动画的弹窗包装）、`modalSpring`（弹窗入场弹簧）、`topBarHeight`（自绘顶栏高度） |
 | `icons.go` | `strokeIcon`/`fillIcon`：24 点网格 SVG 手绘图标集 |
 
@@ -303,7 +303,7 @@ go build -o /path/to/relaydir/birdnet-relay ./cmd/birdnet-relay
 > 注意：普通 `go build` 编出的 exe **没有图标且带命令行窗口**——图标等 Windows 资源
 > 由 `go tool mygo build` 临时生成嵌入（syso 用完即删，不入库）。详见手册[构建与部署](docs/build.md)。
 
-运行后在「设置」里可改设备名、监听端口（默认 27950，被占用自动换随机端口）与同名处理策略（自动加尾缀 / 每次询问）。
+运行后在「设置」里可改设备名、监听端口（默认 27950，被占用时弹框让你指定而非静默换随机）与同名处理策略（自动加尾缀 / 每次询问）。
 
 ## 关键实现约定
 
