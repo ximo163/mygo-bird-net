@@ -1,6 +1,6 @@
 # AGENTS.md — BirdNet 项目协作约定
 
-本文件是本项目对所有 AI 编码助手 / 代理的强制约定。**任何任务开始前必须遵守以下三条规则**，不得以“改动小”“时间紧”为由跳过。
+本文件是本项目对所有 AI 编码助手 / 代理的强制约定。**任何任务开始前必须遵守以下四条规则**，不得以“改动小”“时间紧”为由跳过。
 
 ---
 
@@ -18,7 +18,7 @@
 
 | 任务范围 | 必读文档 |
 |---|---|
-| UI / 视图 / 交互 / 动画 | `docs/conventions.md`（六条纪律：immediate-mode 五条 + 存储层一条）+ `docs/modules/main.md` |
+| UI / 视图 / 交互 / 动画 | `docs/conventions.md`（六条纪律：immediate-mode 五条 + 存储层一条）+ `docs/modules/app.md` |
 | 协议 / 连接 / 收发 / 传输 | `docs/protocol.md` + `docs/modules/proto.md` + `docs/modules/chat.md` |
 | 身份 / 加密 / 设备名 | `docs/modules/identity.md` |
 | 存储 / 数据目录 / 持久化 | `docs/storage.md` |
@@ -34,7 +34,7 @@
 
 **UI 参照项目（mygo-music）**：本应用的 UI 就是参照官方示例 [mygo-music](https://github.com/egoist/mygo-music) 做的——调色板系统、SVG 网格图标、组件动画（悬停/按压/入场）、隐藏标题栏自绘顶栏、布局结构全部以它为先例（README「UI 标准遵循官方 mygo-music 示例实践」即指此）。
 
-- 流水线任务环境里它经编排器 `reference_repos` 自动落在 **`/work/refs/mygo-music/`**（只读，永远不进提交）：写 UI/动画/组件前先看它怎么做的，照它的形状写；结构重组参照它的仓库布局（薄 main.go + internal/app 单包 + 领域包）。
+- 流水线任务环境里它经编排器 `reference_repos` 自动落在 **`/work/refs/mygo-music/`**（只读，永远不进提交）：写 UI/动画/组件前先看它怎么做的，照它的形状写；它的仓库布局（薄 main.go + internal/app 单包 + 领域包）就是本仓现行布局——issue #28 迁移已完成对齐，规范见下文「仓库结构与开发规范」节。
 - 本地开发环境没有该目录时，克隆一份参考：`git clone https://github.com/egoist/mygo-music`。
 - 它是**资料来源，不是改动范围**：不要照它的结构评判本仓的既有代码，也不要在它的语境里写本仓的改动。它的 AGENTS.md 里「测试纪律」（什么值得测/不值得测、`ui.NewTester` 用法、`-count=5` 防抖）对本仓同样适用，值得照读。
 
@@ -132,6 +132,57 @@
 - Android 仍使用应用专属目录。
 - `go tool mygo build` 会清空 `build/windows-amd64/`；需要保留聊天数据时，先把 `BirdNet.exe` 复制到准备长期使用的目录，再运行，数据会按上述布局落在该 exe 旁边。
 - 不得以“重建会丢数据”“WAL 不适合网盘”等理由推翻本规则；若 exe 放在网盘同步目录，必须提示风险，但目录位置仍由用户决定。
+
+---
+
+## 仓库结构与开发规范
+
+2026-12 结构迁移（issue #28：界面层迁入 internal/app）后，本仓布局定型为
+**仓根薄 `main.go` + `internal/app` 界面单包 + `internal/<领域>` 领域包**——
+即官方示例 mygo-music 的仓库形状。新代码按本节归位，拿不准就照先例写。
+
+### 新代码放哪
+
+- **UI 层（视图/动作/界面状态）一律进 `internal/app` 单包**——文件平铺在
+  包内是官方认可形状（mygo-music 即此形状），不要再开 UI 子包，更不要为 UI
+  单独造 `pkg/`。
+- **能脱离 UI 独立测试的领域逻辑进 `internal/<领域>/`**——先例：`chat` /
+  `identity` / `proto` / `cryptoenvelope` / `relay` / `relayclient` /
+  `sharemark`。
+- **独立可执行程序进 `cmd/<名字>/`**——先例 `cmd/birdnet-relay`（中继服务，
+  控制台程序）：后台服务不塞进 GUI 进程。
+- **开发用脚本进 `scripts/`**——需要时才建，不强造（本仓暂无此目录）。
+- **一次性工具进 `tools/`**——先例 `tools/mkicon`。
+
+### 什么时候建新包
+
+只有**能脱离 UI 独立测试的领域能力**才配建 `internal/` 新包。为切而切、
+迫使符号大面积导出的拆分禁止——反例教训：`ui_kit.go`、`icons.go` 与
+`application` 状态容器同包耦合是**正常形状**，不为它们开包；`internal/app`
+至今除 `Run()` / `DefaultPort` 外全部未导出，单包平铺正是符号保持包内私有的原因。
+
+### 命名约定
+
+- 包名一律小写单词（`app`、`chat`、`relayclient`……），不造驼峰目录。
+- 平台差异走成对分文件 + build tag：`_windows.go` 配 `_unix.go` 或
+  `_other.go`——先例 `internal/app/instance_*`（单实例锁）、
+  `internal/chat/disk_*`（空间预检）、`internal/sharemark/attrs_*`
+  （Explorer 属性位）。
+- UI 文件用 `ui_<窗格>.go` 前缀：`ui_main.go` / `ui_chat.go` / `ui_modals.go`
+  是窗格视图，`ui_kit.go` 是调色板与通用组件。
+- 实现接口的包挂零成本哨兵断言 `var _ Iface = (*T)(nil)`——先例
+  `internal/chat/share.go`（`var _ sharemark.Journal = (*Store)(nil)`）。
+
+### 测试纪律
+
+照 mygo-music 的「测试纪律」执行（规则一已声明其适用），本仓落地为：
+
+- **只测真的会坏的行为**：输入驱动的行为、不依赖视图的逻辑、刚修的回归——
+  回归测试的注释写明当初坏在哪（先例 `TestRestartReconnectAfterRename`）。
+- **不测**：文案列表、默认值、框架本身（mygo 的动画/弹簧这类）、依赖墙钟的相位。
+- 核心层用真实 TLS 回环（`internal/chat/hub_test.go` 先例），不引 mock 框架；
+  视图层用 `ui.NewTester` headless（`internal/app/main_test.go` 先例）。
+- 新 UI 测试提交前先 `-count=5` 跑过防抖；flaky 测试修或删，不 retry。
 
 ---
 
