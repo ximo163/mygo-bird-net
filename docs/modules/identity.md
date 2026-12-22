@@ -1,6 +1,6 @@
 # internal/identity（身份与加密）
 
-每台设备的长期身份：一对 **ed25519** 密钥 + 自签 TLS 证书 + 设备名，外加应用层加密（在线直连密文信封与离线 ECIES 信封，均已启用——后者承载密文中继的离线私聊，见[协议与流程](../protocol.md)）用的 **长期 X25519 私钥**、**轮换签名预密钥**与持久 `deviceId`，全部持久化在 `identity.json`。本包无外部依赖，被 internal/chat、internal/relay（中继服务身份）与 main 包共同使用。
+每台设备的长期身份：一对 **ed25519** 密钥 + 自签 TLS 证书 + 设备名，外加应用层加密（在线直连密文信封与离线 ECIES 信封，均已启用——后者承载密文中继的离线私聊，见[协议与流程](../protocol.md)）用的 **长期 X25519 私钥**、**轮换签名预密钥**与持久 `deviceId`，全部持久化在 `identity.json`。本包无外部依赖，被 internal/chat、internal/relay（中继服务身份）与 internal/app（界面层）共同使用。
 
 ## identity.json
 

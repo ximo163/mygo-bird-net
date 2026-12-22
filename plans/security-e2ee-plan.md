@@ -69,7 +69,7 @@
 
 ### 阶段 2：本地密钥保护与 SQLCipher Store
 
-涉及 `app.go`、`internal/chat/store.go`、`internal/chat/legacy.go`、新增 `internal/securestore`：
+涉及 `internal/app/app.go`、`internal/chat/store.go`、`internal/chat/legacy.go`、新增 `internal/securestore`：
 
 - 首次启动生成 32 字节随机 DEK，通过 `mygo.Secrets` 按稳定数据目录/实例 ID 保存包装密钥；Android 后补 Keystore。
 - `identity.json` 长期私钥改为 AEAD 信封，由 DEK 加密；仅在 `ErrNotExist` 时生成新身份，其他读取错误必须报错。
@@ -112,7 +112,7 @@
 
 ### 阶段 6：UI 安全状态与文档
 
-涉及 `app.go`、`actions.go`、`ui_modals.go`、`ui_main.go`：
+涉及 `internal/app/app.go`、`internal/app/actions.go`、`internal/app/ui_modals.go`、`internal/app/ui_main.go`：
 
 - 会话/联系人显示“E2EE 已建立”“等待验证”“身份已变化”“解密失败”等状态。
 - 新增身份变更确认弹窗：显示旧/新 FP、安全码和地址，用户明确确认后新建联系人/会话；默认拒绝，不继承备注和旧聊天。
@@ -128,8 +128,8 @@
 - `internal/chat/store.go`、`legacy.go`、`xfer.go`：SQLCipher、schema、迁移、密文消息和续传状态。
 - 新增 `internal/e2ee/`：X3DH、Double Ratchet、预密钥和测试向量。
 - 新增 `internal/securestore/`：DEK 包装、平台密钥存储和数据库打开参数。
-- `app.go`、`actions.go`、`ui_modals.go`：解锁/验证/身份变更交互。
-- `data_dir.go`：目录布局保持不变。
+- `internal/app/app.go`、`internal/app/actions.go`、`internal/app/ui_modals.go`：解锁/验证/身份变更交互。
+- `internal/app/data_dir.go`：目录布局保持不变。
 
 ## Windows C 工具链（用户自行准备，当前不安装）
 

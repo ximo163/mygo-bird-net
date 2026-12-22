@@ -63,7 +63,7 @@
 - **任务表**：`SaveXfer` 带 `route=share` + `share_id`；`XferIDs`（自动续传对账列表）过滤掉 `route=share`、`handleXfer` 跳过 `route=share` 的 out 任务——见 [xfer.go](chat.md)
 - **仅单聊**：群聊只有文本，输入区没有分享入口；对方不在线时创建分享直接报错（离线不可分享）
 
-## 界面接线（main 包）
+## 界面接线（internal/app）
 
 - 发送：全部入口（分享文件 / 分享文件夹按钮、拖放）→ `openSharePicker`（后台 stat，读不到的路径略过）→ 分享方式弹窗（两种模式的代价与风险逐行写明在按钮上）→ `startShare` → `runShareBatch` 逐项 `CreateShare`；`ShareMarkError` 逐项弹「仍要继续吗」（`askShareMarkContinue`，4 分钟无应答按不继续、用户取消跳过该项），批次失败在结束后汇总提示
 - 接收：分享卡按钮 → `requestShare` → `RequestShare`；`done` 后提供「打开所在文件夹 / 复制路径」

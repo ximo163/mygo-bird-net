@@ -30,7 +30,7 @@
 | 同意流程 | 入站弹请求 → Respond 同意 → 双方都保存联系人、双向 hello |
 | 同意方落盘 | `TestResponderSavesContact`：同意后联系人出现在通讯录 |
 | `TestCancelConnectWhileWaitingConsent` | 等待同意期间取消，Connect 返回取消错误 |
-| `TestRenamePropagation` | SetName 广播 rename，对端更新 Name 且不动 Alias；设备注夹具照生产 `renameCurrent`（actions.go）取整条旧记录只改 Alias，并断言夹具不得把握手保存的可重连地址抹空（issue #42：#33/#37「整行 UPSERT 空 Addr 抹持久化字段」同族坑的测试夹具面残留——只带 FP/Alias 的写法会抹空 `contacts.addr`，谁日后在这条测试上补重连断言就会撞上神秘失败） |
+| `TestRenamePropagation` | SetName 广播 rename，对端更新 Name 且不动 Alias；设备注夹具照生产 `renameCurrent`（internal/app/actions.go）取整条旧记录只改 Alias，并断言夹具不得把握手保存的可重连地址抹空（issue #42：#33/#37「整行 UPSERT 空 Addr 抹持久化字段」同族坑的测试夹具面残留——只带 FP/Alias 的写法会抹空 `contacts.addr`，谁日后在这条测试上补重连断言就会撞上神秘失败） |
 | `TestKnownContactAutoAccept` | 已是好友重连：自动同意，不再弹请求，状态即时上线 |
 | `TestReconnectStopsOnFingerprintChange` | 同一保存地址出现新身份：自动重连撞上指纹不匹配 → 提示重新确认恰好一次并停止反复拨号、绝不与新身份建会话、原联系人保留待确认 |
 | `TestRestartSameDirRestoresBothSides` | issue #33 对照组：A 退出后同数据目录原地重启（无任何持久化状态损坏）→ 双向在线恢复、A 给 B 发消息直连送达、不弹同意——钉住「重启 → 重连」机器本身无恙 |
@@ -186,7 +186,7 @@
 | `TestSessionRejectsTamperReplayAndWrongContext` / `TestKeyConfirmContextBinding` / `TestHelloRejectsTamperAndWrongIdentity` / `TestECIESRoundTripAndNegativeCases` | 密文篡改、重放、错误会话上下文、key-confirm 绑定、hello 篡改与 ECIES 负路径 |
 | `TestKeyConfirmDoesNotReuseTrafficNonce` | nonce 域分离守卫：key-confirm 与首个业务信封都发生在 seq 0、同一方向密钥——判据是 key-confirm 密文绝不能被当作 seq 0 业务信封解开（能解开即同 key 同 nonce 的灾难性 GCM 复用）；同时钉死正常路径不受影响 |
 
-## 存储层与启动测试（store_test.go / data_dir_test.go）
+## 存储层与启动测试（internal/chat/store_test.go / internal/app/data_dir_test.go）
 
 | 测试 | 覆盖 |
 |---|---|
@@ -196,18 +196,18 @@
 | `TestStoreWALMode` | 库确实运行在 WAL 模式，全新安装也写入 `legacy_migrated` 标记 |
 | `TestStoreXferCRUD` | 传输任务表增删改查、按方向/对端筛选 |
 | `TestStoreWindowsDownloadsDir` | Windows 下载目录独立于 `BirdNetData/`：显式传入的 exe 同级 `downloads/` 被采用、不再创建 `base/downloads`（`NewStore` 不按 GOOS 分叉，Linux 上同样可钉住该形状） |
-| `TestNewHubEmptyDownloadsArg` | **生产调用形状根因守卫**：`run()` 在所有平台都带参调用 `NewHub`（非 Windows 上传空串），空串必须与不传参同形——阶段 6 曾因空串被当成「显式指定的空路径」`mkdir ""` 失败，应用在 Linux/macOS/Android 一启动就报初始化失败；`NewStore(base, fp, "")` 同形一并钉住 |
+| `TestNewHubEmptyDownloadsArg` | **生产调用形状根因守卫**：`internal/app` 的 `Run()` 在所有平台都带参调用 `NewHub`（非 Windows 上传空串），空串必须与不传参同形——阶段 6 曾因空串被当成「显式指定的空路径」`mkdir ""` 失败，应用在 Linux/macOS/Android 一启动就报初始化失败；`NewStore(base, fp, "")` 同形一并钉住 |
 | `TestDataDirUsesExecutableDirectory` | Windows 数据目录必须等于 exe 同级 `BirdNetData/`，禁止回退到 `%APPDATA%` 或跟随工作目录 |
 | `TestAcquireInstanceLock` / `TestAcquireInstanceLockStale` | 第二个实例被 PID 锁拒绝；陈旧锁（进程已不存在）自动清理后可启动 |
 | `TestStartupErrorView` | 启动失败（锁冲突 / 库打不开）时窗口内显示原因，不白屏、不静默退出 |
 
-## 客户端布局测试（main 包 layout_test.go + cmd/birdnet-relay）
+## 客户端布局测试（internal/app/layout_test.go + cmd/birdnet-relay）
 
 阶段 6 验收项「客户端布局作为测试」：磁盘布局逐项钉在测试里，谁改谁红。
 
 | 测试 | 覆盖 |
 |---|---|
-| `TestClientLayoutExeAdjacent` | **布局验收主测**：按 `run()` 的 Windows 接线在模拟 exe 目录完整启动真实栈（实例锁 + 身份 + Store + 真实写入）——`identity.json`、`birdnet.db*`、`instance.lock` 全在 exe 同级 `BirdNetData/`，下载走 exe 同级 `downloads/`，exe 目录下不出现布局之外的任何条目 |
+| `TestClientLayoutExeAdjacent` | **布局验收主测**：按 `Run()` 的 Windows 接线在模拟 exe 目录完整启动真实栈（实例锁 + 身份 + Store + 真实写入）——`identity.json`、`birdnet.db*`、`instance.lock` 全在 exe 同级 `BirdNetData/`，下载走 exe 同级 `downloads/`，exe 目录下不出现布局之外的任何条目 |
 | `TestClientLayoutDefaultDownloads` | 不显式传下载目录（桌面 Linux/macOS 接线）时默认 `base/downloads`——两种平台形态都钉住 |
 | `TestNoAppDataWiring` | 规则四机械守卫：扫描生产 `.go` 源，禁止出现 `os.UserConfigDir(` / `Getenv("APPDATA")`（即 `%APPDATA%` 路径）；「%APPDATA% 目录零数据」的运行时断言只能在真实 Windows 上核实 |
 | `TestDataDirUsesExecutableDirectory`（cmd/birdnet-relay） | 中继程序同一布局规则：`dataDir()` 等于 exe 同级 `BirdNetData/`，`relay.db` 与 `identity.json` 落在其中 |
@@ -223,8 +223,8 @@ Go 测试）」：**真实进程级**全链路——不是进程内回环。随 
   布局（exe 同级 `BirdNetData/`）；分发 URL 从它的真实 stdout 解析。
 - **三个客户端是真实子进程**：go test 标准的 re-exec 手法——测试二进制以
   `-test.run=^TestRuntimeClientProcess$` 自启为客户端核心进程（未设环境变量时该
-  测试自跳过），各自隔离数据目录（`BirdNetData/` + `downloads/`，接线与 `run()`
-  同形）、真实身份/Store/TLS 监听、固定端口（重启后地址不变）、真实自动重连。
+  测试自跳过），各自隔离数据目录（`BirdNetData/` + `downloads/`，接线与 internal/app 的
+  `Run()` 同形）、真实身份/Store/TLS 监听、固定端口（重启后地址不变）、真实自动重连。
   父进程经 stdin/stdout 的 JSON 行驱动与断言。
 
 | 场景步骤 | 断言 |
@@ -241,12 +241,12 @@ Go 测试）」：**真实进程级**全链路——不是进程内回环。随 
 | 磁盘布局 | 三个客户端隔离目录逐目录断言：只有 `BirdNetData/` + `downloads/`，身份与库都在 `BirdNetData/` 里；中继数据目录 `relay.db` + `identity.json` 在位 |
 
 桌面端「真实界面」的人工验收不在此测试范围（headless 容器无显示）：界面行为由
-main 包 headless 视图测试覆盖，真机项登记在 plans/resilient-shimmying-steele.md
+internal/app headless 视图测试覆盖，真机项登记在 plans/resilient-shimmying-steele.md
 验收对账的漏点清单。
 
 所有 Store 单测都用 `t.TempDir()` + `defer s.Close()`；Windows 上不关数据库连接会导致临时目录清理失败。
 
-## 视图测试（main 包，headless）
+## 视图测试（internal/app，headless）
 
 `ui.NewTester` 无窗口渲染视图，断言文本/交互：
 
@@ -265,11 +265,11 @@ main 包 headless 视图测试覆盖，真机项登记在 plans/resilient-shimmy
 | `TestCreateGroupModalAction` | 点「创建群聊」真实建群：未选成员不落群（hub 校验至少一名成员）；勾选后库里真实出现群且成员在册 |
 | `TestGroupManageModalCreator` | 创建者视角群管理弹窗：成员列表/邀请/移除/改名/退出齐全且点击后真实落地（成员入册退册、群名变更）；创建者退出后群转 ownerless——管理区消失、显示管理暂停提示 |
 | `TestGroupManageModalMemberView` | 普通成员视角：只读成员列表 + 退出，无邀请/移除/改名入口；退出后自己的记录变 left |
-| QR 相关（main_qr_test.go） | `parseQR` 解析、`firewallCommand` 命令生成 |
+| QR 相关（internal/app/main_qr_test.go） | `parseQR` 解析、`firewallCommand` 命令生成 |
 
-## 分享视图测试（share_ui_test.go，headless）
+## 分享视图测试（internal/app/share_ui_test.go，headless）
 
-`ui.NewTester` 无窗口渲染分享相关界面（同 main_test.go 先例）：
+`ui.NewTester` 无窗口渲染分享相关界面（同 internal/app/main_test.go 先例）：
 
 | 测试 | 覆盖 |
 |---|---|
@@ -279,7 +279,7 @@ main 包 headless 视图测试覆盖，真机项登记在 plans/resilient-shimmy
 | `TestShareMarkAskModal` | 标记失败确认弹窗：显示失败原因、点「仍要继续」回 true、点「取消这项」回 false、直接关掉弹窗也按 false（不继续）回话——三条路径都不能让分享 goroutine 干等 |
 | `TestShareMsgCopyText` | 分享卡右键复制取分享名（没有 Text 正文可复制） |
 
-## 中继配置视图测试（relay_ui_test.go，headless）
+## 中继配置视图测试（internal/app/relay_ui_test.go，headless）
 
 设置弹窗的中继行 + 独立的中继配置弹窗（阶段 6 UI 收尾补齐的最后一个弹窗）。`newRelayUIApp` 造真实 Hub + 真实回环中继，配对走真网络动作；headless 下 `a.update` 回调回写会丢（`a.win == nil`），测试轮询真实 hub 状态到手后手动落定 UI 状态（同 `TestGroupManageModalCreator` 先例）：
 
@@ -317,5 +317,5 @@ go build -o /tmp/smoke.exe . && (/tmp/smoke.exe &) && sleep 6 && tasklist | grep
 
 - 协议/核心逻辑 → 加进 `hub_test.go` 的回环集成测试
 - UI 行为 → `ui.NewTester` headless 断言；涉及异步的用 `waitFor` 风格轮询
-- 存储层 → `store_test.go`，数据目录 / 实例锁 → `data_dir_test.go`；一律 `t.TempDir()`，绝不污染真实数据
+- 存储层 → `store_test.go`，数据目录 / 实例锁 → internal/app 的 `data_dir_test.go`；一律 `t.TempDir()`，绝不污染真实数据
 - 建了 `Store` / `Hub` 就必须释放：`defer s.Close()` 或 `t.Cleanup(h.Close)`，否则 Windows 上数据库句柄占住 `t.TempDir()` 导致清理失败

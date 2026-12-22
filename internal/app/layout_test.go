@@ -1,4 +1,4 @@
-package main
+package app
 
 import (
 	"os"
@@ -10,11 +10,11 @@ import (
 	"birdnet/internal/chat"
 )
 
-// TestClientLayoutExeAdjacent 阶段 6 验收项「客户端布局作为测试」：按 run()
+// TestClientLayoutExeAdjacent 阶段 6 验收项「客户端布局作为测试」：按 Run()
 // 的 Windows 接线（数据进 exe 同级 BirdNetData/、下载进 exe 同级 downloads/）
 // 在一个模拟 exe 目录里完整启动真实栈（实例锁 + 身份 + Store），断言磁盘
 // 布局逐项符合 AGENTS.md 规则四，且 exe 目录下不出现布局之外的任何条目。
-// run() 只在 Windows 上派生 exe 同级 downloads（app.go），NewStore 对显式
+// Run() 只在 Windows 上派生 exe 同级 downloads（app.go），NewStore 对显式
 // 传入的下载目录不再按 GOOS 分叉，Windows 形状因此在 Linux 测试里也能钉住。
 func TestClientLayoutExeAdjacent(t *testing.T) {
 	exeDir := t.TempDir() // 模拟 exe 所在目录
@@ -79,7 +79,7 @@ func TestClientLayoutExeAdjacent(t *testing.T) {
 }
 
 // TestClientLayoutDefaultDownloads 不显式传下载目录（桌面 Linux/macOS 的
-// run() 接线）时，下载默认放在数据目录里 base/downloads——两种平台形态
+// Run() 接线）时，下载默认放在数据目录里 base/downloads——两种平台形态
 // 都被钉住，谁改谁红。
 func TestClientLayoutDefaultDownloads(t *testing.T) {
 	base := t.TempDir()
@@ -106,8 +106,9 @@ func TestNoAppDataWiring(t *testing.T) {
 		t.Skip("short 模式跳过源扫描")
 	}
 	forbidden := []string{`os.UserConfigDir(`, `Getenv("APPDATA")`}
-	// 测试进程的工作目录就是 main 包（仓库根）；testdata 与隐藏目录不扫。
-	root := "."
+	// 测试进程的工作目录就是本包（internal/app），仓库根在两层之上；
+	// testdata 与隐藏目录不扫。
+	root := "../.."
 	err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
 			return err

@@ -57,7 +57,7 @@
 | 文档 | 内容 |
 |---|---|
 | [架构](architecture.md) | 分层架构图、线程模型、事件流 |
-| [main 包（界面层）](modules/main.md) | application 状态容器、动作层、全部视图文件、UI 组件库 |
+| [internal/app（界面层）](modules/app.md) | application 状态容器、动作层、全部视图文件、UI 组件库 |
 | [internal/chat（核心枢纽）](modules/chat.md) | Hub 的连接/同意/会话/收发、Store 的联系人/聊天记录 |
 | [internal/chat · share.go（按需分享）](modules/share.md) | 分享卡、两种分享模式、按接收者派生的传输 ID、下载状态机与验收 |
 | [internal/sharemark（分享文件夹标记）](modules/sharemark.md) | 原地链接的文件夹标记：journal 账本、desktop.ini 合并、引用计数 |
