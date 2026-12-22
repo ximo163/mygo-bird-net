@@ -38,7 +38,7 @@ Windows：
 | **Windows** | 身份/数据库/锁：exe 同级 `BirdNetData/`；下载：exe 同级 `downloads/` | 用户硬性要求；不得使用 `os.UserConfigDir()` / `%APPDATA%`，也不自动搬往其他位置 |
 | **Android** | 应用专属目录 | `mygo.App.Path(PathDocuments)` 映射到 `getExternalFilesDir`，卸载即清除 |
 
-Windows 由 `data_dir.go` 的 `dataDir()` 通过 `os.Executable()` 获取 exe 路径，再返回其父目录下的 `BirdNetData/`；`app.go` 把 exe 同级 `downloads/` 传给 `NewHub` / `NewStore`，与结构化数据目录分离。开发调试使用 `go run .` 时，数据落在 Go 生成的临时 exe 目录下；需要留存或查看数据时，先构建正式 exe 并复制到目标目录再运行。
+Windows 由 `internal/app/data_dir.go` 的 `dataDir()` 通过 `os.Executable()` 获取 exe 路径，再返回其父目录下的 `BirdNetData/`；`internal/app/app.go` 把 exe 同级 `downloads/` 传给 `NewHub` / `NewStore`，与结构化数据目录分离。开发调试使用 `go run .` 时，数据落在 Go 生成的临时 exe 目录下；需要留存或查看数据时，先构建正式 exe 并复制到目标目录再运行。
 
 旧 JSON 到 SQLite 的导入仍保留：`internal/chat/legacy.go` 的 `NewStore` 在单个事务里导入，成功才写 `meta.legacy_migrated=1` 并归档旧文件；失败回滚，下次启动重试。应用尚未正式投产，不再保留历史上在 `%APPDATA%` 与 exe 目录之间自动搬迁数据的逻辑。
 
@@ -190,5 +190,5 @@ Windows 由 `data_dir.go` 的 `dataDir()` 通过 `os.Executable()` 获取 exe �
 
 - **写事务必须短**：事务里只放几条 SQL，禁止文件 IO、网络等待、`a.update`、等用户弹窗（`OnConflict` 阻塞等待是 UI 层的事，绝不包在事务里）
 - **视图禁止查库**：DB 查询也是系统调用，`view()` 每帧重建，只能读 `application` 缓存；后台查好经 `a.update` 写回
-- **单实例**：`instance.lock`（`instance.go`）用 PID 锁保证同一数据目录只有一个进程；崩溃残留的陈旧锁会自动清理
+- **单实例**：`instance.lock`（`internal/app/instance.go`）用 PID 锁保证同一数据目录只有一个进程；崩溃残留的陈旧锁会自动清理
 - **关闭**：`Hub.Close()` 停重连与监听后调用 `Store.Close()`，让 WAL 完成 checkpoint；测试用 `t.Cleanup(h.Close)` 释放临时目录句柄

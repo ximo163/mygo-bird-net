@@ -1,27 +1,30 @@
-# main 包（界面层）
+# internal/app（界面层）
 
-main 包是唯一的非 internal 包，承担**全部界面职责**：状态容器、用户动作、视图构建、组件库。所有文件都建立在 mygo 的 immediate-mode UI（package ui）之上——`view()` 每帧重建整个视图树。
+internal/app 承担**全部界面职责**：状态容器、用户动作、视图构建、组件库；仓根只留一个薄 `main.go`（仅调用 `app.Run()`，错误统一 `log.Fatal`）。所有文件都建立在 mygo 的 immediate-mode UI（package ui）之上——`view()` 每帧重建整个视图树。
 
 > 纪律速查：视图代码里禁止系统调用、输入框用稳定 key、拖放要防重。详见[实现约定](../conventions.md)。
 
 ## 文件一览
 
+除仓根的 `main.go` 外全部在 `internal/app/`；文件名与分工沿用迁移前的形状：
+
 | 文件 | 行数约 | 职责 |
 |---|---|---|
-| `main.go` | 20 | 薄入口，调用 `app.run()` |
-| `app.go` | ~510 | `application` 状态容器、生命周期、Hub 事件接线、启动错误面板 |
-| `actions.go` | ~430 | 用户动作实现：连接/扫码/二维码/发文件/防火墙/定位文件/中继配置 |
-| `ui_main.go` | 203 | 根视图 `view()`：双端布局切换、侧栏、toast |
-| `ui_chat.go` | 214 | 聊天窗格：头部/消息列表/进度条/输入区/拖放投放 |
-| `ui_modals.go` | ~600 | 十个弹窗（含建群/群管理/密文中继） |
-| `ui_kit.go` | 117 | 调色板系统 + 通用组件 + 过渡动画 |
-| `icons.go` | 42 | 24 点网格 SVG 图标集 |
-| `data_dir.go` | ~40 | Windows 返回 exe 同级目录（硬性规则）；Android 返回应用专属目录 |
-| `instance.go` + `instance_*.go` | ~90 | 单实例 PID 锁（`acquireInstanceLock`）与跨平台进程存活检测（`processAlive`） |
-| `data_dir_test.go` | ~55 | 数据目录必须为 exe 同级目录、实例锁（含陈旧锁清理）、启动错误面板测试 |
-| `layout_test.go` | ~110 | 布局验收：exe 同级 BirdNetData/ + downloads/ 全量断言、`%APPDATA%` 源码守卫 |
+| `main.go`（仓根） | 13 | 薄入口，只调 `internal/app.Run()` |
+| `app.go` | ~730 | `application` 状态容器、生命周期、Hub 事件接线、启动错误面板；`Run()` 是包的唯一导出符号 |
+| `actions.go` | ~690 | 用户动作实现：连接/扫码/二维码/发文件/防火墙/定位文件/中继配置 |
+| `ui_main.go` | 316 | 根视图 `view()`：双端布局切换、侧栏、toast |
+| `ui_chat.go` | ~500 | 聊天窗格：头部/消息列表/进度条/输入区/拖放投放 |
+| `ui_modals.go` | ~700 | 十个弹窗（含建群/群管理/密文中继） |
+| `ui_kit.go` | 174 | 调色板系统 + 通用组件 + 过渡动画 |
+| `icons.go` | 48 | 24 点网格 SVG 图标集 |
+| `data_dir.go` | 40 | Windows 返回 exe 同级目录（硬性规则）；Android 返回应用专属目录 |
+| `instance.go` + `instance_*.go` | ~85 | 单实例 PID 锁（`acquireInstanceLock`）与跨平台进程存活检测（`processAlive`） |
+| `data_dir_test.go` | ~75 | 数据目录必须为 exe 同级目录、实例锁（含陈旧锁清理）、启动错误面板测试 |
+| `layout_test.go` | ~140 | 布局验收：exe 同级 BirdNetData/ + downloads/ 全量断言、`%APPDATA%` 源码守卫 |
 | `relay_ui_test.go` | ~205 | 中继配置界面 headless 测试（设置入口/配置/清除/busy 防重，真实回环中继） |
-| `main_test.go` 等 | ~170 | headless 视图测试（见[测试](../testing.md)） |
+| `share_ui_test.go` | ~200 | 分享界面 headless 测试（分享方式弹窗/分享卡状态/标记询问弹窗） |
+| `main_test.go` 等 | ~850 | headless 视图测试（见[测试](../testing.md)） |
 
 ## app.go —— 状态容器与事件接线
 

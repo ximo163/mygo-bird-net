@@ -63,7 +63,7 @@ SQLite（`modernc.org/sqlite` 纯 Go 驱动，与客户端同一个），库文�
 
 ## 数据目录
 
-与 Windows 客户端同一硬性布局规则：中继 exe 同级 `BirdNetData/`（`cmd/birdnet-relay/data_dir.go`，客户端目录完全不动）：
+与 Windows 客户端同一硬性布局规则：中继 exe 同级 `BirdNetData/`（`cmd/birdnet-relay/data_dir.go`，客户端目录完全不动）。客户端的同名实现随界面层迁至 `internal/app/data_dir.go`，中继这份仍是**独立的同规则实现**——两处 `dataDir()` 的复制关系保持原状，统一复用不属任何在办任务的范围，动它需要单独说明：
 
 ```
 <relay exe 所在目录>/

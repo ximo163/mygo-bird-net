@@ -45,7 +45,7 @@ nav:
   - 总览: index.md
   - 架构: architecture.md
   - 模块:
-      - main 包（界面层）: modules/main.md
+      - internal/app（界面层）: modules/app.md
       - internal/chat（核心枢纽）: modules/chat.md
       - internal/chat · share.go（按需分享）: modules/share.md
       - internal/sharemark（分享文件夹标记）: modules/sharemark.md

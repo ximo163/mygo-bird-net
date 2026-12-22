@@ -42,7 +42,7 @@ UI 标准遵循官方 [mygo-music](https://github.com/egoist/mygo) 示例实践�
 ## 架构总览
 
 ```
-┌─────────────────────── main 包（界面层） ───────────────────────┐
+┌────────────────── internal/app（界面层，仓根仅薄 main.go） ─────┐
 │  view() 每帧重建整个界面（immediate-mode）                        │
 │  app.go 状态容器 │ actions.go 动作 │ ui_*.go 视图 │ icons.go 图标 │
 └──────────────┬───────────────────────────────────────────────────┘
@@ -83,21 +83,22 @@ UI 标准遵循官方 [mygo-music](https://github.com/egoist/mygo) 示例实践�
 
 ```
 mygo-bird-net/
-├── main.go                  # 薄入口
-├── app.go                   # application 状态容器、生命周期、Hub 事件接线
-├── data_dir.go              # Windows exe 同级 BirdNetData（硬性规则）、Android 应用专属目录
-├── instance*.go             # 单实例 PID 锁（跨平台进程存活检测）
-├── actions.go               # 动作：连接/扫码/二维码/发文件/防火墙命令/定位文件
-├── ui_main.go               # 根视图（移动端切换/桌面端布局）+ 侧栏
-├── ui_chat.go               # 聊天窗格、消息气泡、输入区、拖放投放
-├── ui_modals.go             # 全部弹窗（添加好友/二维码/设置/同名询问/联系人选项/连接请求/端口占用/建群/群管理），带缩放淡入过渡
-├── ui_kit.go                # 调色板系统 + 通用组件（图标按钮/胶囊按钮/过渡）
-├── icons.go                 # 24 点网格 SVG 图标集
-├── main_test.go 等          # 视图测试（ui.NewTester headless）
+├── main.go                  # 薄入口，只调 internal/app.Run()（界面层全部在 internal/app，照 mygo-music 形状）
 ├── mygo.json                # 应用配置：名称/标识/图标/Android 权限
 ├── icon/icon.png            # 应用图标（1024×1024）
 ├── build/                   # mygo 构建产物（重建会清空；需保留数据时先把 exe 复制到长期使用目录）
 └── internal/
+    ├── app/                 # 界面层单包（原仓根平铺文件整体迁入，文件名与分工不变）
+    │   ├── app.go           # application 状态容器、生命周期（Run()）、Hub 事件接线
+    │   ├── data_dir.go      # Windows exe 同级 BirdNetData/（硬性规则）、Android 应用专属目录
+    │   ├── instance*.go     # 单实例 PID 锁（跨平台进程存活检测）
+    │   ├── actions.go       # 动作：连接/扫码/二维码/发文件/防火墙命令/定位文件
+    │   ├── ui_main.go       # 根视图（移动端切换/桌面端布局）+ 侧栏
+    │   ├── ui_chat.go       # 聊天窗格、消息气泡、输入区、拖放投放
+    │   ├── ui_modals.go     # 全部弹窗（添加好友/二维码/设置/同名询问/联系人选项/连接请求/端口占用/建群/群管理），带缩放淡入过渡
+    │   ├── ui_kit.go        # 调色板系统 + 通用组件（图标按钮/胶囊按钮/过渡）
+    │   ├── icons.go         # 24 点网格 SVG 图标集
+    │   └── *_test.go        # 视图测试（ui.NewTester headless）/ 布局验收 / 数据目录与实例锁测试
     ├── identity/identity.go # ed25519 密钥、自签证书、指纹、设备名、应用层 X25519 密钥材料
     ├── proto/proto.go       # 传输帧定义与编解码
     ├── cryptoenvelope/      # 应用层密文信封：envelope.go（协商/签名/ECIES）+ session.go（会话密钥与密封）+ group.go（群 epoch 密钥信封）
@@ -120,11 +121,13 @@ cmd/birdnet-relay/           # 独立中继服务（控制台程序）：main.go
 
 ## 模块详解
 
-### main 包（界面层）
+### internal/app —— 界面层
+
+仓根只剩薄 `main.go`（调 `app.Run()`，错误统一 `log.Fatal`）；以下文件全部在 `internal/app/`，`Run()` 是包的唯一导出符号：
 
 | 文件 | 职责 |
 |---|---|
-| `app.go` | `application` 结构持有全部状态；`update()` 把 goroutine 事件切回主线程；本机 IP 缓存 + 后台 10s 刷新；启动时取 `BirdNetData/` 并指定 exe 同级 `downloads/`、加单实例锁，失败时显示错误面板 |
+| `app.go` | `application` 结构持有全部状态；`update()` 把 goroutine 事件切回主线程；`Run()` 启动应用；本机 IP 缓存 + 后台 10s 刷新；启动时取 `BirdNetData/` 并指定 exe 同级 `downloads/`、加单实例锁，失败时显示错误面板 |
 | `data_dir.go` / `instance*.go` | Windows 身份/数据库/锁必须是 exe 同级 `BirdNetData/`，下载为 exe 同级 `downloads/`（用户硬性规则，禁止 `%APPDATA%`）；Android 使用应用专属目录；PID 锁阻止两个实例写同一份 `birdnet.db` |
 | `actions.go` | 用户动作的实现：`connectAddrs`（多地址依次尝试，等待同意期间弹窗可取消）、`scanQR`（相机拍照 → gozxing 解码）、`showMyQR`/`regenQR`（按勾选 IP 集合生成二维码）、`sendFile`/`sendFolder`/`sendDropped`/`sendPaths`（发送入口，文件夹按原结构发送）、`revealPath`（`explorer /select` 定位）、`firewallCommand`（UAC 提权放行命令） |
 | `ui_main.go` | 根视图 `view()`：移动端侧栏/聊天互斥 + 滑动过渡；桌面端侧栏 + 聊天双栏；toast 分发 |
@@ -320,10 +323,10 @@ BirdNet 是 immediate-mode UI，以下纪律直接决定性能与正确性：
 - `internal/chat/group_test.go`：**群聊三客户端回环测试**——三个真实 Hub（TLS 直连）+ 真实 loopback 中继，覆盖建群/邀请/移除/退出、创建者退出转 ownerless、离线群消息经中继（密文哨兵扫描）、重复投递幂等、部分已读记账、新成员无历史、非成员拒收
 - `internal/chat/migrate_test.go`：**schema v1→v2 迁移测试**——真实旧库（v1 引导基线手工建出）验证备份生成、发送者回填、重复消息去重后唯一索引、relay_peers 合并、失败整体回滚、新装不备份
 - `internal/chat/share_test.go`：**按需分享端到端测试**——真实 TLS 回环：分享卡（点下载前零文件流动）、复制/原地链接下载全链路、取消传播、源失效拒绝、不自动续传、损坏数据拒收、路径逃逸防护；`internal/sharemark/sharemark_test.go`：文件夹标记账本（Linux 全量可跑）
-- `share_ui_test.go`：headless 视图测试——分享方式弹窗、分享卡各状态渲染、标记失败确认弹窗、分享卡右键复制
+- `internal/app/share_ui_test.go`：headless 视图测试——分享方式弹窗、分享卡各状态渲染、标记失败确认弹窗、分享卡右键复制
 - `internal/relay/`：**中继服务测试**——真实 TLS 回环端到端：全链路、明文业务帧显式拒绝、密文存储哨兵验证、认证失败、错误 pin 全失败路径、配额/TTL/限流/撤回/吊销
 - `internal/relayclient/`：URL 解析、pin 必填纪律、凭证生成、退避序列
-- `main_test.go` 等：`ui.NewTester` headless 视图测试，覆盖界面渲染、文件气泡定位按钮、拖放接收、回车发送后焦点保持
+- `internal/app/main_test.go` 等：`ui.NewTester` headless 视图测试，覆盖界面渲染、文件气泡定位按钮、拖放接收、回车发送后焦点保持；另有 `layout_test.go`（exe 同级布局 + `%APPDATA%` 源码守卫）、`data_dir_test.go`（数据目录/实例锁/启动错误面板）、`relay_ui_test.go`（中继配置弹窗）
 - 运行：`go test ./...`
 
 ## 已知限制

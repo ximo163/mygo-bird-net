@@ -1,4 +1,4 @@
-package main
+package app
 
 import (
 	"bytes"
@@ -65,7 +65,7 @@ func TestContactsLoadedAtStartup(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(hub.Close)
-	// 模拟 run() 里 WhenReady 初始化完成后的第一个界面帧。
+	// 模拟 Run() 里 WhenReady 初始化完成后的第一个界面帧。
 	a := &application{}
 	a.attachHub(hub)
 	tt := ui.NewTester(a.view, 800, 600)
