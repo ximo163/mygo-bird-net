@@ -1,7 +1,7 @@
 把 issue 拆成能独立跑的小 issue。（本段已按 mygo-bird-net 细化拆分粒度：
 自然边界是**模块/能力**——协议帧族（internal/proto + internal/chat 一条链）、
 存储面（store.go / xfer.go）、身份与加密（internal/identity、internal/cryptoenvelope）、
-UI 交互（ui_*.go + actions.go）；一个子 issue 是一个可独立验证的行为，每片的
+UI 交互（internal/app 的 ui_*.go + actions.go）；一个子 issue 是一个可独立验证的行为，每片的
 完成标准必须含 AGENTS.md 规则二的文档同步面与 docs/testing.md 测试登记。）
 
 - 每个子 issue 都要能独立验证做完：能写成「要什么、改哪里、怎么算做完」，
@@ -20,8 +20,8 @@ UI 交互（ui_*.go + actions.go）；一个子 issue 是一个可独立验证�
 兜底句的核实判据必须仓内可验证：实现 agent 没有 GitHub 凭据，读不了 #N，但读得了仓。判据写「若 #N 完成」是错形——issue 状态是假信号（单可以合并关闭而 X 从未在它范围内），产物在不在仓里才是真信号。
 
 例：
-  依赖 #10
-  实现时若工作台装配尚未落地（核实判据：main.go 是否接线 workbench.Handle），本单自行完成工作台装配。
+  依赖 #28
+  实现时若界面层迁移尚未落地（核实判据：internal/app/app.go 是否存在、仓根 main.go 是否只剩薄入口），本单自行完成界面层迁移。
 
 ## 拆分终单：需求验收审计（N+1）
 

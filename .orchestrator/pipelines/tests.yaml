@@ -24,11 +24,10 @@ base: master
 # 一律 ci: local，required_checks 不写——本流水线的验证门就是 verify 里的
 # vet + test suites。
 #
-# 使用条件（2026-12-20 接线现状）：main 上 internal/chat、internal/cryptoenvelope、
-# internal/identity 的在库测试红（密文中继 WIP）——verify 的 `go test ./...`
-# expect: pass 会撞在这三个包的在库红上，白烧尝试。三包转绿前不要提
-# pipeline:tests 的单（现單請走默认流水线，测试验收写在 issue 正文里）；
-# 转绿后本路由即恢复正确语义。
+# 使用条件：接线时（2026-12-20）main 上 internal/chat、internal/cryptoenvelope、
+# internal/identity 的在库测试红（密文中继 WIP），期间曾冻结本路由；该冻结
+# 已随在库红转绿解除（2026-12-22 实测 `go test ./...` 全绿）——pipeline:tests
+# 标签恢复正确语义：补现状测试的单正常打这一份。
 
 # 依赖只下载一次：缓存放进按仓库分的卷，agent 和检查容器共用
 # （清空用 ./dev.sh cache-clean）。
