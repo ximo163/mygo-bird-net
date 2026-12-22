@@ -12,8 +12,9 @@
   新模块分册放 `docs/modules/<模块>.md`。
 - 写给「会用命令行但不读代码」的人：做什么、为什么、出错怎么办；描述代码
   现在的行为——不确定的去代码里查证，不写计划中的行为。
-- 本地有 python 环境时可自验：`pip install -r requirements.txt && python -m
-  mkdocs build --strict`；agent 容器里没有这套装配，跑不了就逐条核对 nav 项与
-  页面文件存在、链接指向的路径真实存在。
+- 收尾前真跑一遍 `python3 -m mkdocs build --strict`（容器里已有 mkdocs 装配
+  ——2026-12-21/22 多个 docs 任务实测成功：2.8s/3.5s 零 ERROR；requirements.txt
+  无需安装，直接跑）；零 ERROR 零 nav 警告才算做完。仅当构建真的失败于环境
+  缺件时，才退回逐条核对 nav 项与页面文件存在、链接指向的路径真实存在。
 - 只改文档，不改代码和配置（mkdocs.yml 与 requirements.txt 属文档层可改；
   mygo.json、go.mod 等不是文档）。

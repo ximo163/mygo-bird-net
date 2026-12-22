@@ -133,15 +133,18 @@ stages:
     max_rejects: 3
     on_reject: implement          # 驳回的理由回到 implement 重做
   # 自动合并（探针单 #1 全链路通过后接上，2026-12-20 所有者授权）：白名单 =
-  # 代码 + 测试 + 文档 + 计划归档；受保护面（.github/、go.mod、go.sum、
-  # CLAUDE.md、AGENTS.md、.orchestrator/、mygo.json、icon/、tools/）天然不进
-  # 白名单——依赖变更与合同层恒停人工位。规模上限只算实现代码：测试、文档
+  # 代码 + 测试 + 文档 + 计划归档；仓根 .md 只放行 README.md——CLAUDE.md 与
+  # AGENTS.md 受保护，不点名即不入白名单（引擎 merge 闸只查白名单、不另减
+  # 受保护面，编排器 paths.go mergeBlockersWithStats；此前 *.md 字面可匹配
+  # 两份契约文件，真正拦住它们的是 push 阶段的 protected 判定，白名单自身
+  # 不设防——#29 任务的顺手发现，2026-12-22 收紧，让本注释字面为真）。
+  # 依赖变更与合同层恒停人工位。规模上限只算实现代码：测试、文档
   # 不推计数（exclude_from_limits），写多少页手册都不该把一个功能 PR 顶过
   # 自动/人工的分界线。
   - id: merge
     kind: merge
     method: squash
-    allowed_paths: ["*.go", "*_test.go", "docs/", "*.md", "plans/", "requirements.txt", "mkdocs.yml"]
+    allowed_paths: ["*.go", "*_test.go", "docs/", "README.md", "plans/", "requirements.txt", "mkdocs.yml"]
     exclude_from_limits: ["*_test.go", "docs/", "*.md", "plans/"]
     # 上限（所有者 2026-12-21 定值：行数 10000 / 文件 100——本仓的阶段单是
     # 整子系统级（阶段 3 实测 3941 行 / 32 文件，后续群聊/分享只会更大），
