@@ -33,8 +33,8 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
-// DefaultPort 是默认监听端口（被占用时自动换随机端口）。
-const DefaultPort = 27950
+// defaultPort 是默认监听端口（被占用时自动换随机端口）。
+const defaultPort = 27950
 
 // msgView 是聊天列表里的一条消息，带本地序号作为列表键。
 type msgView struct {
@@ -165,13 +165,13 @@ func (a *application) update(fn func()) {
 }
 
 // startListening 在后台完成监听端口协商：优先用设置里持久化的端口（首次为
-// DefaultPort），被占用时弹框让用户输入新端口，循环直到成功。成功后把实际
+// defaultPort），被占用时弹框让用户输入新端口，循环直到成功。成功后把实际
 // 端口写回设置持久化，并通知好友更新地址。
 // 运行在 goroutine 上，UI 交互经 a.update + channel 完成。
 func (a *application) startListening(hub *chat.Hub) {
 	port := hub.Settings().ListenPort
 	if port <= 0 {
-		port = DefaultPort
+		port = defaultPort
 	}
 	for {
 		got, err := hub.Listen(port)
