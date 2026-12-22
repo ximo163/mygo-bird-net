@@ -83,10 +83,15 @@ var reveal = ui.ElementTransition{
 // 而 DialogBase 的 panel 父节点（backdrop）与它同帧新建，挂在 panel 上的
 // Enter/Exit 会被跳过——这就是之前弹窗硬切的根因。
 var modalBackdrop = ui.ElementTransition{
-	Animation: &ui.Snappy,
+	Animation: &ui.Animation{Duration: 180 * time.Millisecond, Ease: ui.EaseOut},
 	Enter:     &ui.Motion{Opacity: 0},
-	Exit:      &ui.Motion{Opacity: 0, Scale: 0.98},
+	Exit:      &ui.Motion{Opacity: 0, Scale: 0.97},
 }
+
+// modalSpring 是弹窗面板入场的弹簧：周期比 ui.Snappy（500ms）短一档、
+// Bounce 拉到 ui.Bouncy 的 0.3，行程拉大后过冲才看得见——出「弹入」感
+// 而非慢慢飘到位（档位参照 mygo-music 的活跃卡片动画）。
+var modalSpring = ui.Animation{Spring: ui.SpringOptions{Duration: 400 * time.Millisecond, Bounce: 0.3}}
 
 // animatedModal 与 ui.Modal 外观一致，但打开时面板缩放上浮淡入、关闭时
 // 随遮罩整体淡出，解决「设置 / 二维码 / 添加好友」硬切没有过渡的问题。
@@ -111,10 +116,12 @@ func (a *application) animatedModal(c *ui.Context, key string, open *bool, fn fu
 		entered := ui.Local(panel, "modal-entered", func() bool { return false })
 		pose := ui.Pose{}
 		if !*entered {
-			pose, *entered = ui.Pose{Y: 8, Scale: 0.94, Fade: 0.5}, true
+			// Fade 语义是 0=不透明、1=消失（与直觉相反）：取 1 让淡入走满
+			// 全程（不透明度 0→1），起步姿态才撑得起弹簧的行程。
+			pose, *entered = ui.Pose{Y: 14, Scale: 0.92, Fade: 1}, true
 			c.Invalidate()
 		}
-		panel.AnimatePose(pose, ui.Snappy)
+		panel.AnimatePose(pose, modalSpring)
 
 		fn()
 	})

@@ -37,7 +37,7 @@ mygo 的 TextArea 与 `*value` 指针共享内容：外部修改指针指向的�
 | 场景 | 用法 |
 |---|---|
 | 悬停变色 | `AnimateColor`（约 120ms） |
-| 按压/入场位移 | `AnimatePose` + `ui.Snappy`（弹簧曲线） |
+| 按压/入场位移 | `AnimatePose` + 弹簧（多数用 `ui.Snappy`；弹窗面板入场用拉大行程的 `modalSpring`） |
 | 内容出现/消失（同帧新建的子树里） | 共享的 `reveal`（`ElementTransition` Collapse 语义），如连接中提示、错误条、防火墙提示 |
 | 一次性入场（气泡、面板、tab 内容） | `ui.Local` 局部状态 + 首帧设起始 pose + `c.Invalidate()`，次帧回原位 |
 | 弹窗遮罩淡入淡出 | `ElementTransition` 挂在 **backdrop**（overlay 直接子节点）上，退场 ghost 连同面板子树一起播 |
@@ -52,7 +52,7 @@ mygo 的 TextArea 与 `*value` 指针共享内容：外部修改指针指向的�
 - `DialogBase` 的 `panel` 父节点是全屏 backdrop，二者**同帧新建** → 挂在 panel 上的 `Enter/Exit` 会被跳过。
   曾在 panel 上写 `Transition{Enter/Exit}`，代码能编译、弹窗能显示，但**实际硬切无动画**。
 - 正确做法（见 `animatedModal`）：
-  1. **入场**：panel 用官方 flyout 配方——`ui.Local(panel, "…", false)` + 首帧 `ui.Pose{Y:8, Scale:0.94, Fade:0.5}` + `c.Invalidate()` + `panel.AnimatePose(pose, ui.Snappy)`，次帧归位。
+  1. **入场**：panel 用官方 flyout 配方——`ui.Local(panel, "…", false)` + 首帧 `ui.Pose{Y:14, Scale:0.92, Fade:1}`（行程拉到可感知；Fade 是 0=不透明、1=消失，取 1 才是全程淡入）+ `c.Invalidate()` + `panel.AnimatePose(pose, modalSpring)`，次帧归位。
   2. **退场**：`Transition` 挂在 **backdrop** 上（`Enter/Exit` 均为 `Opacity:0`），backdrop 的父是 overlay，享有框架特例，退场 ghost 会连同面板一起淡出；不必自己延迟 `open=false`。
 - `Pose.Fade` 语义与直觉相反：**0 = 不透明，1 = 消失**；`Motion.Opacity` 则是 0 = 透明，1 = 不透明，别混用。
 - 校验动画不能只测「弹窗能渲染」，要用 `Tester.Advance()` 推进时间并比对 `tt.Image().Pix` 像素是否变化（见 `TestModalEntranceAnimation`）。

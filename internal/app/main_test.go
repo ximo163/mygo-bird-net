@@ -244,9 +244,10 @@ func TestAnimatedModalsRender(t *testing.T) {
 }
 
 // TestModalEntranceAnimation 验证弹窗打开时确实在播动画，而不只是渲染出来。
-// 面板从 Y+8/缩放 0.94/半透明 起步，Snappy 弹簧把它拉回原位，因此推进时间
-// 前后画面像素必然不同；动画收敛后再推进，画面应稳定。这样能挡住「写了动画
-// 代码但框架判定跳过、实际硬切」的回归（mygo v0.10 的 Transition 有此坑）。
+// 面板从 Y+14/缩放 0.92/全透明 起步，400ms 周期、Bounce 0.3 的弹簧把它拉回
+// 原位，因此推进时间前后画面像素必然不同；动画收敛后再推进，画面应稳定。
+// 这样能挡住「写了动画代码但框架判定跳过、实际硬切」的回归（mygo v0.10 的
+// Transition 有此坑）。
 func TestModalEntranceAnimation(t *testing.T) {
 	dir := t.TempDir()
 	hub, err := chat.NewHub(dir)
