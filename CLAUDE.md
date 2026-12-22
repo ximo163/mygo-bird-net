@@ -50,13 +50,6 @@ SVG 网格图标、组件动画、隐藏标题栏自绘顶栏、布局结构；R
 长期目录再运行）；Android 用 `go tool mygo build android`（需 Android SDK/NDK，
 minSdk 与权限见 `mygo.json`）。普通 `go build` 的 exe 无图标且带控制台，属正常。
 
-**测试现状（2026-12-20 接线时记录，随密文中继落地过期，届时删除本段）**：main 上
-`internal/chat`、`internal/cryptoenvelope`、`internal/identity` 的在库测试红
-（密文中继 WIP，计划见 `plans/resilient-shimmying-steele.md`）——`go test ./...`
-全绿当前不可能。测试判定按「不新增红」：动手前跑你将改的包记基线，收尾同包对比；
-你新增的测试必须绿。三包转绿后，按 `.orchestrator/pipeline.yaml` 注释把 test
-suite 挂进 implement 的 verify。
-
 ## 代码生成
 
 无构建期代码生成。两处生成物：
