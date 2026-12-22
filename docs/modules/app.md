@@ -116,7 +116,7 @@ internal/app 承担**全部界面职责**：状态容器、用户动作、视图
 | 群管理 | 成员列表（含已退出/被移除标注 + ownerless 暂停提示）+ 创建者专属的邀请候选/移除按钮/改名输入（ownerless 或普通成员不显示）+ 退出群聊（创建者退出不解散群的说明文案） |
 | 密文中继 | 配置弹窗：已配置时显示当前 URL 与清除入口；未配置时提示离线消息无处暂存；URL 输入（`bnrelay://主机:端口/<pin>`）+ pin 纪律说明（pin 是中继身份指纹，换中继/换 pin 须先显式清除，不静默信任）；配置/清除进行中按钮禁用（「配置中…」），错误行内显示（reveal 过渡） |
 
-所有弹窗统一走 `animatedModal`（`ui.DialogBase`）：面板用 `ui.Local` + `AnimatePose` 一次性入场（缩放 0.94 + 上浮 8px + 淡入），遮罩用挂在 backdrop 上的 `ElementTransition` 整体淡入淡出（退场 ghost 连同面板一起播）；添加好友的两个 tab 切换用 `enterFromX` 横向滑入。`conflictMu` 串行化同名询问，避免多人同时传文件时弹窗互相顶掉。
+所有弹窗统一走 `animatedModal`（`ui.DialogBase`）：面板用 `ui.Local` + `AnimatePose` 一次性入场——行程拉到可感知（缩放 0.92 + 上浮 14px + 淡入走满全程，即不透明度 0→1），由 400ms 周期 / Bounce 0.3 的弹簧（`modalSpring`）拉回原位出「弹入」感；遮罩用挂在 backdrop 上的 `ElementTransition` 整体淡入淡出，走 180ms EaseOut 短曲线（退场 ghost 连同面板一起播、面板微缩到 0.97）；添加好友的两个 tab 切换用 `enterFromX` 横向滑入。`conflictMu` 串行化同名询问，避免多人同时传文件时弹窗互相顶掉。
 
 > ⚠️ 不要在 panel 上直接挂 `ElementTransition{Enter/Exit}` —— mygo v0.10 会因父节点同帧新建而跳过，实际硬切（详见[实现约定](../conventions.md)的 Transition 陷阱）。
 

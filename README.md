@@ -312,7 +312,7 @@ BirdNet 是 immediate-mode UI，以下纪律直接决定性能与正确性：
 1. **视图代码里禁止系统调用**。每帧都会重建整个界面——曾经 `net.Interfaces()`（GetAdaptersAddresses，单次几毫秒）被逐帧调用导致拖动卡顿。现在本机 IP 走 `application.ips` 缓存 + 后台 10s 刷新。
 2. **输入框用稳定 key**。清空文本靠 `*draft` 指针同步（编辑器与指针共享字符串），不要换 key 重建元素——那会丢失焦点。
 3. **拖放事件要防重**。一帧内可能多次构建视图，`DroppedFiles()` 会重复返回同一批文件，用「内容 + 时间窗」去重后再发送。
-4. **动画模式**：悬停变色用 `AnimateColor`；按压/入场用 `AnimatePose` + `ui.Snappy`；出现/消失用共享的 `reveal`（`ElementTransition` Collapse）；气泡入场用 `ui.Local` + 首帧起始姿态 + `c.Invalidate()`。
+4. **动画模式**：悬停变色用 `AnimateColor`；按压/入场用 `AnimatePose` + 弹簧（`ui.Snappy`；弹窗面板入场用拉大行程的 `modalSpring`）；出现/消失用共享的 `reveal`（`ElementTransition` Collapse）；气泡入场用 `ui.Local` + 首帧起始姿态 + `c.Invalidate()`。
 5. **Hub 回调在 goroutine 上**，界面层一律 `a.update(fn)`（内部 `win.Update`）切回主线程。
 
 ## 测试
