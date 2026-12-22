@@ -13,7 +13,15 @@ import (
 // chatPane 是聊天窗格（未选择联系人时显示占位提示）。
 func (a *application) chatPane(c *ui.Context, p palette) {
 	if a.current == "" {
-		ui.Column(c).Fill().Center().Gap(10).Children(func() {
+		// 空态整列可拖动窗口（mygo-music 先例：整列 DragWindow，拖动穿透
+		// 非交互的图标与文字——空态没有任何按钮/滚动区会吃掉拖动），否则
+		// 应用启动默认的空态里右侧顶部无处拖动。移动端照旧跳过（拖窗是
+		// 桌面行为，与打开聊天后的头部同一判断）。
+		empty := ui.Column(c).Fill().Center().Gap(10)
+		if !a.isMobile {
+			empty.DragWindow()
+		}
+		empty.Children(func() {
 			ui.Icon(c, iconBird).Size(56, 56).TextColor(p.faint)
 			ui.Text(c, "选择一个联系人开始聊天").FontSize(14).TextColor(p.muted)
 			ui.Text(c, "或点击「添加好友」通过二维码 / IP 连接对方").FontSize(12).TextColor(p.faint)
