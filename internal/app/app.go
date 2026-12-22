@@ -33,7 +33,7 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
-// defaultPort 是默认监听端口（被占用时自动换随机端口）。
+// defaultPort 是默认监听端口（被占用时弹框重选）。
 const defaultPort = 27950
 
 // msgView 是聊天列表里的一条消息，带本地序号作为列表键。
