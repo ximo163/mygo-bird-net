@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("{\"type\":\"text\",\"text\":\"明文业务帧\",\"id\":\"m1\"}")

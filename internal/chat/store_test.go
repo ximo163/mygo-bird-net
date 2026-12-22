@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -209,10 +208,9 @@ func TestStoreWALMode(t *testing.T) {
 
 // TestStoreWindowsDownloadsDir Windows 下载目录可独立于结构化数据目录，
 // 用于实现 exe 同级 downloads/、身份与数据库放在 BirdNetData/。
+// NewStore 对显式传入的下载目录不再按 GOOS 分叉（唯一传参方 run() 本就
+// 只在 Windows 派生 exe 同级 downloads/），布局形状因此在 Linux 上也能钉住。
 func TestStoreWindowsDownloadsDir(t *testing.T) {
-	if runtime.GOOS != "windows" {
-		t.Skip("Windows 专用目录布局")
-	}
 	base, downloads := t.TempDir(), t.TempDir()
 	s, err := NewStore(base, ownerFPTest, downloads)
 	if err != nil {
@@ -224,6 +222,36 @@ func TestStoreWindowsDownloadsDir(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(base, "downloads")); !os.IsNotExist(err) {
 		t.Fatalf("指定 Windows 下载目录后不应再创建 base/downloads: %v", err)
+	}
+}
+
+// TestNewHubEmptyDownloadsArg 生产调用形状守卫：main 的 run() 在所有平台都
+// 带参调用 NewHub（Windows 传 exe 同级 downloads/，非 Windows 传空串——
+// 阶段 6 验收曾因此回归：空串被当成「显式指定了空路径」，MkdirAll("") 失败
+// 让应用在 Linux/macOS/Android 一启动就报初始化失败）。空串必须与不传参
+// 完全同形：不报错、下载目录回落 base/downloads。测试同时钉住 NewStore
+// 的同一形状（NewHub 只是透传）。
+func TestNewHubEmptyDownloadsArg(t *testing.T) {
+	base := t.TempDir()
+	h, err := NewHub(base, "")
+	if err != nil {
+		t.Fatalf("NewHub(base, \"\") 必须与不传参同形，实际报错: %v", err)
+	}
+	defer h.Close()
+	want := filepath.Join(base, "downloads")
+	if got := h.Store().DownloadsDir(); got != want {
+		t.Fatalf("空串参数后下载目录 = %q, 应回落默认 %q", got, want)
+	}
+	if _, err := os.Stat(want); err != nil {
+		t.Fatalf("默认下载目录未创建: %v", err)
+	}
+	s, err := NewStore(t.TempDir(), ownerFPTest, "")
+	if err != nil {
+		t.Fatalf("NewStore(base, fp, \"\") 必须与不传参同形，实际报错: %v", err)
+	}
+	defer s.Close()
+	if got, want := s.DownloadsDir(), filepath.Join(s.BaseDir(), "downloads"); got != want {
+		t.Fatalf("下载目录 = %q, 应为 %q", got, want)
 	}
 }
 

@@ -1,5 +1,23 @@
 # BirdNet 群聊、密文中继与按需分享实施计划
 
+## 状态：已收口（2026-12-21，issue #9 阶段 6 验收审计）
+
+六个实施阶段全部落地合并；「验证与验收」两节已逐条对账，对账表（判定 + 证据）
+见文末[验收对账](#验收对账2026-12-21-issue-9)一节，漏点按根因归类登记在表末
+（修复一律立新单，不回写本计划）。各阶段交付映射：
+
+| 阶段 | 交付 | 合并 PR |
+|---|---|---|
+| 1 身份与协议地基 | 服务端强制客户端证书、hello 绑定证书 FP、protocolVersion/suite 拒绝 | #10 |
+| 2 密文信封与在线直连 | X25519 握手 + 双向 key-confirm、统一 Seal/Open、私聊/文件全回归 | #12 |
+| 3 中继与离线私聊 | `cmd/birdnet-relay`、pin 钉扎、邮箱/能力认证、outbox/inbox、密文存储 | #14 |
+| 4 群聊 | schema 迁移 runner（v1→v2）、epoch 群密钥、creator/ownerless 全语义 | #19 |
+| 5 按需分享 | copy/link、分享卡、显式下载、per-recipient 传输 ID、Windows 可恢复图标 | #25、#34 |
+| 6 UI/迁移/文档/加固 | relay 配置弹窗（最后一个弹窗）、fuzz + race、布局/构建/运行时验收、本对账 | #9（本单） |
+
+本计划自此转为归档：后续改进不再回写本文，走 `docs/roadmap.md`（「可能的改进方向」）；
+已知限制已按「主要风险与限制」节逐条登记进 `docs/roadmap.md` 的「当前限制」表。
+
 ## Context
 
 BirdNet 目前只有“一个联系人一条 TLS 会话”的单聊模型；`conversations`、`conversation_members`、`read_receipts` 虽是预留表，但从未启用。现有文件/文件夹流程会在用户选择后立即推送，接收方没有独立的“分享卡片 → 主动下载”阶段。
@@ -180,3 +198,48 @@ Windows 原地链接文件夹标记：
 - 原地链接依赖发送者在线与源文件不变；Windows 图标标记是 cosmetic，可能被同步客户端覆盖。
 - 协议 v2 与旧客户端不互通；需明确提示升级，不静默降级。
 - 中继运维、证书 pin 分发、配额/备份/滥用防护需要独立文档与部署流程。
+
+## 验收对账（2026-12-21，issue #9）
+
+对照本文「验证与验收」两节逐条对账。判定 ✅=有证据落地；◐=已覆盖但有登记在案的
+残留面（见「漏点」）。证据形态：测试名（随 `go test ./...` 常规执行，可在本仓复跑）、
+file:line、或本单实测命令与结果。
+
+### 自动检查
+
+| 计划条目 | 判定 | 证据 |
+|---|---|---|
+| `gofmt -l .` 无输出；`go vet ./...`、`go tool mygo vet`、`go test ./...` 全绿 | ✅ | 本单收尾全量实测；另按阶段 6 交付项实测 **`go test -race ./...` 全量全绿**（exit 0，`internal/chat` 全包 249s 含进程级验收测试，race 检测器零告警）与信封 fuzz（`FuzzEnvelopeParseAndOpen`、`FuzzValidateEnvelope`，seed corpus 落 `testdata/fuzz/`，本单各 30s 实跑均 PASS）。test suite 已挂流水线 verify/preflight（8765a95）。注：计划原文写 `go tool mygo vet ./...` 参数用法有误（CLAUDE.md：参数是 app 目录不是包模式），按正确用法 `go tool mygo vet` 裸跑实测 |
+| HKDF/X25519/AES-GCM 标准向量 | ✅（等价实现） | 原语全部来自 Go 标准库（`crypto/ecdh`、AES-GCM、HKDF 自实现于 `internal/cryptoenvelope/envelope.go`），标准向量由标准库自身测试背书；本仓以往返 + 篡改/重放/跨上下文负例覆盖组合逻辑：`TestSessionHandshakeAndBidirectionalEnvelope`、`TestSessionRejectsTamperReplayAndWrongContext`、`TestKeyConfirmContextBinding`、`TestKeyConfirmDoesNotReuseTrafficNonce` |
+| 篡改版本、AAD、counter、recipient、epoch、tag、签名全部失败 | ✅ | `TestHubRejectsTamperedEnvelope`（tag）、`TestHubRejectsReplayedEnvelope` / `TestHubRejectsOutOfOrderEnvelope`（counter）、`TestHubRejectsCrossSessionEnvelope`（sid/AAD）、`TestECIESRoundTripAndNegativeCases`（recipient）、`TestGroupRemoveMember`（epoch：旧世代解不开且伪造被拒）、`TestGroupSeqMonotonic`、`TestSessionRejectsTamperReplayAndWrongContext`（签名/AAD） |
+| 重放/乱序不重复落库 | ✅ | `TestHubRejectsReplayedEnvelope`（全库恰好 1 条）、`TestGroupDuplicateDelivery`（envelope_dedup + 唯一索引双路）、`TestRelayOfflineDedupe`（离线幂等） |
+| 无客户端证书、伪造 hello.FP、错误 pin、过期 prekey、跨会话/跨接收者解密均失败 | ✅ | `TestTLSServerRejectsClientWithoutCertificate`、`TestInboundRejectsForgedHelloFingerprint`、`TestOutboundRejectsForgedHelloFingerprint`（双向绑定）、`TestE2EWrongPin`、`TestIdentityRetainsPreviousPrekeyAfterRotation`（未知/过期 prekey 拒绝）、`TestHubRejectsCrossSessionEnvelope`、`TestECIESRoundTripAndNegativeCases` |
+| 三客户端 + 真实 loopback 中继覆盖邀请、移除、退出、创建者离线/退出、ownerless、重复/离线消息、部分已读 | ✅ | `internal/chat/group_test.go` 全 9 个：`TestGroupCreateChatAndPartialRead`（部分已读）、`TestGroupNewMemberNoHistory`、`TestGroupRemoveMember`、`TestGroupLeaveRotatesKey`、`TestGroupCreatorLeavesOwnerless`、`TestGroupOfflineViaRelay`、`TestGroupDuplicateDelivery`、`TestGroupSeqMonotonic`、`TestGroupCreatorOfflineInvite`；另有进程级全链路（运行时验收表第 1 行） |
+| 分享卡收到时接收端零文件；点击前零分块 | ✅ | `TestShareCardArrivesEmpty`；进程级：`TestRuntimeThreeClientsRelayScenario` 断言点「下载」前接收目录零文件 |
+| copy/link 源行为正确 | ✅ | `TestShareFileCopyEndToEnd`（快照独立：改源不影响下载内容）、`TestShareLinkModeEndToEnd`（零复制）、`TestShareLinkSourceGoneRejects`（源删失效） |
+| 错误 hash/截断/序号/路径不产生成功文件 | ✅ | `TestShareRecvCorruption`（错序号/超大小/截断/错哈希/缺哈希五连负例：删半成品不落成品）、`TestSharePathEscape` + `TestSafePathUnits`（路径逃逸）、`TestShareRequestGuard`（未请求的推送被拒） |
+| `desktop.ini` 原有内容、属性、重复引用与取消恢复均有测试 | ◐ | `internal/sharemark/sharemark_test.go` 全 10 个：内容逐字节保留/UTF-16LE 合并/BE 拒绝/引用计数/无记录 Unmark 报错/取消恢复；**属性位**（系统/隐藏）操作在非 Windows 是空实现，真机 Windows 的属性恢复见漏点 |
+
+### 运行时验收
+
+| 计划条目 | 判定 | 证据 |
+|---|---|---|
+| 分别构建 GUI 与 `birdnet-relay`，在隔离目录启动真实中继和至少三个客户端进程 | ✅ 进程级自动化 | `TestRuntimeThreeClientsRelayScenario`（`internal/chat/runtime_proc_test.go`，`go test ./...` 常规执行）：仓外构建 `cmd/birdnet-relay` 二进制 → 隔离目录真实进程（数据走它自己的默认布局：exe 同级 `BirdNetData/`）；三个客户端核心子进程（各自隔离目录、真实身份/Store/TLS 监听，接线与 `run()` 同形）。本单实测 5.2s、`-race` 11.4s |
+| 用真实界面完成建群、邀请、离线收消息、发送者退出后继续群聊、分享/下载/续传 | ◐ | 进程级等价场景全过（同上测试，分步）：建群邀请、在线群消息、成员真掉线（SIGKILL）后离线消息经真实中继投递、同数据目录重启恢复（自动重连真实路径）并从中继取回离线消息、创建者退出后群继续且退出者不再收到、分享卡→显式下载→内容验收。**续传的跨进程重放未做**（在库覆盖：`TestFileResume`、`TestFolderResumeAfterRestart`、`TestFolderResumeAfterInterrupt`、`TestShareNotAutoResumed`）；「真实界面」操作在 headless 容器不可行——界面行为由 main 包 headless 视图测试（`ui.NewTester`）覆盖，真人桌面验收登记为漏点 |
+| 检查中继 SQLite/WAL/日志无正文、文件名、路径、群名哨兵字符串 | ✅ | 同上测试收尾：硬杀中继进程（保留 WAL/SHM 残留，扫描面更大）后扫真盘 `relay.db*` 与运行日志，13 个哨兵（群名/三段消息正文/分享文件名/文件内容/发送方源路径/三端指纹/三端设备名）零命中，且扫描面非空自检（防空扫描假绿）。在库对照：`TestRelayOfflineTextE2E`、`TestE2ECiphertextOnlyStorage`（含 secret/capability） |
+| 客户端 Windows 布局：`BirdNetData/identity.json`、`birdnet.db*`、`instance.lock` 与 exe 同级 `downloads/`；`%APPDATA%` 无数据 | ◐ | `TestClientLayoutExeAdjacent`（实例锁+身份+库+下载全布局、exe 目录零散落物）、`TestClientLayoutDefaultDownloads`（两种平台形态）、`TestNoAppDataWiring`（`%APPDATA%` 源码机械守卫）、`TestNewHubEmptyDownloadsArg`（生产调用形状：`run()` 全平台带参、非 Windows 传空串，空串等同不传——阶段 6 曾因该形状回归被驳回重做，此测试是根因守卫）、`TestDataDirUsesExecutableDirectory`（cmd/birdnet-relay 同一布局规则）、进程级三客户端隔离目录逐目录断言。**真机 Windows 的 `%APPDATA%` 零数据运行时断言**登记为漏点 |
+| 验证 GUI PE subsystem 仍为 `2`；relay 为控制台程序 | ✅ 实测（构建到仓外） | 本单实测：`go tool mygo build -platform windows/amd64 -skip-installer` 产物 `build/windows-amd64/BirdNet.exe` PE 头 Subsystem=**2（GUI）**；`GOOS=windows go build -o <仓外>/birdnet-relay.exe ./cmd/birdnet-relay` PE 头 Subsystem=**3（console）**。解析方法同 `docs/build.md`（e_lfanew + 24 + 68 偏移读 uint16）；windows 打包门在流水线 verify 常驻 |
+| Android 仅确认不引入 cgo/新第三方依赖 | ✅ | 全计划零新增第三方依赖（go.mod 自阶段 1 起无第三方变更；fuzz/race/新测试全标准库）；SQLite 纯 Go（`modernc.org/sqlite`）已验证 `CGO_ENABLED=0` Windows 与 android/arm64 交叉编译；`go tool mygo build -platform android/arm64` 打包门本单实测全绿。真机验证按计划明确豁免（NDK 就绪后另做） |
+
+### 漏点（按根因归类；修复立新单，不回写本计划）
+
+1. **环境不可得**（headless Linux 容器跑不了的真机/真界面动作）：
+   - 桌面端「真实界面」人工验收（建群/邀请/分享的手工 UI 流）——界面逻辑已有
+     headless 视图测试，真人过一遍仍是独立的验收步骤；
+   - 真机 Windows 运行时断言：`%APPDATA%\BirdNet` 零数据实测、真实 GUI 双开下
+     `instance.lock` 的拒绝弹窗、`desktop.ini` 属性位（系统/隐藏）恢复——
+     sharemark 的属性操作在非 Windows 是空实现，属性恢复只能在真 Windows 核实；
+   - Android 真机验证（计划原文明确「真机验证不在本计划」）。
+2. **范围外**（登记在 docs/roadmap.md，非本计划验收项）：Signal 级 E2EE 与本地库
+   加密（`plans/security-e2ee-plan.md` 独立计划）；群文件传输、消息撤回、向上分页
+   等改进方向。

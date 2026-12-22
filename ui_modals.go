@@ -126,6 +126,19 @@ func (a *application) modals(c *ui.Context) {
 				a.saveSettings()
 				a.showSettings = false
 			}
+			// 密文中继（可选）：离线消息暂存服务的本机配置入口，状态行 +
+			// 独立配置弹窗（配置动作不归「保存」管，避免把网络动作混进设置保存）。
+			ui.Row(c.Key("relay-row")).Gap(8).AlignItems(ui.Center).Padding(4, 0).Children(func() {
+				st, entry := "未配置", "配置…"
+				if a.relayConf != nil {
+					st, entry = "已配置", "管理…"
+				}
+				ui.Textf(c, "密文中继（离线消息）：%s", st).FontSize(12.5).TextColor(p.muted).
+					Grow(1).Shrink(1).MinWidth(0).SingleLine()
+				if ui.Button(c.Key("relay-manage"), entry).Clicked() {
+					a.openRelayModal()
+				}
+			})
 			ui.Textf(c, "我的指纹 %s", a.hub.Fingerprint()).FontSize(11).TextColor(p.faint)
 			ui.Textf(c, "数据目录 %s", a.hub.Store().BaseDir()).FontSize(11).TextColor(p.faint)
 		})
@@ -473,6 +486,46 @@ func (a *application) modals(c *ui.Context) {
 				}
 			})
 			ui.Textf(c, "群 ID %s", g.ID).FontSize(11).TextColor(p.faint)
+		})
+	})
+
+	// 密文中继配置（可选功能）：粘贴 bnrelay:// URL 完成配置——URL 由中继
+	// 运维者分发，pin 是中继身份的指纹，必须经可信渠道核对；pin 不符的连接
+	// 在建连阶段就被拒绝（禁止静默 TOFU），换 pin 必须先显式清除旧配置。
+	a.animatedModal(c, "modal-relay", &a.showRelay, func() {
+		ui.Text(c, "密文中继").FontSize(17).FontWeight(600)
+		ui.Column(c).Gap(8).Padding(10, 0).Children(func() {
+			if cfg := a.relayConf; cfg != nil {
+				ui.Textf(c, "已配置：%s", cfg.URL).FontSize(12.5).TextColor(p.muted).
+					SingleLine().Shrink(1).MinWidth(0)
+				ui.Text(c, "对方离线时，消息（私聊文本、群消息与群状态）密封后投进这个中继上你的邮箱，对方上线取回；中继只存密文，看不到正文、文件名或路径。").
+					FontSize(11.5).TextColor(p.faint)
+			} else {
+				ui.Text(c, "未配置：对方离线时发不出消息，没有暂存处。").FontSize(12.5).TextColor(p.muted)
+			}
+			ui.Text(c, "中继 URL（bnrelay://主机:端口/<pin>，中继启动时打印，由运维者分发）").TextColor(p.muted)
+			ui.TextInput(c, &a.relayInput).Placeholder("bnrelay://192.168.1.10:27951/<64位pin>")
+			if a.relayErr != "" {
+				ui.Row(c.Key("relay-err")).Transition(reveal).Children(func() {
+					ui.Text(c, a.relayErr).FontSize(12).TextColor(p.danger)
+				})
+			}
+			ui.Text(c, "pin 是中继身份的指纹：只接受运维者经可信渠道（当面 / 电话读数）给的 URL；pin 不符的连接会被直接拒绝，不会静默信任。换中继或换 pin 前先清除旧配置。").
+				FontSize(11.5).TextColor(p.faint)
+			ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
+				if a.relayConf != nil {
+					if ui.Button(c.Key("relay-clear"), "清除配置").TextColor(p.danger).Disabled(a.relayBusy).Clicked() {
+						a.clearRelay()
+					}
+				}
+				save := "配置中继"
+				if a.relayBusy {
+					save = "配置中…"
+				}
+				if ui.PrimaryButton(c.Key("relay-save"), save).Disabled(a.relayBusy).Clicked() {
+					a.configureRelay()
+				}
+			})
 		})
 	})
 }

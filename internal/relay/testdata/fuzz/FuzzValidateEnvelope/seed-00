@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("{\"version\":1,\"mode\":\"prekey\",\"seq\":1,\"nonce\":\"AAAAAAAAAAAAAAAA\",\"data\":\"YWJj\"}")

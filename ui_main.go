@@ -122,6 +122,7 @@ func (a *application) sidebar(c *ui.Context, p palette) {
 			if iconButton(c.Key("settings"), iconSettings, 16, p.muted, "设置").Clicked() {
 				a.nick = a.hub.Name()
 				a.port = strconv.Itoa(a.hub.Listening())
+				a.refreshRelayStatus() // 设置页显示中继状态，只读缓存不逐帧查库
 				a.showSettings = true
 			}
 		})

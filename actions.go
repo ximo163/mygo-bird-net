@@ -624,3 +624,66 @@ func (a *application) leaveCurrentGroup() {
 		})
 	}()
 }
+
+// ---- 中继配置 ----
+
+// openRelayModal 打开密文中继配置弹窗：刷新一次配置缓存（一次性动作查询），
+// 清掉上次遗留的输入与行内错误。从设置页进入，设置弹窗先关掉，不叠两个弹窗。
+func (a *application) openRelayModal() {
+	a.refreshRelayStatus()
+	a.relayInput = ""
+	a.relayErr = ""
+	a.showSettings = false
+	a.showRelay = true
+}
+
+// configureRelay 提交中继 URL：解析、连通验证、邮箱注册都在 hub 里做
+// （网络动作可达数秒，跑在 goroutine 上，relayBusy 挡住重复提交）。
+// pin 与已存配置不同时 hub 直接拒绝——换 pin 必须先显式清除，不可静默变。
+func (a *application) configureRelay() {
+	if a.hub == nil || a.relayBusy {
+		return
+	}
+	raw := strings.TrimSpace(a.relayInput)
+	if raw == "" {
+		a.relayErr = "请粘贴中继 URL（bnrelay://主机:端口/<pin>，中继启动时打印，由运维分发）"
+		return
+	}
+	a.relayBusy = true
+	a.relayErr = ""
+	go func() {
+		err := a.hub.ConfigureRelay(raw)
+		a.update(func() {
+			a.relayBusy = false
+			if err != nil {
+				a.relayErr = err.Error()
+				return
+			}
+			a.showRelay = false
+			a.refreshRelayStatus()
+			a.toast = "中继已配置：对方离线时消息会密封投进你的邮箱暂存"
+		})
+	}()
+}
+
+// clearRelay 显式清除本机中继配置（换中继/换 pin 的前置动作；pin 不可静默变）。
+// 清除后邮箱里的存量密文由中继 TTL 自然过期，不做远程删除（本机可能正离线）。
+func (a *application) clearRelay() {
+	if a.hub == nil || a.relayBusy {
+		return
+	}
+	a.relayBusy = true
+	a.relayErr = ""
+	go func() {
+		err := a.hub.ClearRelay()
+		a.update(func() {
+			a.relayBusy = false
+			if err != nil {
+				a.relayErr = err.Error()
+				return
+			}
+			a.refreshRelayStatus()
+			a.toast = "已清除中继配置"
+		})
+	}()
+}
