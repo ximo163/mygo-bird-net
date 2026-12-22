@@ -133,7 +133,7 @@ cmd/birdnet-relay/           # 独立中继服务（控制台程序）：main.go
 | `ui_main.go` | 根视图 `view()`：移动端侧栏/聊天互斥 + 滑动过渡；桌面端侧栏 + 聊天双栏；toast 分发 |
 | `ui_chat.go` | `chatPane`：头部（在线状态/TLS 标识）、消息列表、传输进度条、输入区；`msgRow` 气泡（发出=强调色/收到=灰底，`Selectable` 可复制，新消息入场动画，文件旁定位按钮）；消息区是**拖放投放目标**（悬停高亮 + 提示条，松开发送） |
 | `ui_modals.go` | 九个弹窗；添加好友含「扫码添加 / IP 直连」两个 tab 与防火墙提示；二维码弹窗为「左二维码卡片 + 右地址勾选列表」两栏布局；建群弹窗为群名输入 + 成员勾选（无可验证加密材料的联系人禁选并标注「需先直连配对」）；群管理弹窗为成员列表 + 创建者的邀请/移除/改名 + 退出（ownerless 群显示管理暂停提示） |
-| `ui_kit.go` | `paletteFor` 明暗两套调色板、`useAccent`（绿强调色及其悬停/按压态）、`iconButton`（悬停浮起+按压缩放动画）、`pillButton`、`reveal`（展开收起过渡）、`topBarHeight`（自绘顶栏高度） |
+| `ui_kit.go` | `paletteFor` 明暗两套调色板、`useAccent`（绿强调色及其悬停/按压态）、`iconButton`（悬停浮起+按压缩放动画）、`pillButton`、`reveal`（展开收起过渡）、`modalBackdrop`（弹窗遮罩淡入淡出过渡）、`animatedModal`（带入场/退场动画的弹窗包装）、`modalSpring`（弹窗入场弹簧）、`topBarHeight`（自绘顶栏高度） |
 | `icons.go` | `strokeIcon`/`fillIcon`：24 点网格 SVG 手绘图标集 |
 
 ### internal/identity —— 身份与加密
