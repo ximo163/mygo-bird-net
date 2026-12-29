@@ -6,6 +6,10 @@
 # 改动，不用等合并前才发现；已有的测试不许改（append_only）。
 version: 1
 
+# 显式写空（2026-12-29）：不写会从默认 pipeline.yaml 继承 preflight（编排器 #616），
+# 而它点名的 suite 本文件没有定义，校验拒绝、任务一启动就死。
+preflight: []
+
 # 仓库级容器资源（所有者 2026-12-20 定值 16GB，与 pipeline.yaml 同步——
 # resources 无跨文件继承，各 yml 各自生效）。
 resources:
