@@ -5,8 +5,10 @@ set -euo pipefail
 
 command -v adb > /dev/null || { sudo apt-get update -qq; sudo apt-get install -yqq adb > /dev/null; }
 sudo modprobe binder_linux devices=binder,hwbinder,vndbinder
+# 14.0.0_64only：普通镜像开机要跑 32 位自检，而有些 arm64 机器的处理器不能执行
+# 32 位程序，自检失败安卓就不停重启（容器以退出码 129 退出）。
 docker run -d --privileged --name android -p "$ANDROID_SERIAL:5555" \
-  redroid/redroid@sha256:a3e654caad74faed03cd5ead057a989e06f507778cda678e5d3b9772e0092f1c \
+  redroid/redroid@sha256:0a611199ba2e0b5d60af39b3327a517f6407231f4352114ed3bd3cbfe2be69aa \
   androidboot.redroid_width=1080 androidboot.redroid_height=2160 androidboot.redroid_dpi=420 \
   androidboot.redroid_gpu_mode=guest androidboot.use_memfd=true
 
@@ -18,7 +20,6 @@ fail() {
   exit 1
 }
 
-# 启动完成之前不要用 adb 去连：实测会让安卓反复重启，容器以退出码 129 退出。
 for i in $(seq 60); do
   if [ "$(docker exec android getprop sys.boot_completed 2> /dev/null | tr -d '\r')" = 1 ]; then break; fi
   if [ "$i" = 60 ]; then fail "安卓没有启动完成"; fi
