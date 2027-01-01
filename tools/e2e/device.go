@@ -130,7 +130,7 @@ func (d *device) actOn(what, action, text string, pick func([]node) *node) error
 			if n == nil {
 				err = errors.New("界面上没有这个元素")
 			} else {
-				err = d.ui.call("act", map[string]any{"id": n.ID, "action": action, "text": text}, nil)
+				err = d.do(*n, action, text)
 				if err == nil {
 					d.idle()
 					return nil
@@ -145,6 +145,18 @@ func (d *device) actOn(what, action, text string, pick func([]node) *node) error
 	}
 	d.shot("act-failed")
 	return fmt.Errorf("%s 无法对「%s」执行 %s：%w", d.name, what, action, last)
+}
+
+// do 对元素执行动作。手机上的「按」是真的用手指点它的中心：输入法正在组的字
+// 要等焦点离开输入框才算数，读屏软件式的按压不移动焦点，会漏掉最后一个词。
+func (d *device) do(n node, action, text string) error {
+	if d.mobile && action == "press" {
+		x, y := n.Bounds.X+n.Bounds.Width/2, n.Bounds.Y+n.Bounds.Height/2
+		return d.ui.call("input", map[string]any{"events": []any{
+			map[string]any{"type": "click", "x": x, "y": y, "touch": true},
+		}}, nil)
+	}
+	return d.ui.call("act", map[string]any{"id": n.ID, "action": action, "text": text}, nil)
 }
 
 func (d *device) press(key string) error { return d.act(key, "press", "", hasKey(key)) }
@@ -258,7 +270,7 @@ func (d *device) open(title string) error {
 
 // tryPress 按一下元素；界面可能刚好变了，失败由调用方的循环重来。
 func (d *device) tryPress(n node) {
-	_ = d.ui.call("act", map[string]any{"id": n.ID, "action": "press"}, nil)
+	_ = d.do(n, "press", "")
 	d.idle()
 }
 

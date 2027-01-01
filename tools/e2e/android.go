@@ -126,13 +126,19 @@ func tap(n screenNode) error {
 	return err
 }
 
-// pick 在系统的文件选择界面里点选文件：看不到就打开侧栏进「Downloads」。
+// pick 在系统的文件选择界面里点选文件：打开侧栏，进设备存储的 Download 目录。
+// 不走侧栏里的「Downloads」，它只列系统登记过的下载。
 func (a android) pick(p string, folder bool) error {
 	if folder {
 		return errors.New("安卓端不测发送文件夹")
 	}
 	name := path.Base(p)
-	var last error
+	device, err := adb("shell", "getprop", "ro.product.model")
+	if err != nil {
+		return err
+	}
+	device = strings.TrimSpace(device)
+	last := errors.New("不在文件选择界面")
 	for range 20 {
 		time.Sleep(1500 * time.Millisecond)
 		ns, err := screen()
@@ -140,26 +146,60 @@ func (a android) pick(p string, folder bool) error {
 			last = err
 			continue
 		}
-		var target *screenNode
-		for i := range ns {
-			n := &ns[i]
-			switch {
-			case n.Text == name:
-				return tap(*n)
-			case n.Text == "Downloads" && target == nil:
-				target = n
-			case n.Desc == "Show roots":
-				target = n
+		at := func(ok func(screenNode) bool) *screenNode {
+			for i := range ns {
+				if ok(ns[i]) {
+					return &ns[i]
+				}
 			}
+			return nil
 		}
-		if target == nil {
-			last = errors.New("不在文件选择界面")
-			continue
+		text := func(s string) func(screenNode) bool { return func(n screenNode) bool { return n.Text == s } }
+		if n := at(text(name)); n != nil {
+			return tap(*n)
 		}
-		last = tap(*target)
+		next := at(func(n screenNode) bool { return n.Desc == "Show roots" })
+		if at(text("Open from")) != nil {
+			next = at(text(device))
+		} else if n := at(text("Download")); n != nil {
+			next = n
+		}
+		if next != nil {
+			last = tap(*next)
+		}
 	}
-	if out, err := exec.Command("adb", "exec-out", "screencap", "-p").Output(); err == nil {
-		_ = os.WriteFile(filepath.Join(a.dir, "pick-failed-"+time.Now().Format("150405")+".png"), out, 0o644)
+	screencap(filepath.Join(a.dir, "pick-failed-"+time.Now().Format("150405")+".png"))
+	// 退出选择界面，别连累后面的步骤。
+	for range 4 {
+		_, _ = adb("shell", "input", "keyevent", "BACK")
+		time.Sleep(500 * time.Millisecond)
 	}
+	_ = a.start()
 	return fmt.Errorf("没有在文件选择界面里找到 %s：%v", name, last)
+}
+
+func screencap(file string) {
+	if out, err := exec.Command("adb", "exec-out", "screencap", "-p").Output(); err == nil {
+		_ = os.WriteFile(file, out, 0o644)
+	}
+}
+
+// 屏幕宽 1080 像素、密度 420，换算成界面坐标是 411.4 × 823。
+const density = 420.0 / 160
+
+// tapDIP 用系统的触摸注入点屏幕，与手指走同一条路，也能点到键盘。
+func tapDIP(x, y float64) error {
+	_, err := adb("shell", "input", "tap", strconv.Itoa(int(x*density)), strconv.Itoa(int(y*density)))
+	return err
+}
+
+// keyAt 是安卓自带键盘上字母键的中心：四行键贴着导航栏，第二行缩进半个键。
+func keyAt(r rune) (x, y float64) {
+	const key, rowHeight, bottom = 411.4 / 10, 55.0, 775.0
+	for row, letters := range []string{"qwertyuiop", "asdfghjkl"} {
+		if i := strings.IndexRune(letters, r); i >= 0 {
+			return key * (float64(i) + 0.5 + 0.5*float64(row)), bottom - rowHeight*(3.5-float64(row))
+		}
+	}
+	panic("键盘上没有这个键：" + string(r))
 }
