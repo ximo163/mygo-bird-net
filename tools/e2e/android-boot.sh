@@ -14,6 +14,11 @@ docker run -d --privileged --name android -p "$ANDROID_SERIAL:5555" \
 connect() {
   local want=$1 i
   for i in $(seq 60); do
+    # 安卓的 init 偶尔在启动初期要求重启，容器里就表现为退出（退出码 129）。
+    if [ "$(docker inspect -f '{{.State.Running}}' android)" != true ]; then
+      echo "安卓容器退出了，重新启动"
+      docker start android > /dev/null
+    fi
     adb disconnect "$ANDROID_SERIAL" > /dev/null 2>&1 || true
     timeout 10 adb connect "$ANDROID_SERIAL" > /dev/null 2>&1 || true
     if [ "$(timeout 10 adb shell "$want" 2> /dev/null | tr -d '\r')" = ok ]; then return; fi

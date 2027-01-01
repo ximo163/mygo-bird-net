@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        n: [1, 2, 3]
+        n: [1, 2, 3, 4, 5, 6]
     env:
       ANDROID_SERIAL: 127.0.0.1:15555
     steps:
@@ -22,4 +22,4 @@ jobs:
           adb reverse tcp:27951 tcp:27951 && adb forward tcp:27953 tcp:27953 && adb reverse --list && adb forward --list
           adb shell am start -W -a android.intent.action.OPEN_DOCUMENT -c android.intent.category.OPENABLE -t '*/*'
           sleep 5
-          adb shell uiautomator dump /sdcard/s.xml && adb shell cat /sdcard/s.xml | grep -oE '(text|content-desc)="[^"]+"' | sort -u
+          adb shell getprop sys.boot_completed; docker ps -a
