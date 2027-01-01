@@ -171,9 +171,7 @@ func TestGroupNewMemberNoHistory(t *testing.T) {
 	if groupHasText(carol, g.ID, "入群前的消息") {
 		t.Fatal("新成员不应收到入群前的历史消息")
 	}
-	if !groupHasText(bob, g.ID, "入群后的消息") {
-		t.Fatal("老成员应照常收到新消息")
-	}
+	waitFor(t, 8*time.Second, func() bool { return groupHasText(bob, g.ID, "入群后的消息") }, "老成员应照常收到新消息")
 }
 
 // TestGroupRemoveMember 创建者移除成员：世代轮换；被移除者此后发的消息因

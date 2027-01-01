@@ -92,7 +92,26 @@ go test ./...                # 全部测试
 go tool mygo build android   # 产物在 build/ 下
 ```
 
-需先安装 Android Studio / NDK；`mygo.json` 已配置 `minSdk: 26` 与所需权限。
+需先安装 Android Studio / NDK；`mygo.json` 已配置 `minSdk: 26` 与所需权限。发布用 `go tool mygo build -platform android/arm64`，只出 arm64（原因见[已知限制](roadmap.md)）。
+
+## macOS
+
+```bash
+go tool mygo build -platform darwin/arm64   # 产物 build/darwin-arm64/BirdNet.app 与 .dmg
+```
+
+没有苹果开发者证书，只有本地签名，所以别人从网上下载后第一次打开会被系统拦下。放行方法：把应用拖进「应用程序」，双击一次，再到「系统设置 → 隐私与安全性」点「仍要打开」。首次连接好友时系统会询问是否允许访问本地网络，要点允许。
+
+## 发布
+
+发布走 GitHub Actions 的「三端互通与发布」工作流（`.github/workflows/cross-platform.yml`）：
+
+1. 改 `mygo.json` 的 `version`，合并到 `master`。
+2. `gh workflow run cross-platform.yml --ref master -f release=true`。
+3. 三端互通测试（见[测试](testing.md)）全部通过后，生成一份草稿 Release，产物就是通过测试的那一批。有一步没过就不会生成。
+4. 写好说明后公开：`gh release edit v<版本> --draft=false`。
+
+安卓包用仓库密钥 `ANDROID_KEYSTORE`（base64）与 `ANDROID_KEYSTORE_PASSWORD` 里的固定密钥签名。**这把密钥丢了或换了，已安装的用户就不能直接升级**，只能卸载重装并失去聊天记录。没有配置密钥时会用调试密钥，工作流会拒绝发布。
 
 ## 应用配置（mygo.json）
 

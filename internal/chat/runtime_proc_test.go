@@ -28,6 +28,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -454,6 +455,9 @@ func rtBuildRelay(t *testing.T, dir string) string {
 		t.Fatalf("建中继目录失败: %v", err)
 	}
 	bin := filepath.Join(dir, "birdnet-relay")
+	if runtime.GOOS == "windows" {
+		bin += ".exe" // 没有后缀 Windows 不认作可执行文件
+	}
 	cmd := exec.Command("go", "build", "-o", bin, "./cmd/birdnet-relay")
 	cmd.Dir = rtRepoRoot(t)
 	if out, err := cmd.CombinedOutput(); err != nil {
