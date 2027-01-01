@@ -16,13 +16,5 @@ jobs:
       ANDROID_SERIAL: 127.0.0.1:15555
     steps:
       - uses: actions/checkout@v7
-      - run: |
-          echo "DIAG $(uname -r) | $(lscpu | grep -E 'Model name|BIOS Model' | tr -s ' ' | tr '\n' ';') | $(nproc) | $(stat -fc %T /sys/fs/cgroup) | $(cat /sys/kernel/mm/transparent_hugepage/enabled)"
-          sudo modprobe binder_linux devices=binder,hwbinder,vndbinder
-          docker run -d --privileged --name android -p "$ANDROID_SERIAL:5555" redroid/redroid:14.0.0-latest \
-            androidboot.redroid_width=1080 androidboot.redroid_height=2160 androidboot.redroid_dpi=420 \
-            androidboot.redroid_gpu_mode=guest androidboot.use_memfd=true > /dev/null 2>&1
-          sudo dmesg -C
-          sleep 25
-          echo "STATE $(docker inspect -f '{{.State.Status}} {{.State.ExitCode}}' android) boot=$(docker exec android getprop sys.boot_completed 2>&1)"
-          sudo dmesg | tail -80
+      - run: bash tools/e2e/android-boot.sh
+      - run: sleep 60; adb shell echo 仍在线; docker ps -a

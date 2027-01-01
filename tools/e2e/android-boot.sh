@@ -10,28 +10,32 @@ docker run -d --privileged --name android -p "$ANDROID_SERIAL:5555" \
   androidboot.redroid_width=1080 androidboot.redroid_height=2160 androidboot.redroid_dpi=420 \
   androidboot.redroid_gpu_mode=guest androidboot.use_memfd=true
 
-# 连得太早会停在离线状态，所以每次都断开重连。
+fail() {
+  echo "::error::$1"
+  docker ps -a
+  docker exec android getprop | grep -E 'boot|adbd' || true
+  sudo dmesg | tail -50
+  exit 1
+}
+
+# 启动完成之前不要用 adb 去连：实测会让安卓反复重启，容器以退出码 129 退出。
+for i in $(seq 60); do
+  if [ "$(docker exec android getprop sys.boot_completed 2> /dev/null | tr -d '\r')" = 1 ]; then break; fi
+  if [ "$i" = 60 ]; then fail "安卓没有启动完成"; fi
+  sleep 2
+done
+
 connect() {
   local want=$1 i
-  for i in $(seq 60); do
-    # 安卓的 init 偶尔在启动初期要求重启，容器里就表现为退出（退出码 129）。
-    if [ "$(docker inspect -f '{{.State.Running}}' android)" != true ]; then
-      echo "安卓容器退出了，重新启动"
-      docker start android > /dev/null
-    fi
+  for i in $(seq 20); do
     adb disconnect "$ANDROID_SERIAL" > /dev/null 2>&1 || true
     timeout 10 adb connect "$ANDROID_SERIAL" > /dev/null 2>&1 || true
     if [ "$(timeout 10 adb shell "$want" 2> /dev/null | tr -d '\r')" = ok ]; then return; fi
     sleep 3
   done
-  echo "::error::等不到安卓：$want"
-  adb devices -l
-  docker ps -a
-  docker logs android 2>&1 | tail -50
-  docker exec android getprop | grep -E 'boot|adbd' || true
-  return 1
+  fail "adb 连不上安卓：$want"
 }
-connect '[ "$(getprop sys.boot_completed)" = 1 ] && echo ok'
+connect 'echo ok'
 # 读应用专属目录里收到的文件需要 root；adbd 会重启，要重新连接。
 timeout 20 adb root || true
 connect '[ "$(id -u)" = 0 ] && echo ok'
