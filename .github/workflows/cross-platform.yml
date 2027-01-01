@@ -70,7 +70,7 @@ jobs:
       - name: 安装 Android SDK 组件
         if: matrix.name == 'android'
         run: |
-          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+          (yes || true) | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
             "platforms;android-36" "build-tools;36.0.0" "ndk;27.1.12297006" > /dev/null
       # 测试包 = 发布构建 + 界面自动化插件。与正式包只差这一项。
       - name: 构建测试包

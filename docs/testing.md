@@ -319,3 +319,35 @@ go build -o /tmp/smoke.exe . && (/tmp/smoke.exe &) && sleep 6 && tasklist | grep
 - UI 行为 → `ui.NewTester` headless 断言；涉及异步的用 `waitFor` 风格轮询
 - 存储层 → `store_test.go`，数据目录 / 实例锁 → internal/app 的 `data_dir_test.go`；一律 `t.TempDir()`，绝不污染真实数据
 - 建了 `Store` / `Hub` 就必须释放：`defer s.Close()` 或 `t.Cleanup(h.Close)`，否则 Windows 上数据库句柄占住 `t.TempDir()` 导致清理失败
+
+## 三端互通测试（tools/e2e）
+
+在 GitHub 的三台机器上跑**真实应用**：Windows、macOS（Apple 芯片）、Linux 上的安卓 14 模拟器。剧本像人一样操作界面，再核对对方收到的内容。
+
+```bash
+gh workflow run cross-platform.yml --ref master                 # 只测试
+gh workflow run cross-platform.yml --ref master -f release=true # 测试全过后生成草稿 Release
+```
+
+结果在运行页面的摘要里，逐步列出通过与否；三端的截图、元素树、日志在产物 `logs-*` 里。
+
+| 步骤 | 验证什么 |
+|---|---|
+| 启动、改昵称与端口 | 三端能启动、设置能生效；macOS 的数据不在 `.app` 包里 |
+| 显示本机地址 | 安卓能读到自己的局域网地址 |
+| 两两加好友 | IP 直连 + 指纹校验，对方弹窗点同意 |
+| 六个方向互发消息 | 内容一致（含中文与表情），发送方变成「对方已读」 |
+| 六个方向互发文件 | 在系统文件框里选 3–18 MB 的文件，「复制分享」与「原地链接」各半，收到后核对 SHA-256 |
+| 发送文件夹 | Windows ↔ macOS、Windows → 安卓；多层目录、空文件、隐藏文件逐个核对 |
+| 群聊 | 三人群各发一条，全员收到，已读 2/2 |
+| 强制结束后重开 | 好友与记录还在，自动重连后能继续收发 |
+| 中继 | 安卓离线时发给它的消息，上线后补收 |
+| 正式包 | 安装包、免安装 exe、dmg、apk 都能安装并启动 |
+
+**三台机器怎么连到一起**：它们的网络互不相通。Linux 开一条临时隧道（cloudflared + chisel），另两台连进来。三端用不同的监听端口（27951 / 27952 / 27953），每台机器的 `127.0.0.1` 上这三个端口都指向对应设备，所以应用记下的好友地址在重连时依然有效。
+
+**测试包与正式包的差别**：测试包用 `-tags=e2e` 和 `MYGO_INSPECTOR=1` 构建，多出界面自动化接口（`automation_e2e.go`）。正式包里没有它。
+
+**测不到的**：真实局域网里的防火墙与 macOS「本地网络」授权、安卓真机的后台限制、相机扫码。这些要在真机上验。
+
+改了界面文字、按钮的 key 或弹窗流程后，`tools/e2e` 里按它们定位的地方要一起改。
