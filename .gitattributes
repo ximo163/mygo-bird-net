@@ -1,0 +1,2 @@
+# 脚本在 Windows 机器上也由 bash 执行，不能检出成 CRLF。
+*.sh text eol=lf
