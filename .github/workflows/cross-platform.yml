@@ -218,7 +218,7 @@ jobs:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     env:
-      ANDROID_SERIAL: 127.0.0.1:5555
+      ANDROID_SERIAL: 127.0.0.1:15555
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
