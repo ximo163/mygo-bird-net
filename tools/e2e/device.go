@@ -156,18 +156,6 @@ func (d *device) fill(what, text string, m match) error {
 // idle 等界面画完。有些画面一直在动（等待中的进度条），超时不算错。
 func (d *device) idle() { _ = d.ui.call("idle", map[string]any{"timeout": 1500}, nil) }
 
-// click 在元素中心点一下；手机端按手指处理。
-func (d *device) click(n node) error {
-	x, y := n.Bounds.X+n.Bounds.Width/2, n.Bounds.Y+n.Bounds.Height/2
-	ev := map[string]any{"type": "click", "x": x, "y": y}
-	if d.mobile {
-		ev["touch"] = true
-	}
-	err := d.ui.call("input", map[string]any{"events": []any{ev}}, nil)
-	d.idle()
-	return err
-}
-
 // escape 按 Esc 关掉最上面的弹窗。
 func (d *device) escape() error {
 	err := d.ui.call("input", map[string]any{"events": []any{map[string]any{"type": "key", "key": "Escape"}}}, nil)
@@ -237,58 +225,41 @@ func (d *device) setup() (dataDir string, err error) {
 	return dataDir, d.waitText(d.name, 10*time.Second)
 }
 
-// showList 回到联系人列表（桌面端一直在）。
+// showList 回到联系人列表（桌面端一直在）。好友上线时应用会自动打开与其的
+// 聊天，可能刚返回又被带进去，所以反复看、反复按。
 func (d *device) showList() error {
-	if !d.mobile {
-		return nil
-	}
-	ns, err := d.tree()
-	if err != nil {
-		return err
-	}
-	if find(ns, hasKey("back")) != nil {
-		if err := d.press("back"); err != nil {
-			return err
+	return d.wait("联系人列表", 20*time.Second, func(ns []node) bool {
+		if find(ns, hasKey("add")) != nil {
+			return true
 		}
-	}
-	return d.wait("联系人列表", 10*time.Second, func(ns []node) bool { return find(ns, hasKey("add")) != nil })
+		if n := find(ns, hasKey("back")); n != nil {
+			d.tryPress(*n)
+		}
+		return false
+	})
 }
 
-// open 打开标题为 title 的会话（联系人或群）。
+// open 打开标题为 title 的会话（联系人或群），已经打开就不动。
 func (d *device) open(title string) error {
-	if err := d.showList(); err != nil {
-		return err
-	}
-	inList := func(n node) bool {
-		return n.is(title) && n.Bounds.Width > 0 && (d.mobile || n.Bounds.X < sidebarWidth)
-	}
-	opened := func(ns []node) bool {
-		if find(ns, hasKey("draft")) == nil {
-			return false
+	return d.wait("打开会话 "+title, 40*time.Second, func(ns []node) bool {
+		if find(ns, hasKey("draft")) != nil && find(ns, func(n node) bool {
+			return n.Role == "text" && n.is(title) && n.Bounds.Y < 120 && (d.mobile || n.Bounds.X >= sidebarWidth)
+		}) != nil {
+			return true
 		}
-		return find(ns, func(n node) bool {
-			return n.is(title) && n.Bounds.Y < 120 && (d.mobile || n.Bounds.X >= sidebarWidth)
-		}) != nil
-	}
-	if err := d.wait("列表里的 "+title, 30*time.Second, func(ns []node) bool { return find(ns, inList) != nil }); err != nil {
-		return err
-	}
-	for range 3 {
-		ns, err := d.tree()
-		if err != nil {
-			return err
+		if n := find(ns, hasKey("back")); n != nil {
+			d.tryPress(*n)
+		} else if n := find(ns, func(n node) bool { return n.Role == "listItem" && strings.HasPrefix(n.Label, title+" ") }); n != nil {
+			d.tryPress(*n)
 		}
-		if opened(ns) {
-			return nil
-		}
-		if n := find(ns, inList); n != nil {
-			if err := d.click(*n); err != nil {
-				return err
-			}
-		}
-		time.Sleep(time.Second)
-	}
-	return d.wait("打开会话 "+title, 5*time.Second, opened)
+		return false
+	})
+}
+
+// tryPress 按一下元素；界面可能刚好变了，失败由调用方的循环重来。
+func (d *device) tryPress(n node) {
+	_ = d.ui.call("act", map[string]any{"id": n.ID, "action": "press"}, nil)
+	d.idle()
 }
 
 // openOnline 打开与 peer 的会话并等它在线。

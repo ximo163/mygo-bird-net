@@ -2,7 +2,7 @@
 // 像人一样操作界面，再逐字节核对收到的内容。
 //
 //	e2e agent …   在 Windows / macOS 上跑：启停应用、操作系统的文件选择框
-//	e2e drive …   在接着安卓模拟器的 Linux 上跑：执行剧本
+//	e2e drive …   在接着安卓的 Linux 上跑：执行剧本
 //
 // 三台机器怎么连到一起见 .github/workflows/cross-platform.yml 与 docs/testing.md。
 package main

@@ -1,14 +1,13 @@
 #!/usr/bin/env bash
-# 模拟器启动后执行：装测试包、接好端口、跑剧本，最后验证正式包能安装启动。
+# 起安卓、装测试包、接好端口、跑剧本，最后验证正式包能安装启动。
+# 需要环境变量 ANDROID_SERIAL。
 set -euo pipefail
 app=dev.birdnet.chat
 activity=$app/dev.mygo.MyGoActivity
 
-adb root
-adb wait-for-device
-echo "模拟器支持的架构：$(adb shell getprop ro.product.cpu.abilist)"
-adb install -r --abi arm64-v8a app/birdnet-e2e.apk
-# 模拟器的 127.0.0.1 是它自己：把另两端和中继的端口接进去，把它的端口接出来。
+bash tools/e2e/android-boot.sh
+adb install -r app/birdnet-e2e.apk
+# 安卓里的 127.0.0.1 是它自己：把另两端和中继的端口接进去，把它的端口接出来。
 for p in 27951 27952 27960; do adb reverse "tcp:$p" "tcp:$p"; done
 adb forward tcp:27953 tcp:27953
 adb forward tcp:28953 localabstract:birdnet-e2e
@@ -25,7 +24,7 @@ adb logcat -d > logs/logcat-e2e.txt
 echo "== 正式包"
 adb uninstall "$app"
 adb logcat -c
-adb install --abi arm64-v8a release/*.apk
+adb install release/*.apk
 adb shell am start -W -n "$activity"
 sleep 12
 adb exec-out screencap -p > logs/release-android.png

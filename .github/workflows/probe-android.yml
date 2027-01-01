@@ -1,20 +1,152 @@
-name: 探针：arm64 安卓
+name: 探针：互通
 on:
   push:
     branches: [claude/probe-android]
 permissions:
   contents: read
+  actions: read
+concurrency:
+  group: probe
+  cancel-in-progress: true
 jobs:
-  probe:
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 10
+  desktop:
+    name: 互通 · ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: read # 取隧道地址
     strategy:
       fail-fast: false
       matrix:
-        n: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+        include:
+          - { name: windows, os: windows-latest, n: 1 }
+          - { name: macos, os: macos-latest, n: 2 }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - uses: actions/download-artifact@v8
+        with:
+          name: e2e-${{ matrix.name }}
+          path: app
+          run-id: 53154399241
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-${{ matrix.name }}
+          path: release
+          run-id: 53154399241
+          github-token: ${{ github.token }}
+      - name: 这台机器的芯片
+        if: matrix.name == 'macos'
+        run: sysctl -n machdep.cpu.brand_string && uname -m && sw_vers
+      - name: 准备
+        run: |
+          mkdir -p logs
+          go build -o bin/ ./tools/e2e
+          GOBIN="$PWD/bin" go install github.com/jpillora/chisel@v1.13.1
+          if [ -f app/BirdNet.app.tgz ]; then tar -C app -xzf app/BirdNet.app.tgz; fi
+      - name: 接入隧道，听剧本指挥
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash tools/e2e/desktop.sh ${{ matrix.n }}
+      - name: 正式包能安装、能启动（Windows）
+        if: always() && matrix.name == 'windows'
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem release/birdnet-setup-*.exe
+          Start-Process $setup.FullName -ArgumentList '/S' -Wait
+          $installed = "$env:LOCALAPPDATA\Programs\BirdNet\BirdNet.exe"
+          New-Item -ItemType Directory portable | Out-Null
+          Copy-Item release/BirdNet.exe portable/
+          foreach ($exe in $installed, (Resolve-Path portable/BirdNet.exe).Path) {
+            $p = Start-Process $exe -PassThru
+            Start-Sleep 12
+            $p.Refresh()
+            if ($p.HasExited) { throw "$exe 启动后退出了，退出码 $($p.ExitCode)" }
+            if (-not $p.Responding) { throw "$exe 没有响应" }
+            $db = Join-Path (Split-Path $exe) 'BirdNetData\birdnet.db'
+            if (-not (Test-Path $db)) { throw "没有生成 $db" }
+            Write-Host "$exe 正常，窗口标题：$($p.MainWindowTitle)"
+            Stop-Process $p -Force
+            $p.WaitForExit()
+          }
+      - name: 正式包能安装、能启动（macOS）
+        if: always() && matrix.name == 'macos'
+        run: |
+          data="$HOME/Library/Application Support/BirdNet"
+          if [ -d "$data" ]; then mv "$data" "$data.e2e"; fi
+          hdiutil attach -nobrowse -mountpoint /tmp/birdnet-dmg release/*.dmg
+          cp -R /tmp/birdnet-dmg/BirdNet.app /Applications/
+          # 从 dmg 里直接打开也要能用：那里是只读的。
+          for app in /tmp/birdnet-dmg/BirdNet.app /Applications/BirdNet.app; do
+            open -n "$app"
+            sleep 12
+            pgrep -x BirdNet || { echo "::error::$app 启动后退出了"; exit 1; }
+            screencapture -x "logs/release-$(echo "$app" | tr / _).png" || true
+            pkill -9 -x BirdNet
+            sleep 1
+          done
+          codesign --verify --deep --strict /Applications/BirdNet.app
+          ls -l "$data/birdnet.db"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: logs-${{ matrix.name }}
+          path: logs/
+
+  android:
+    name: 互通 · android 与剧本
+    # arm64 机器：安卓原生运行手机用的那份代码，不模拟也不转译。
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
     env:
       ANDROID_SERIAL: 127.0.0.1:15555
     steps:
       - uses: actions/checkout@v7
-      - run: bash tools/e2e/android-boot.sh
-      - run: sleep 60; adb shell echo 仍在线; docker ps -a
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - uses: actions/download-artifact@v8
+        with:
+          name: e2e-android
+          path: app
+          run-id: 53154399241
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-android
+          path: release
+          run-id: 53154399241
+          github-token: ${{ github.token }}
+      - name: 准备
+        run: |
+          mkdir -p logs bin
+          go build -o bin/ ./tools/e2e ./cmd/birdnet-relay
+          GOBIN="$PWD/bin" go install github.com/jpillora/chisel@v1.13.1
+          curl -fsSL --retry 3 -o bin/cloudflared https://github.com/cloudflare/cloudflared/releases/download/2026.12.2/cloudflared-linux-arm64
+          echo "4dcab96c353485a9b7f3919c2762f2875560553469460c821a696b6f16e2d947  bin/cloudflared" | sha256sum -c
+          chmod +x bin/cloudflared
+      - name: 开隧道
+        run: bash tools/e2e/tunnel.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: rendezvous-${{ github.run_attempt }}
+          path: rendezvous/
+          retention-days: 1
+      - name: 起安卓，跑剧本
+        run: bash tools/e2e/android.sh
+      - name: 结果
+        if: always()
+        run: cat logs/report.md >> "$GITHUB_STEP_SUMMARY" || true
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: logs-android
+          path: logs/
+
