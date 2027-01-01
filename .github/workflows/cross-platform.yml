@@ -15,8 +15,6 @@ on:
         description: 全部通过后，按 mygo.json 的版本号生成草稿 Release
         type: boolean
         default: false
-  push:
-    branches: [claude/cross-platform-ci]
 
 permissions:
   contents: read

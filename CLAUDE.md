@@ -33,6 +33,9 @@ agent 会一直错下去。**AGENTS.md 是本仓对一切 AI 助手的强制约�
 - `docs/` —— MkDocs 手册（唯一文档层，兼用户手册与 agent 手册，AGENTS.md 规则一
   必读；导航 `mkdocs.yml`）。`README.md` 是快速摘要。
 - `tools/mkicon` —— 一次性图标裁剪工具；`icon/` 应用图标。
+- `tools/e2e` —— 三端互通测试的剧本（Windows / macOS / 安卓真实应用互发消息与文件，
+  经 `.github/workflows/cross-platform.yml` 运行，见 `docs/testing.md`）。它按界面文字和
+  按钮 key 定位，改这些时一起改。仓根 `automation_e2e.go` 只在 `e2e` 标签下编译。
 - `plans/` —— 实施计划归档；`build/` —— mygo 构建产物（重建清空，不入库）。
 - `mygo.json` —— 应用配置（名称/标识/图标/Android minSdk 与权限）。
 
