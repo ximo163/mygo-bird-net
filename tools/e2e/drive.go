@@ -162,6 +162,8 @@ func runDrive(args []string) error {
 		})
 	}
 
+	s.step("droid-e2e 用屏幕键盘打字，手指点发送", func() error { return typeOnPhone(droid, win) })
+
 	s.step("群聊：win-e2e 建群，三端各发一条", func() error { return group(win, mac, droid) })
 
 	for _, d := range s.devs {
@@ -309,6 +311,12 @@ func share(from, to *device, p, name, mode string, folder bool, want string) err
 	}
 	var saved string
 	if err := to.wait(name+" 下载完成", 5*time.Minute, func(ns []node) bool {
+		// 接收途中界面就会写出「已保存到」，要等分享卡变成「已下载」才算完。
+		if find(ns, func(n node) bool {
+			return n.Role == "listItem" && strings.Contains(n.Label, name+" 分享") && n.has("已下载")
+		}) == nil {
+			return false
+		}
 		for _, n := range ns {
 			if s, ok := strings.CutPrefix(n.Label, "已保存到 "); ok && path.Base(strings.ReplaceAll(s, `\`, "/")) == name {
 				saved = s
@@ -327,6 +335,56 @@ func share(from, to *device, p, name, mode string, folder bool, want string) err
 		return fmt.Errorf("收到的内容不一致：%s 的哈希是 %s，应为 %s", saved, got, want)
 	}
 	return nil
+}
+
+// typeOnPhone 在安卓的屏幕键盘上逐个键点出 hello，不敲空格直接点发送：此时整个词
+// 还在输入法手里，最容易丢。
+func typeOnPhone(phone, peer *device) error {
+	if err := peer.openOnline(phone, 30*time.Second); err != nil {
+		return err
+	}
+	if err := phone.openOnline(peer, 30*time.Second); err != nil {
+		return err
+	}
+	field := func() (*node, error) {
+		ns, err := phone.tree()
+		if err != nil {
+			return nil, err
+		}
+		if n := find(ns, hasKey("draft")); n != nil {
+			return n, nil
+		}
+		return nil, errors.New("没有输入框")
+	}
+	n, err := field()
+	if err != nil {
+		return err
+	}
+	if err := tapDIP(n.Bounds.X+40, n.Bounds.Y+15); err != nil {
+		return err
+	}
+	time.Sleep(3 * time.Second) // 键盘弹出
+	for _, r := range "hello" {
+		if err := tapDIP(keyAt(r)); err != nil {
+			return err
+		}
+		time.Sleep(300 * time.Millisecond)
+	}
+	screencap(phone.out + "/keyboard.png")
+	ns, err := phone.tree()
+	if err != nil {
+		return err
+	}
+	send := find(ns, hasKey("send"))
+	if send == nil {
+		return errors.New("没有发送按钮")
+	}
+	if err := tapDIP(send.Bounds.X+send.Bounds.Width/2, send.Bounds.Y+send.Bounds.Height/2); err != nil {
+		return err
+	}
+	return peer.wait("完整的 hello", 15*time.Second, func(ns []node) bool {
+		return find(ns, func(n node) bool { return n.Role == "text" && strings.EqualFold(n.Label, "hello") }) != nil
+	})
 }
 
 func group(owner *device, members ...*device) error {
