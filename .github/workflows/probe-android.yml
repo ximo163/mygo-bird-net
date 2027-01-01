@@ -9,6 +9,8 @@ jobs:
   probe:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 20
+    env:
+      ANDROID_SERIAL: 127.0.0.1:5555
     steps:
       - uses: actions/download-artifact@v8
         with:
