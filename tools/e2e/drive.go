@@ -73,7 +73,7 @@ func runDrive(args []string) error {
 	defer func() {
 		_ = s.report(*out + "/report.md")
 		for _, h := range []remote{winHost, macHost} {
-			if err := h.quit(); err != nil {
+			if err := h.quit(s.failed > 0); err != nil {
 				log.Printf("结束 agent 失败：%v", err)
 			}
 		}

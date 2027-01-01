@@ -23,6 +23,7 @@ type agentRequest struct {
 	Path   string
 	Size   int64
 	Folder bool
+	Failed bool // 剧本没有全部通过
 }
 
 type agentReply struct {
@@ -88,9 +89,14 @@ func runAgent(args []string) error {
 		sum, err := hashPath(r.Path)
 		return agentReply{Hash: sum}, err
 	})
-	handle("/quit", func(agentRequest) (agentReply, error) {
+	handle("/quit", func(r agentRequest) (agentReply, error) {
+		// 剧本失败时这台机器也算失败：「只重跑失败的作业」才会三台一起重跑。
+		var result error
+		if r.Failed {
+			result = errors.New("剧本没有全部通过，见「互通 · android 与剧本」")
+		}
 		err := d.stop()
-		time.AfterFunc(time.Second, func() { done <- nil })
+		time.AfterFunc(time.Second, func() { done <- result })
 		return agentReply{}, err
 	})
 	go func() { done <- http.ListenAndServe(*listen, mux) }()
@@ -141,7 +147,10 @@ func (r remote) post(path string, req agentRequest) (agentReply, error) {
 
 func (r remote) start() error { _, err := r.post("/start", agentRequest{}); return err }
 func (r remote) stop() error  { _, err := r.post("/stop", agentRequest{}); return err }
-func (r remote) quit() error  { _, err := r.post("/quit", agentRequest{}); return err }
+func (r remote) quit(failed bool) error {
+	_, err := r.post("/quit", agentRequest{Failed: failed})
+	return err
+}
 
 func (r remote) pick(path string, folder bool) error {
 	_, err := r.post("/pick", agentRequest{Path: path, Folder: folder})
