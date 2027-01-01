@@ -1,0 +1,290 @@
+# 三端互通测试与发布。
+#
+# 在 GitHub 的 Windows、macOS（Apple 芯片）、Linux（安卓模拟器）三台机器上跑真实
+# 的 BirdNet，让它们互相加好友、发消息、传文件（剧本在 tools/e2e）。勾选 release
+# 时，全部通过后把同一批产物放进一份草稿 Release，由人看过再公开。
+#
+# 三台机器的网络互不相通：Linux 开一条临时隧道（cloudflared 快速隧道 + chisel），
+# 另两台连进来，每台机器的 127.0.0.1 上都有三端的端口。细节见 docs/testing.md。
+name: 三端互通与发布
+
+on:
+  workflow_dispatch:
+    inputs:
+      release:
+        description: 全部通过后，按 mygo.json 的版本号生成草稿 Release
+        type: boolean
+        default: false
+  push:
+    branches: [claude/cross-platform-ci]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cross-platform-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: 单元与集成测试（${{ matrix.os }}）
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - run: go vet ./...
+      - run: go test ./...
+
+  build:
+    name: 构建 ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: windows, os: windows-latest, platform: windows/amd64, e2e: windows/amd64 }
+          - { name: macos, os: macos-latest, platform: darwin/arm64, e2e: darwin/arm64 }
+          # 发布包含全部架构；模拟器只要 x86_64。
+          - { name: android, os: ubuntu-latest, platform: android, e2e: android/amd64 }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-java@v6
+        if: matrix.name == 'android'
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: 安装 Android SDK 组件
+        if: matrix.name == 'android'
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-36" "build-tools;36.0.0" "ndk;27.1.12297006" > /dev/null
+      # 测试包 = 发布构建 + 界面自动化插件。与正式包只差这一项。
+      - name: 构建测试包
+        env:
+          GOFLAGS: -tags=e2e
+          MYGO_INSPECTOR: "1"
+        run: go tool mygo build -platform ${{ matrix.e2e }} -o build-e2e -skip-installer -skip-dmg
+      # 签名密钥只在这一步出现。没有配置密钥时退回调试签名，测试照跑，发布会拒绝。
+      - name: 构建正式包
+        env:
+          KEYSTORE: ${{ matrix.name == 'android' && secrets.ANDROID_KEYSTORE || '' }}
+          MYGO_ANDROID_KEYSTORE_PASSWORD: ${{ matrix.name == 'android' && secrets.ANDROID_KEYSTORE_PASSWORD || '' }}
+        run: |
+          if [ -n "$KEYSTORE" ]; then
+            printf %s "$KEYSTORE" | base64 -d > "$RUNNER_TEMP/release.jks"
+            jq --arg ks "$RUNNER_TEMP/release.jks" '.android.keystore = $ks | .android.keyAlias = "birdnet"' mygo.json > "$RUNNER_TEMP/mygo.json"
+            cp "$RUNNER_TEMP/mygo.json" mygo.json
+          fi
+          go tool mygo build -platform ${{ matrix.platform }}
+      - name: 整理产物
+        run: |
+          find build build-e2e -maxdepth 2
+          mkdir -p out/release out/e2e
+          case ${{ matrix.name }} in
+            windows)
+              cp build/windows-amd64/BirdNet.exe build/windows-amd64/birdnet-setup-*.exe out/release/
+              cp build-e2e/windows-amd64/BirdNet.exe out/e2e/ ;;
+            macos)
+              cp build/darwin-arm64/*.dmg out/release/
+              # 打成 tar：上传产物会丢掉可执行权限。
+              tar -C build-e2e/darwin-arm64 -czf out/e2e/BirdNet.app.tgz BirdNet.app ;;
+            android)
+              cp build/android/*.apk out/release/
+              cp build-e2e/android/*.apk out/e2e/birdnet-e2e.apk ;;
+          esac
+      - name: 核对安卓签名不是调试密钥
+        if: matrix.name == 'android' && inputs.release
+        run: |
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs out/release/*.apk | tee certs.txt
+          ! grep -qi 'Android Debug' certs.txt
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-${{ matrix.name }}
+          path: out/release/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        with:
+          name: e2e-${{ matrix.name }}
+          path: out/e2e/
+          if-no-files-found: error
+
+  desktop:
+    name: 互通 · ${{ matrix.name }}
+    needs: build
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: read # 取隧道地址
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: windows, os: windows-latest, n: 1 }
+          - { name: macos, os: macos-latest, n: 2 }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - uses: actions/download-artifact@v8
+        with:
+          name: e2e-${{ matrix.name }}
+          path: app
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-${{ matrix.name }}
+          path: release
+      - name: 这台机器的芯片
+        if: matrix.name == 'macos'
+        run: sysctl -n machdep.cpu.brand_string && uname -m && sw_vers
+      - name: 准备
+        run: |
+          mkdir -p logs
+          go build -o bin/ ./tools/e2e
+          GOBIN="$PWD/bin" go install github.com/jpillora/chisel@v1.13.1
+          if [ -f app/BirdNet.app.tgz ]; then tar -C app -xzf app/BirdNet.app.tgz; fi
+      - name: 接入隧道，听剧本指挥
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash tools/e2e/desktop.sh ${{ matrix.n }}
+      - name: 正式包能安装、能启动（Windows）
+        if: always() && matrix.name == 'windows'
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem release/birdnet-setup-*.exe
+          Start-Process $setup.FullName -ArgumentList '/S' -Wait
+          $installed = "$env:LOCALAPPDATA\Programs\BirdNet\BirdNet.exe"
+          New-Item -ItemType Directory portable | Out-Null
+          Copy-Item release/BirdNet.exe portable/
+          foreach ($exe in $installed, (Resolve-Path portable/BirdNet.exe).Path) {
+            $p = Start-Process $exe -PassThru
+            Start-Sleep 12
+            $p.Refresh()
+            if ($p.HasExited) { throw "$exe 启动后退出了，退出码 $($p.ExitCode)" }
+            if (-not $p.Responding) { throw "$exe 没有响应" }
+            $db = Join-Path (Split-Path $exe) 'BirdNetData\birdnet.db'
+            if (-not (Test-Path $db)) { throw "没有生成 $db" }
+            Write-Host "$exe 正常，窗口标题：$($p.MainWindowTitle)"
+            Stop-Process $p -Force
+            $p.WaitForExit()
+          }
+      - name: 正式包能安装、能启动（macOS）
+        if: always() && matrix.name == 'macos'
+        run: |
+          data="$HOME/Library/Application Support/BirdNet"
+          if [ -d "$data" ]; then mv "$data" "$data.e2e"; fi
+          hdiutil attach -nobrowse -mountpoint /tmp/birdnet-dmg release/*.dmg
+          cp -R /tmp/birdnet-dmg/BirdNet.app /Applications/
+          # 从 dmg 里直接打开也要能用：那里是只读的。
+          for app in /tmp/birdnet-dmg/BirdNet.app /Applications/BirdNet.app; do
+            open -n "$app"
+            sleep 12
+            pgrep -x BirdNet || { echo "::error::$app 启动后退出了"; exit 1; }
+            screencapture -x "logs/release-$(echo "$app" | tr / _).png" || true
+            pkill -9 -x BirdNet
+            sleep 1
+          done
+          codesign --verify --deep --strict /Applications/BirdNet.app
+          ls -l "$data/birdnet.db"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: logs-${{ matrix.name }}
+          path: logs/
+
+  android:
+    name: 互通 · android 与剧本
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - uses: actions/download-artifact@v8
+        with:
+          name: e2e-android
+          path: app
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-android
+          path: release
+      - name: 准备
+        run: |
+          mkdir -p logs bin
+          go build -o bin/ ./tools/e2e ./cmd/birdnet-relay
+          GOBIN="$PWD/bin" go install github.com/jpillora/chisel@v1.13.1
+          curl -fsSL --retry 3 -o bin/cloudflared https://github.com/cloudflare/cloudflared/releases/download/2026.12.2/cloudflared-linux-amd64
+          echo "758796d8fdea3c095a6899865e50a7a80b99d12d63a6e0e881ac14dcb1da51c2  bin/cloudflared" | sha256sum -c
+          chmod +x bin/cloudflared
+      - name: 开隧道
+        run: bash tools/e2e/tunnel.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: rendezvous-${{ github.run_attempt }}
+          path: rendezvous/
+          retention-days: 1
+      - name: 打开 KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: 跑剧本
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          arch: x86_64
+          target: google_apis
+          profile: pixel_6
+          disable-animations: true
+          script: bash tools/e2e/android.sh
+      - name: 结果
+        if: always()
+        run: cat logs/report.md >> "$GITHUB_STEP_SUMMARY" || true
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: logs-android
+          path: logs/
+
+  release:
+    name: 草稿 Release
+    needs: [test, desktop, android]
+    if: inputs.release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: dist
+      - name: 生成草稿
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(jq -r .version mygo.json)
+          (cd dist && sha256sum * | tee ../SHA256SUMS.txt)
+          gh release create "v$version" --draft --target "$GITHUB_SHA" \
+            --title "BirdNet v$version" --generate-notes dist/* SHA256SUMS.txt
