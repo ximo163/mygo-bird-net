@@ -4,55 +4,22 @@ on:
     branches: [claude/probe-android]
 permissions:
   contents: read
-  actions: read
 jobs:
   probe:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        n: [1, 2, 3]
     env:
-      ANDROID_SERIAL: 127.0.0.1:5555
+      ANDROID_SERIAL: 127.0.0.1:15555
     steps:
-      - uses: actions/download-artifact@v8
-        with:
-          name: release-android
-          path: release
-          run-id: 53148274827
-          github-token: ${{ github.token }}
-      - name: 起安卓
-        run: |
-          uname -a; getconf PAGESIZE
-          sudo apt-get update -q
-          sudo apt-get install -yq adb "linux-modules-extra-$(uname -r)" || sudo apt-get install -yq adb
-          sudo modprobe binder_linux devices=binder,hwbinder,vndbinder
-          docker run -d --privileged --name redroid -p 127.0.0.1:5555:5555 redroid/redroid:14.0.0-latest \
-            androidboot.redroid_width=1080 androidboot.redroid_height=2160 androidboot.redroid_dpi=420 \
-            androidboot.redroid_gpu_mode=guest androidboot.use_memfd=true
-          for i in $(seq 60); do
-            adb connect 127.0.0.1:5555 > /dev/null || true
-            if [ "$(adb -s 127.0.0.1:5555 shell getprop sys.boot_completed 2> /dev/null | tr -d '\r')" = 1 ]; then echo "启动完成 $i"; break; fi
-            sleep 3
-          done
-          docker ps -a
-          adb shell getprop ro.product.cpu.abilist; adb shell getprop ro.build.version.release; adb shell getprop ro.debuggable
-      - name: 装正式包
-        run: |
-          adb root; sleep 3; adb connect 127.0.0.1:5555
-          adb install release/*.apk
-          adb logcat -c
-          adb shell am start -W -n dev.birdnet.chat/dev.mygo.MyGoActivity
-          sleep 15
-          adb exec-out screencap -p > shot.png
-          adb logcat -d > logcat.txt
-          adb shell pm list packages | grep -i documents
-          adb shell ip addr | grep inet
-          adb shell 'find /sdcard/Android/data/dev.birdnet.chat /data/media/0/Android/data/dev.birdnet.chat -maxdepth 4' || true
-          adb shell pidof dev.birdnet.chat
-      - if: always()
-        run: docker logs redroid | tail -50 || true; adb logcat -d > logcat.txt || true
-      - uses: actions/upload-artifact@v7
-        if: always()
-        with:
-          name: probe
-          path: |
-            shot.png
-            logcat.txt
+      - uses: actions/checkout@v7
+      - run: bash tools/e2e/android-boot.sh
+      - run: |
+          adb push README.md "/sdcard/Download/测试 文件.md"
+          adb reverse tcp:27951 tcp:27951 && adb forward tcp:27953 tcp:27953 && adb reverse --list && adb forward --list
+          adb shell am start -W -a android.intent.action.OPEN_DOCUMENT -c android.intent.category.OPENABLE -t '*/*'
+          sleep 5
+          adb shell uiautomator dump /sdcard/s.xml && adb shell cat /sdcard/s.xml | grep -oE '(text|content-desc)="[^"]+"' | sort -u
