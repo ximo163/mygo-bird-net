@@ -322,7 +322,7 @@ go build -o /tmp/smoke.exe . && (/tmp/smoke.exe &) && sleep 6 && tasklist | grep
 
 ## 三端互通测试（tools/e2e）
 
-在 GitHub 的三台机器上跑**真实应用**：Windows、macOS（Apple 芯片）、Linux 上的安卓 14 模拟器。剧本像人一样操作界面，再核对对方收到的内容。
+在 GitHub 的三台机器上跑**真实应用**：Windows、macOS（Apple 芯片）、Linux 上的安卓 14 模拟器（靠指令转译运行手机用的 arm64 包）。剧本像人一样操作界面，再核对对方收到的内容。
 
 ```bash
 gh workflow run cross-platform.yml --ref master                 # 只测试

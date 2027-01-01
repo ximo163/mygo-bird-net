@@ -6,7 +6,8 @@ activity=$app/dev.mygo.MyGoActivity
 
 adb root
 adb wait-for-device
-adb install -r app/birdnet-e2e.apk
+echo "模拟器支持的架构：$(adb shell getprop ro.product.cpu.abilist)"
+adb install -r --abi arm64-v8a app/birdnet-e2e.apk
 # 模拟器的 127.0.0.1 是它自己：把另两端和中继的端口接进去，把它的端口接出来。
 for p in 27951 27952 27960; do adb reverse "tcp:$p" "tcp:$p"; done
 adb forward tcp:27953 tcp:27953
@@ -24,7 +25,7 @@ adb logcat -d > logs/logcat-e2e.txt
 echo "== 正式包"
 adb uninstall "$app"
 adb logcat -c
-adb install release/*.apk
+adb install --abi arm64-v8a release/*.apk
 adb shell am start -W -n "$activity"
 sleep 12
 adb exec-out screencap -p > logs/release-android.png

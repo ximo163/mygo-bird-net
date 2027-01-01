@@ -92,7 +92,7 @@ go test ./...                # 全部测试
 go tool mygo build android   # 产物在 build/ 下
 ```
 
-需先安装 Android Studio / NDK；`mygo.json` 已配置 `minSdk: 26` 与所需权限。
+需先安装 Android Studio / NDK；`mygo.json` 已配置 `minSdk: 26` 与所需权限。发布用 `go tool mygo build -platform android/arm64`，只出 arm64（原因见[已知限制](roadmap.md)）。
 
 ## macOS
 

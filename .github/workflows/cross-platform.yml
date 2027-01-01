@@ -52,8 +52,9 @@ jobs:
         include:
           - { name: windows, os: windows-latest, platform: windows/amd64, e2e: windows/amd64 }
           - { name: macos, os: macos-latest, platform: darwin/arm64, e2e: darwin/arm64 }
-          # 发布包含全部架构；模拟器只要 x86_64。
-          - { name: android, os: ubuntu-latest, platform: android, e2e: android/amd64 }
+          # 只出 arm64：x86_64 会被安卓的系统调用限制杀掉（见 docs/roadmap.md），
+          # 32 位没有验证过。模拟器靠指令转译运行同一份 arm64 代码。
+          - { name: android, os: ubuntu-latest, platform: android/arm64, e2e: android/arm64 }
     defaults:
       run:
         shell: bash
