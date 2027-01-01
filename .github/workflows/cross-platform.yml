@@ -1,6 +1,6 @@
 # 三端互通测试与发布。
 #
-# 在 GitHub 的 Windows、macOS（Apple 芯片）、Linux（安卓模拟器）三台机器上跑真实
+# 在 GitHub 的 Windows、macOS（Apple 芯片）、arm64 Linux（安卓 14 容器）三台机器上跑真实
 # 的 BirdNet，让它们互相加好友、发消息、传文件（剧本在 tools/e2e）。勾选 release
 # 时，全部通过后把同一批产物放进一份草稿 Release，由人看过再公开。
 #
@@ -53,7 +53,7 @@ jobs:
           - { name: windows, os: windows-latest, platform: windows/amd64, e2e: windows/amd64 }
           - { name: macos, os: macos-latest, platform: darwin/arm64, e2e: darwin/arm64 }
           # 只出 arm64：x86_64 会被安卓的系统调用限制杀掉（见 docs/roadmap.md），
-          # 32 位没有验证过。模拟器靠指令转译运行同一份 arm64 代码。
+          # 32 位没有验证过。
           - { name: android, os: ubuntu-latest, platform: android/arm64, e2e: android/arm64 }
     defaults:
       run:
@@ -214,8 +214,11 @@ jobs:
   android:
     name: 互通 · android 与剧本
     needs: build
-    runs-on: ubuntu-latest
+    # arm64 机器：安卓原生运行手机用的那份代码，不模拟也不转译。
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
+    env:
+      ANDROID_SERIAL: 127.0.0.1:5555
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
@@ -234,8 +237,8 @@ jobs:
           mkdir -p logs bin
           go build -o bin/ ./tools/e2e ./cmd/birdnet-relay
           GOBIN="$PWD/bin" go install github.com/jpillora/chisel@v1.13.1
-          curl -fsSL --retry 3 -o bin/cloudflared https://github.com/cloudflare/cloudflared/releases/download/2026.12.2/cloudflared-linux-amd64
-          echo "758796d8fdea3c095a6899865e50a7a80b99d12d63a6e0e881ac14dcb1da51c2  bin/cloudflared" | sha256sum -c
+          curl -fsSL --retry 3 -o bin/cloudflared https://github.com/cloudflare/cloudflared/releases/download/2026.12.2/cloudflared-linux-arm64
+          echo "4dcab96c353485a9b7f3919c2762f2875560553469460c821a696b6f16e2d947  bin/cloudflared" | sha256sum -c
           chmod +x bin/cloudflared
       - name: 开隧道
         run: bash tools/e2e/tunnel.sh
@@ -244,20 +247,8 @@ jobs:
           name: rendezvous-${{ github.run_attempt }}
           path: rendezvous/
           retention-days: 1
-      - name: 打开 KVM
-        run: |
-          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
-          sudo udevadm control --reload-rules
-          sudo udevadm trigger --name-match=kvm
-      - name: 跑剧本
-        uses: reactivecircus/android-emulator-runner@v2
-        with:
-          api-level: 34
-          arch: x86_64
-          target: google_apis
-          profile: pixel_6
-          disable-animations: true
-          script: bash tools/e2e/android.sh
+      - name: 起安卓，跑剧本
+        run: bash tools/e2e/android.sh
       - name: 结果
         if: always()
         run: cat logs/report.md >> "$GITHUB_STEP_SUMMARY" || true

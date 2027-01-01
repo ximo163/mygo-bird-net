@@ -16,8 +16,8 @@ import (
 
 const androidPackage = "dev.birdnet.chat"
 
-// android 是模拟器里的 BirdNet，经 adb 操作。核对收到的文件要读应用专属目录，
-// 需要能 adb root 的系统镜像（google_apis）。
+// android 是安卓里的 BirdNet，经 adb 操作。核对收到的文件要读应用专属目录，
+// 所以需要能 adb root 的系统。
 type android struct{ dir string }
 
 func adb(args ...string) (string, error) {
@@ -28,7 +28,7 @@ func adb(args ...string) (string, error) {
 	return string(out), nil
 }
 
-// quote 给模拟器里的 shell 加引号。
+// quote 给安卓里的 shell 加引号。
 func quote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
 
 func (a android) start() error {

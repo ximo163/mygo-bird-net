@@ -322,7 +322,7 @@ go build -o /tmp/smoke.exe . && (/tmp/smoke.exe &) && sleep 6 && tasklist | grep
 
 ## 三端互通测试（tools/e2e）
 
-在 GitHub 的三台机器上跑**真实应用**：Windows、macOS（Apple 芯片）、Linux 上的安卓 14 模拟器（靠指令转译运行手机用的 arm64 包）。剧本像人一样操作界面，再核对对方收到的内容。
+在 GitHub 的三台机器上跑**真实应用**：Windows、macOS（Apple 芯片）、arm64 Linux 上的安卓 14（redroid 容器，原生运行手机用的那份 arm64 包）。剧本像人一样操作界面，再核对对方收到的内容。
 
 ```bash
 gh workflow run cross-platform.yml --ref master                 # 只测试
@@ -347,6 +347,8 @@ gh workflow run cross-platform.yml --ref master -f release=true # 测试全过�
 **三台机器怎么连到一起**：它们的网络互不相通。Linux 开一条临时隧道（cloudflared + chisel），另两台连进来。三端用不同的监听端口（27951 / 27952 / 27953），每台机器的 `127.0.0.1` 上这三个端口都指向对应设备，所以应用记下的好友地址在重连时依然有效。
 
 **测试包与正式包的差别**：测试包用 `-tags=e2e` 和 `MYGO_INSPECTOR=1` 构建，多出界面自动化接口（`automation_e2e.go`）。正式包里没有它。
+
+**为什么不用安卓模拟器**：GitHub 上能用的模拟器是 x86_64 的。x86_64 包一启动就被系统杀掉（见[已知限制](roadmap.md)）；用它转译 arm64 包，转译器又不认识 Go 运行时读时钟频率的指令（`CNTFRQ_EL0`）。两条路都和真手机不一样。
 
 **测不到的**：真实局域网里的防火墙与 macOS「本地网络」授权、安卓真机的后台限制、相机扫码。这些要在真机上验。
 
