@@ -1,6 +1,6 @@
 # 架构总览
 
-BirdNet 是单项目双端应用（Windows + Android 共用同一份 Go 代码），整体分为**界面层**（internal/app，仓根只剩调用 `app.Run()` 的薄 `main.go`）与**核心层**（internal 包），两层之间只通过 Hub 的方法调用与回调通信。
+BirdNet 是单项目三端应用（Windows、macOS、Android 共用同一份 Go 代码），整体分为**界面层**（internal/app，仓根只剩调用 `app.Run()` 的薄 `main.go`）与**核心层**（internal 包），两层之间只通过 Hub 的方法调用与回调通信。
 
 ## 分层架构
 

@@ -121,7 +121,8 @@ func (a *application) chatPane(c *ui.Context, p palette) {
 		ui.Row(c).Padding(10, 12).Gap(8).AlignItems(ui.End).
 			BorderWidth(1, 0, 0, 0).BorderColor(p.hairline).Children(func() {
 			if !isGroup {
-				if iconButton(c.Key("folder"), iconFolder, 17, p.muted, "分享文件夹").Clicked() {
+				// 安卓不显示：mygo v0.10.0 的宿主读不了选中的文件夹。
+				if !a.isMobile && iconButton(c.Key("folder"), iconFolder, 17, p.muted, "分享文件夹").Clicked() {
 					a.sendFolder()
 				}
 				if iconButton(c.Key("file"), iconClip, 17, p.muted, "分享文件").Clicked() {
@@ -293,8 +294,13 @@ func (a *application) msgRow(c *ui.Context, i int, p palette) {
 							}
 						})
 					}
-					if m.Dir == "in" && m.Path != "" {
-						ui.Text(c, "已保存到 "+m.Path).FontSize(11).TextColor(muted)
+					// 传完才算「已保存」：途中磁盘上只有半成品。
+					if m.Dir == "in" && m.Path != "" && !m.Pending && !m.Failed {
+						if a.isMobile {
+							a.receivedOnPhone(c, i, m, muted)
+						} else {
+							ui.Text(c, "已保存到 "+m.Path).FontSize(11).TextColor(muted)
+						}
 					}
 					// 「打开所在文件夹」收进气泡内部当文字按钮：不再挤在
 					// 气泡外导致对不齐，且写明用途，一眼能懂。「复制路径」
@@ -409,18 +415,17 @@ func (a *application) shareCardIn(c *ui.Context, i int, m chat.Msg, muted ui.Col
 	switch state {
 	case chat.ShareStateDone:
 		ui.Text(c, "已下载").FontSize(11).TextColor(muted)
-		if dl.Path != "" {
+		// 手机上取出文件的按钮在随后的那条文件消息里，这里不重复。
+		if dl.Path != "" && !a.isMobile {
 			ui.Text(c, "已保存到 "+dl.Path).FontSize(11).TextColor(muted)
-			if !a.isMobile {
-				ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
-					if bubbleTextButton(c.Key(fmt.Sprintf("share-reveal-%d", a.msgs[i].id)), iconFolderOpen, "打开所在文件夹", muted) {
-						a.revealPath(dl.Path)
-					}
-					if bubbleTextButton(c.Key(fmt.Sprintf("share-copypath-%d", a.msgs[i].id)), iconCopy, "复制路径", muted) {
-						a.copyPath(c, dl.Path)
-					}
-				})
-			}
+			ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
+				if bubbleTextButton(c.Key(fmt.Sprintf("share-reveal-%d", a.msgs[i].id)), iconFolderOpen, "打开所在文件夹", muted) {
+					a.revealPath(dl.Path)
+				}
+				if bubbleTextButton(c.Key(fmt.Sprintf("share-copypath-%d", a.msgs[i].id)), iconCopy, "复制路径", muted) {
+					a.copyPath(c, dl.Path)
+				}
+			})
 		}
 	case chat.ShareStateCanceled:
 		ui.Text(c, "已取消：发送方取消了这个分享").FontSize(11).TextColor(muted)
@@ -435,6 +440,24 @@ func (a *application) shareCardIn(c *ui.Context, i int, m chat.Msg, muted ui.Col
 			a.requestShare(a.current, m.ShareID)
 		}
 	}
+}
+
+// receivedOnPhone 是手机上收完的文件气泡的下半部分：文件在应用私有目录里，
+// 写路径没有用，给出取出它的按钮。文件夹没法整个交给别的应用。
+func (a *application) receivedOnPhone(c *ui.Context, i int, m chat.Msg, muted ui.Color) {
+	if m.Kind == "folder" {
+		ui.Text(c, "已收到（文件夹暂不支持在手机上打开）").FontSize(11).TextColor(muted)
+		return
+	}
+	ui.Text(c, "已收到，点「另存为」取出").FontSize(11).TextColor(muted)
+	ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
+		if bubbleTextButton(c.Key(fmt.Sprintf("save-copy-%d", a.msgs[i].id)), iconDownload, "另存为", muted) {
+			a.saveCopy(m.Path)
+		}
+		if bubbleTextButton(c.Key(fmt.Sprintf("send-to-app-%d", a.msgs[i].id)), iconSend, "发给其他应用", muted) {
+			a.sendToApp(m.Path)
+		}
+	})
 }
 
 // bubbleTextButton 是气泡内的文字链接按钮（如「打开所在文件夹」）：

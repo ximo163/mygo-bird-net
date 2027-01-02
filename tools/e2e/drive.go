@@ -150,6 +150,27 @@ func runDrive(args []string) error {
 			return share(from, to, p, name, mode, false, fixtureHash(name, size))
 		})
 	}
+	s.step("droid-e2e 把收到的文件另存到公共目录", func() error {
+		if err := droid.openOnline(win, 30*time.Second); err != nil {
+			return err
+		}
+		if err := droid.act("另存为", "press", "", func(n node) bool { return strings.HasPrefix(n.key(), "save-copy-") }); err != nil {
+			return err
+		}
+		name := "测试文件-3.bin"
+		saved, err := saveDialog(name)
+		if err != nil {
+			return err
+		}
+		got, err := droid.host.hash(saved)
+		if err != nil {
+			return err
+		}
+		if want := fixtureHash(name, 9<<20); got != want {
+			return fmt.Errorf("另存的内容不一致：%s 的哈希是 %s，应为 %s", saved, got, want)
+		}
+		return droid.waitText("另存为", 10*time.Second) // 回到了应用
+	})
 	for i, p := range [][2]*device{{win, mac}, {mac, win}, {win, droid}} {
 		from, to := p[0], p[1]
 		s.step("文件夹 "+from.name+" → "+to.name, func() error {
@@ -311,11 +332,14 @@ func share(from, to *device, p, name, mode string, folder bool, want string) err
 	}
 	var saved string
 	if err := to.wait(name+" 下载完成", 5*time.Minute, func(ns []node) bool {
-		// 接收途中界面就会写出「已保存到」，要等分享卡变成「已下载」才算完。
+		// 分享卡变成「已下载」才算完。
 		if find(ns, func(n node) bool {
 			return n.Role == "listItem" && strings.Contains(n.Label, name+" 分享") && n.has("已下载")
 		}) == nil {
 			return false
+		}
+		if to.mobile { // 手机界面不写路径
+			saved = to.data + "/downloads/" + name
 		}
 		for _, n := range ns {
 			if s, ok := strings.CutPrefix(n.Label, "已保存到 "); ok && path.Base(strings.ReplaceAll(s, `\`, "/")) == name {

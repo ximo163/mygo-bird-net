@@ -71,7 +71,7 @@ Hub 的四个回调（`OnPairRequest` / `OnConnState` / `OnMsg` / `OnProgress`�
 - **写事务必须短**：事务里只放几条 SQL，禁止文件 IO、网络等待（`awaitReply`）、大文件 sha256、`a.update`、等用户弹窗。`OnConflict` 是 UI 阻塞等用户点击，绝不能包在事务里——毫秒事务被拖成秒级，其它写全堵
 - **`Store.mu` 只串行写**：写事务排队（SQLite 单写者）；读操作不加锁，靠 WAL 快照与写并发。不要把读写都锁成一串
 - **视图禁止查库**：DB 查询也是系统调用，和 `LocalIPs()` 一样会被每帧放大。后台查好 → `a.update` 写回 `application` 缓存；`a.msgs` 只保留窗口（当前 200 条），向上滚动再分页加载
-- **用普通文件路径打开库**：`file:` URI 在 Windows 盘符/空格/中文路径上容易踩转义坑。PRAGMA 显式执行，`journal_mode=WAL` 是库级持久设置
+- **用普通文件路径打开库**：`file:` URI 在 Windows 盘符/空格/中文路径上容易踩转义坑。连接级 PRAGMA 写在文件名后的 `?_pragma=` 参数里，对每条连接生效（用 `db.Exec` 只管到一条）；`journal_mode=WAL` 是库级持久设置，执行一次即可
 - **Windows 数据固定在 exe 同级固定布局**：身份、`birdnet.db`、WAL/SHM 与 `instance.lock` 放在 exe 同级 `BirdNetData/`，下载文件仍放在 exe 同级 `downloads/`，这是用户硬性规则；禁止改到 `%APPDATA%` 或其他位置。构建会清空输出目录，需保留数据时先把 exe 复制到长期使用目录再运行。若用户把 exe 放在网盘同步盘或网络共享盘，只提示 WAL/文件锁风险，不得擅自搬走数据
 - **单实例**：`instance.lock` 用 PID 锁挡住「两个进程写同一份数据」；Android 使用应用专属目录
 - **退出要关库**：`Hub.Close()` 停重连/监听后 `Store.Close()`，让 WAL checkpoint；测试一律 `defer s.Close()` / `t.Cleanup(h.Close)`，否则 Windows 上 `t.TempDir()` 清理会因句柄未释放失败

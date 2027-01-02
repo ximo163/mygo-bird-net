@@ -33,6 +33,7 @@ type device struct {
 	ui     *automation
 	host   host
 	fp     string
+	data   string // 数据目录
 	out    string // 截图与元素树的输出目录
 }
 
@@ -224,6 +225,7 @@ func (d *device) setup() (dataDir string, err error) {
 			dataDir = s
 		}
 	}
+	d.data = dataDir
 	d.shot("settings")
 	if len(d.fp) != 64 {
 		return "", fmt.Errorf("%s 设置里没有读到指纹（%q）", d.name, d.fp)

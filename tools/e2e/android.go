@@ -178,6 +178,31 @@ func (a android) pick(p string, folder bool) error {
 	return fmt.Errorf("没有在文件选择界面里找到 %s：%v", name, last)
 }
 
+// saveDialog 在系统的保存框里点保存，返回文件存到了公共存储的哪里。
+func saveDialog(name string) (string, error) {
+	last := errors.New("没有出现保存框")
+	for range 20 {
+		time.Sleep(1500 * time.Millisecond)
+		out, err := adb("shell", "find /sdcard/ -name "+quote(name)+" -size +0 -not -path '*/Android/*'")
+		if p := strings.TrimSpace(out); err == nil && p != "" {
+			time.Sleep(2 * time.Second) // 等复制写完
+			return strings.TrimSpace(strings.Split(p, "\n")[0]), nil
+		}
+		ns, err := screen()
+		if err != nil {
+			last = err
+			continue
+		}
+		for _, n := range ns {
+			if strings.EqualFold(n.Text, "save") {
+				last = tap(n)
+				break
+			}
+		}
+	}
+	return "", fmt.Errorf("另存 %s 没有成功：%v", name, last)
+}
+
 func screencap(file string) {
 	if out, err := exec.Command("adb", "exec-out", "screencap", "-p").Output(); err == nil {
 		_ = os.WriteFile(file, out, 0o644)

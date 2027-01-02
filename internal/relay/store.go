@@ -52,8 +52,10 @@ func openStore(dir string, ttl time.Duration) (*store, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
-	// 用普通文件路径而不是 file: URI（Windows 路径转义坑，与客户端一致）。
-	db, err := sql.Open("sqlite", filepath.Join(dir, "relay.db"))
+	// 用普通文件路径而不是 file: URI（Windows 路径转义坑，与客户端一致）；
+	// 连接级设置写在参数里，对连接池的每条连接都生效。
+	db, err := sql.Open("sqlite", filepath.Join(dir, "relay.db")+
+		"?_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_pragma=secure_delete(1)")
 	if err != nil {
 		return nil, err
 	}
@@ -62,16 +64,9 @@ func openStore(dir string, ttl time.Duration) (*store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("打开中继数据库失败: %w", err)
 	}
-	for _, pragma := range []string{
-		"PRAGMA journal_mode=WAL",
-		"PRAGMA busy_timeout=5000",
-		"PRAGMA synchronous=NORMAL",
-		"PRAGMA secure_delete=ON",
-	} {
-		if _, err := db.Exec(pragma); err != nil {
-			_ = db.Close()
-			return nil, fmt.Errorf("设置 %s 失败: %w", pragma, err)
-		}
+	if _, err := db.Exec("PRAGMA journal_mode=WAL"); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("设置 WAL 失败: %w", err)
 	}
 	s := &store{db: db, ttl: ttl}
 	for _, stmt := range []string{

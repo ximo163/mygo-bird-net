@@ -367,6 +367,7 @@ type inbound struct {
 	r     *bufio.Reader // 读 hello 用的 reader：其中可能已缓冲对端流水发来的 key-init，必须带进会话
 	hello *proto.Frame
 	dh    cryptoenvelope.Hello
+	began time.Time   // 连接开始的时刻，见 session.began
 	timer *time.Timer // 同意窗口到期即拒绝；答复时停掉，避免挂着整棵会话树跑 300 秒
 }
 
@@ -403,6 +404,7 @@ func verifiedPeerFP(state tls.ConnectionState) (string, error) {
 
 // acceptInbound 完成 TLS 握手并读取对方 hello，然后等待用户同意。
 func (h *Hub) acceptInbound(raw net.Conn) {
+	began := time.Now()
 	tlsConn := tls.Server(raw, h.id.TLSConfig("", true))
 	if err := tlsConn.Handshake(); err != nil {
 		_ = raw.Close()
@@ -454,7 +456,7 @@ func (h *Hub) acceptInbound(raw net.Conn) {
 		_ = tlsConn.Close()
 		return
 	}
-	req := &inbound{id: newID(), fp: peerFP, tls: tlsConn, r: r, hello: hello, dh: dh}
+	req := &inbound{id: newID(), fp: peerFP, tls: tlsConn, r: r, hello: hello, dh: dh, began: began}
 	h.pendMu.Lock()
 	h.pending[req.id] = req
 	h.pendMu.Unlock()
@@ -508,6 +510,7 @@ func (h *Hub) Respond(id string, allow bool) error {
 		_ = req.tls.Close()
 		return err
 	}
+	s.began = req.began
 	// 沿用 acceptInbound 的 reader：对端流水发来的 key-init 可能已缓冲在里面，
 	// 新建 reader 会把这些字节丢掉，密钥协商永远等不到。
 	s.r = req.r
@@ -550,11 +553,10 @@ func (h *Hub) Respond(id string, allow bool) error {
 		}
 	}
 	_ = h.store.SaveContact(c)
-	if !h.registerSession(s) {
-		return errors.New("无法注册会话")
+	if h.registerSession(s) {
+		s.start()
 	}
-	s.start()
-	return nil
+	return nil // 没登记上说明已有更合适的会话：好友已经在线，不算失败
 }
 
 // ---- 拨号 ----
@@ -580,6 +582,7 @@ func (h *Hub) connect(addr string, expectFP string, consentTimeout time.Duration
 	if !strings.Contains(addr, ":") {
 		return Contact{}, errors.New("地址格式应为 ip:端口")
 	}
+	began := time.Now()
 	raw, err := net.DialTimeout("tcp", addr, 10*time.Second)
 	if err != nil {
 		return Contact{}, fmt.Errorf("无法连接 %s: %w", addr, err)
@@ -688,6 +691,7 @@ func (h *Hub) connect(addr string, expectFP string, consentTimeout time.Duration
 		return Contact{}, err
 	}
 	s.r = r
+	s.began, s.outbound = began, true
 	// 密钥协商失败时直接断开，会话不入册：避免留下「在线但实际已死」的
 	// 僵死会话（readLoop 没启动，没人清理它）。
 	if err := s.establishInitiator(myDH, peerDH); err != nil {
@@ -722,15 +726,47 @@ func (h *Hub) connect(addr string, expectFP string, consentTimeout time.Duration
 	// 处理对端的 addr/rename 帧，它们只更新已在通讯录的记录——
 	// 联系人还没落库时收到的更新会被静默丢弃。
 	_ = h.store.SaveContact(c)
-	h.registerSession(s)
-	s.start()
-	return c, nil
+	if h.registerSession(s) {
+		s.start()
+	}
+	return c, nil // 没登记上说明好友已经通过另一条连接在线，同样算连上
 }
 
-// registerSession 登记（并替换同指纹的旧会话）。
+// crossWindow 是判定「双方同时互拨」的时间窗：两端登记的先后相差一个网络
+// 来回，窗口要盖得住它。
+const crossWindow = 5 * time.Second
+
+// replaces 报告新握手完的会话 s 是否该顶掉已登记的 old。登记先后不等于连接
+// 先后（登记前要写库，耗时不定），所以不能简单地后来者居上：
+//
+//   - 同方向的两条：留后开始的那条，迟到的旧连接不得顶掉新连接；
+//   - 方向相反且时间交叠（双方同时互拨）：两端都留指纹较小的一方发起的那条。
+//     各按先后取舍的话，两端可能各留一条、又各自关掉对方留下的，结果全断。
+//
+// 调用方持有 h.mu。
+func (s *session) replaces(old *session) bool {
+	select {
+	case <-old.done:
+		return true // 已经断开，只是还没清理
+	default:
+	}
+	if s.outbound != old.outbound && s.began.Before(old.registered.Add(crossWindow)) {
+		return s.outbound == (s.hub.id.Fingerprint < s.fp)
+	}
+	return !s.began.Before(old.began)
+}
+
+// registerSession 登记会话并关闭被它顶掉的那条。已登记的更合适时
+// （见 replaces）反过来关闭 s 并返回 false，调用方不得再启动 s。
 func (h *Hub) registerSession(s *session) bool {
 	h.mu.Lock()
 	old := h.sessions[s.fp]
+	if old != nil && !s.replaces(old) {
+		h.mu.Unlock()
+		s.closeConn()
+		return false
+	}
+	s.registered = time.Now()
 	h.sessions[s.fp] = s
 	h.mu.Unlock()
 	// 会话建立即代表该指纹的身份重新可信（对方携同一身份回来，
@@ -1429,6 +1465,11 @@ type session struct {
 	peerHello    cryptoenvelope.Hello
 	peerDeviceID string
 	identityKey  *ecdh.PrivateKey
+
+	// 同一好友有两条连接时据此取舍，见 replaces。
+	began      time.Time // 连接开始（拨号或接入）的时刻
+	registered time.Time // 登记上线的时刻，由 Hub.mu 保护
+	outbound   bool      // 本机拨出的
 
 	closed    bool
 	done      chan struct{} // 连接关闭时关闭，唤醒等待应答的发送方

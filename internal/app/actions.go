@@ -414,6 +414,17 @@ func (a *application) revealPath(path string) {
 				return
 			}
 			a.update(func() { a.toast = "文件已不存在：" + path })
+		case "darwin":
+			if _, err := os.Stat(path); err == nil {
+				_ = exec.Command("open", "-R", path).Run()
+				return
+			}
+			dir := filepath.Dir(path)
+			if st, err := os.Stat(dir); err == nil && st.IsDir() {
+				_ = exec.Command("open", dir).Run()
+				return
+			}
+			a.update(func() { a.toast = "文件已不存在：" + path })
 		default:
 			// Android 没有资源管理器可定位，目录按钮本身不显示，兜底提示。
 			a.update(func() { a.toast = "此设备不支持打开文件夹" })
@@ -432,6 +443,37 @@ func (a *application) copyPath(c *ui.Context, path string) {
 	}
 	c.WriteClipboard(path)
 	a.toast = "已复制"
+}
+
+// saveCopy 弹出系统的保存框，把收到的文件复制到用户选的位置。安卓上文件存在
+// 应用私有目录里，这是用户取出它的途径。
+func (a *application) saveCopy(path string) {
+	go func() {
+		if _, err := os.Stat(path); err != nil {
+			a.update(func() { a.toast = "文件已不存在" })
+			return
+		}
+		saved, err := mygo.Dialog.SaveCopy(path, filepath.Base(path))
+		switch {
+		case err != nil:
+			a.update(func() { a.toast = "保存失败：" + err.Error() })
+		case saved != "": // 空串是用户取消
+			a.update(func() { a.toast = "已保存" })
+		}
+	}()
+}
+
+// sendToApp 弹出系统的分享框，把收到的文件交给别的应用（安卓）。
+func (a *application) sendToApp(path string) {
+	go func() {
+		if _, err := os.Stat(path); err != nil {
+			a.update(func() { a.toast = "文件已不存在" })
+			return
+		}
+		if err := mygo.Shell.OpenPath(path); err != nil {
+			a.update(func() { a.toast = "无法发给其他应用：" + err.Error() })
+		}
+	}()
 }
 
 func (a *application) saveSettings() {
