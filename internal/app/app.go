@@ -1,4 +1,4 @@
-// BirdNet —— 局域网点对点聊天与文件传输（原生 UI 版，Windows / Android 双端）。
+// BirdNet —— 局域网点对点聊天与文件传输（原生 UI 版，Windows / macOS / Android 三端）。
 //
 // 界面由 MyGo 的 package ui 直接用 Go 绘制：没有 webview、没有前端构建。
 // UI 标准遵循 mygo-music 的官方实践（调色板、SVG 图标、组件动画、隐藏标题栏）。
@@ -18,8 +18,6 @@ package app
 import (
 	"fmt"
 	"log"
-	"os"
-	"path/filepath"
 	"runtime"
 	"sort"
 	"strconv"
@@ -592,16 +590,7 @@ func Run() error {
 			a.win = mygo.NewWindow(opts)
 			return
 		}
-		var downloads string
-		if runtime.GOOS == "windows" {
-			if exe, err := os.Executable(); err == nil {
-				if real, err := filepath.EvalSymlinks(exe); err == nil {
-					exe = real
-				}
-				downloads = filepath.Join(filepath.Dir(exe), "downloads")
-			}
-		}
-		hub, err := chat.NewHub(dir, downloads)
+		hub, err := chat.NewHub(dir, downloadsDir())
 		if err != nil {
 			a.startupErr = fmt.Sprintf("初始化失败：%v", err)
 			log.Printf("初始化失败: %v", err)

@@ -205,8 +205,12 @@ func NewStore(base string, ownerFP string, windowsDownloads ...string) (*Store, 
 		return nil, err
 	}
 	// 用普通文件路径而不是 file: URI：Windows 路径里的盘符、空格与中文
-	// 在 URI 里容易踩转义坑。PRAGMA 在初始化时显式设置（见下）。
-	db, err := sql.Open("sqlite", filepath.Join(base, dbFileName))
+	// 在 URI 里容易踩转义坑（驱动只截掉问号之后的参数，路径原样使用）。
+	// 连接级设置必须写在这里：连接池会新建多条连接，用 db.Exec 设置只落在
+	// 其中一条上，其余的 busy_timeout 是 0，碰上别人持锁立刻报
+	// 「database is locked」（issue #67）。
+	db, err := sql.Open("sqlite", filepath.Join(base, dbFileName)+
+		"?_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)")
 	if err != nil {
 		return nil, err
 	}
@@ -217,18 +221,10 @@ func NewStore(base string, ownerFP string, windowsDownloads ...string) (*Store, 
 		_ = db.Close()
 		return nil, fmt.Errorf("打开数据库失败: %w", err)
 	}
-	// WAL 是库级持久设置；busy_timeout/foreign_keys/synchronous 是连接级，
-	// 对初始化连接生效即可（写已由 s.mu 串行，不依赖 busy_timeout 兜底）。
-	for _, pragma := range []string{
-		"PRAGMA journal_mode=WAL",
-		"PRAGMA busy_timeout=5000",
-		"PRAGMA foreign_keys=ON",
-		"PRAGMA synchronous=NORMAL",
-	} {
-		if _, err := db.Exec(pragma); err != nil {
-			_ = db.Close()
-			return nil, fmt.Errorf("设置 %s 失败: %w", pragma, err)
-		}
+	// WAL 是库级持久设置，执行一次即可。
+	if _, err := db.Exec("PRAGMA journal_mode=WAL"); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("设置 WAL 失败: %w", err)
 	}
 	s := &Store{base: base, downloadsDir: downloadsDir, ownerFP: ownerFP, db: db}
 	if err := s.initSchema(); err != nil {

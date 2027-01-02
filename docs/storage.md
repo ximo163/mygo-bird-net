@@ -31,14 +31,15 @@ Windows：
 
 > **目录位置仍按用户选择执行**。如果 exe 位于网盘同步盘（OneDrive / 坚果云）或网络共享盘，应提示风险：WAL 依赖本地文件锁与 `-shm` 共享内存，同步客户端可能在写入中途复制 `.db` 而忽略 `-wal`，导致库损坏。备份请用 SQLite 的 `.backup` / `VACUUM INTO`，不要直接复制运行中的库文件；不得因此擅自把数据搬到其他目录。
 
-## 双端位置
+## 三端位置
 
 | 平台 | 数据目录 | 说明 |
 |---|---|---|
 | **Windows** | 身份/数据库/锁：exe 同级 `BirdNetData/`；下载：exe 同级 `downloads/` | 用户硬性要求；不得使用 `os.UserConfigDir()` / `%APPDATA%`，也不自动搬往其他位置 |
-| **Android** | 应用专属目录 | `mygo.App.Path(PathDocuments)` 映射到 `getExternalFilesDir`，卸载即清除 |
+| **macOS** | 数据：`~/Library/Application Support/BirdNet`；下载：`~/Downloads/BirdNet` | 不能放在程序旁边：那是 `BirdNet.app` 包内部，更新应用会整个替换掉，从 dmg 里打开时还是只读的。系统不允许访问「下载」时，下载改放数据目录的 `downloads/` |
+| **Android** | 应用私有目录 `files/Documents`，下载在其中的 `downloads/` | `mygo.App.Path(PathDocuments)`；其它应用与文件管理器进不去，用户经「另存为」取出；卸载即清除 |
 
-Windows 由 `internal/app/data_dir.go` 的 `dataDir()` 通过 `os.Executable()` 获取 exe 路径，再返回其父目录下的 `BirdNetData/`；`internal/app/app.go` 把 exe 同级 `downloads/` 传给 `NewHub` / `NewStore`，与结构化数据目录分离。开发调试使用 `go run .` 时，数据落在 Go 生成的临时 exe 目录下；需要留存或查看数据时，先构建正式 exe 并复制到目标目录再运行。
+Windows 由 `internal/app/data_dir.go` 的 `dataDir()` 通过 `os.Executable()` 获取 exe 路径，再返回其父目录下的 `BirdNetData/`；同文件的 `downloadsDir()` 把 exe 同级 `downloads/` 传给 `NewHub` / `NewStore`，与结构化数据目录分离。开发调试使用 `go run .` 时，数据落在 Go 生成的临时 exe 目录下；需要留存或查看数据时，先构建正式 exe 并复制到目标目录再运行。
 
 旧 JSON 到 SQLite 的导入仍保留：`internal/chat/legacy.go` 的 `NewStore` 在单个事务里导入，成功才写 `meta.legacy_migrated=1` 并归档旧文件；失败回滚，下次启动重试。应用尚未正式投产，不再保留历史上在 `%APPDATA%` 与 exe 目录之间自动搬迁数据的逻辑。
 
@@ -54,12 +55,12 @@ Windows 由 `internal/app/data_dir.go` 的 `dataDir()` 通过 `os.Executable()` 
 | 项 | 值 | 说明 |
 |---|---|---|
 | `journal_mode` | `WAL` | 库级持久设置：读写不互斥，多读并行 |
-| `busy_timeout` | `5000` | 连接级：多进程偶发锁竞争时重试 5s |
+| `busy_timeout` | `5000` | 连接级：别人持锁时最多等 5s，不立刻报 `database is locked` |
 | `foreign_keys` | `ON` | 连接级 |
 | `synchronous` | `NORMAL` | 连接级：WAL 下应用崩溃不损坏，整机断电更保守可用 `FULL` |
 | `MaxOpenConns` | `4` | 读并发；写事务由 `Store.mu` 串行，SQLite 保证单写者 |
 
-用**普通文件路径**而不是 `file:` URI 打开：Windows 路径里的盘符、空格与中文在 URI 里容易踩转义坑。`journal_mode=WAL` 是库级持久设置，对所有连接生效；`busy_timeout` / `foreign_keys` / `synchronous` 是**连接级**，这里在初始化时对池里的第一条连接显式执行。写事务已由 `Store.mu` 串行，读不互相持锁，因此不依赖 `busy_timeout` 兜底；若将来放开并发写，应把这几条 PRAGMA 放进每条新连接的初始化钩子（或用 DSN 参数），不要只在启动时执行一次。
+用**普通文件路径**而不是 `file:` URI 打开：Windows 路径里的盘符、空格与中文在 URI 里容易踩转义坑。`journal_mode=WAL` 是库级持久设置，对所有连接生效；`busy_timeout` / `foreign_keys` / `synchronous` 是**连接级**，写在文件名后面的 `?_pragma=` 参数里，驱动每新建一条连接都会执行。不要改成打开后用 `db.Exec` 设置：那只落在连接池的一条连接上，重开应用时会偶发 `database is locked`（issue #67）。
 
 ### 表
 

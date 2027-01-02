@@ -39,7 +39,7 @@ SQLite（`modernc.org/sqlite` 纯 Go 驱动，与客户端同一个），库文�
 | `inboxes` | `handle` / `secret_hash` / `cap_hash`（都是哈希，不是原文）/ `created_at` |
 | `messages` | `handle` / `msg_id` / `envelope`（密文 BLOB）/ `digest` / `size` / `expires_at` / `delivered` / `created_at` |
 
-没有任何明文业务内容的列。PRAGMA 与客户端一致（WAL / busy_timeout / synchronous=NORMAL），另有 **`secure_delete=ON`**——删除时覆写被删页；但**不宣称 forensic 擦除**：WAL 与 free-page 里仍可能留有历史密文副本（好在那些也只是密文）。
+没有任何明文业务内容的列。PRAGMA 与客户端一致（WAL / busy_timeout / synchronous=NORMAL，连接级的写在打开参数里、对每条连接生效），另有 **`secure_delete=ON`**——删除时覆写被删页；但**不宣称 forensic 擦除**：WAL 与 free-page 里仍可能留有历史密文副本（好在那些也只是密文）。
 
 投递语义：
 

@@ -15,6 +15,9 @@ func TestDataDirUsesExecutableDirectory(t *testing.T) {
 	if runtime.GOOS == "android" {
 		t.Skip("Android 使用应用专属目录")
 	}
+	if runtime.GOOS == "darwin" {
+		t.Skip("macOS 使用每用户目录：程序旁边是 .app 包内部，更新时会被替换")
+	}
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)

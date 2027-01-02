@@ -45,6 +45,7 @@ hello 互认之后、业务帧启动之前，会话必须完成 X25519 密钥协
 - key-confirm 校验失败、协商超时、密钥材料无效——一律断连：**会话不入册、联系人不落库**，不留下「在线但实际已死」的僵死会话（readLoop 尚未启动，没人清理它）。出站方向 `Connect` 直接把错误返回给调用方
 - 入站侧沿用 `acceptInbound` 读 hello 的同一个 reader 进会话：对端流水化发来的 `key-init` 可能已缓冲在里面，新建 reader 会丢掉这些字节、协商永远等不到
 - **联系人在 `registerSession`/`start` 之前落库**：会话一启动 readLoop 就可能处理对端的 `addr`/`rename` 帧，它们只更新已在通讯录的记录——联系人还没落库时收到的更新会被静默丢弃
+- **同一好友有两条连接时怎么取舍**（`session.replaces`）：登记先后不等于连接先后，所以按连接开始的时刻比。同方向留后开始的，迟到的旧连接不会顶掉新连接；双方同时互拨（方向相反、时间交叠，窗口 5 秒）时，两端都留指纹较小的一方发起的那条，避免各留一条又互相关掉。没登记上的那次连接按成功处理，因为好友已经在线
 
 建会话之后，线上进入**密文边界**：
 
@@ -131,7 +132,7 @@ Windows 固定布局（见 [数据存储](../storage.md)）：
 
 驱动 `modernc.org/sqlite`（纯 Go，无 cgo）。`NewStore` 打开数据库后建表、设置
 `journal_mode=WAL` / `busy_timeout=5000` / `foreign_keys=ON` / `synchronous=NORMAL`，
-`SetMaxOpenConns(4)` 支持读并发；写事务由 `Store.mu` 串行（SQLite 单写者）。
+连接级的几项写在打开参数里、对每条连接生效；`SetMaxOpenConns(4)` 支持读并发；写事务由 `Store.mu` 串行（SQLite 单写者）。
 用普通文件路径打开，不用 `file:` URI（Windows 路径转义坑）。
 
 ### 表与数据结构

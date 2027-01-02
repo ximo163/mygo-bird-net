@@ -66,7 +66,7 @@
 ## 界面接线（internal/app）
 
 - 发送：全部入口（分享文件 / 分享文件夹按钮、拖放）→ `openSharePicker`（后台 stat，读不到的路径略过）→ 分享方式弹窗（两种模式的代价与风险逐行写明在按钮上）→ `startShare` → `runShareBatch` 逐项 `CreateShare`；`ShareMarkError` 逐项弹「仍要继续吗」（`askShareMarkContinue`，4 分钟无应答按不继续、用户取消跳过该项），批次失败在结束后汇总提示
-- 接收：分享卡按钮 → `requestShare` → `RequestShare`；`done` 后提供「打开所在文件夹 / 复制路径」
+- 接收：分享卡按钮 → `requestShare` → `RequestShare`；`done` 后桌面端提供「打开所在文件夹 / 复制路径」；手机端在随后的文件消息里提供「另存为 / 发给其他应用」
 - 渲染缓存：`refreshShareCaches` 在 `openChat` 与分享相关 `OnMsg`（卡到达 / 被拒 / 被取消 / 下载完成）时一次性重建 `outShares`（manifest）与 `inShares`（下载状态）——视图逐帧只读缓存、不查库（[实现约定](../conventions.md)）；群会话不分享文件，缓存清空
 
 ## 测试

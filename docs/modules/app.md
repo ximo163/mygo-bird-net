@@ -18,7 +18,7 @@ internal/app 承担**全部界面职责**：状态容器、用户动作、视图
 | `ui_modals.go` | ~700 | 十二个弹窗（含建群/群管理/密文中继） |
 | `ui_kit.go` | 174 | 调色板系统 + 通用组件 + 过渡动画 |
 | `icons.go` | 48 | 24 点网格 SVG 图标集 |
-| `data_dir.go` | 40 | Windows 返回 exe 同级目录（硬性规则）；Android 返回应用专属目录 |
+| `data_dir.go` | 40 | 各平台的数据目录与下载目录；Windows 固定 exe 同级（硬性规则） |
 | `instance.go` + `instance_*.go` | ~85 | 单实例 PID 锁（`acquireInstanceLock`）与跨平台进程存活检测（`processAlive`） |
 | `data_dir_test.go` | ~75 | 数据目录必须为 exe 同级目录、实例锁（含陈旧锁清理）、启动错误面板测试 |
 | `layout_test.go` | ~140 | 布局验收：exe 同级 BirdNetData/ + downloads/ 全量断言、`%APPDATA%` 源码守卫 |
@@ -52,7 +52,8 @@ internal/app 承担**全部界面职责**：状态容器、用户动作、视图
 | `sendReceipts(fp)` | 把当前会话里对方发来的带 ID 消息回执已读（打开会话/收到新消息时调用，幂等） |
 | `markRead(fp, ids)` | 处理对方的已读回执：更新当前会话里发出消息的已读状态（单对钩→双对钩） |
 | `localIPs` | 读 IP 缓存（视图安全）；后台协程每 10s 通过 `chat.LocalIPs()` 刷新并 `update` 写回 |
-| `dataDir()`（`data_dir.go`） | Windows 必须返回正在运行的 exe 同级 `BirdNetData/`（用户硬性规则，禁止使用 `os.UserConfigDir()` / `%APPDATA%`）；Android 返回应用专属目录；下载目录由 `app.go` 单独指定为 exe 同级 `downloads/`；不再自动搬迁历史数据 |
+| `dataDir()`（`data_dir.go`） | Windows 必须返回正在运行的 exe 同级 `BirdNetData/`（用户硬性规则，禁止使用 `os.UserConfigDir()` / `%APPDATA%`）；macOS 返回 `~/Library/Application Support/BirdNet`；Android 返回应用私有目录；不再自动搬迁历史数据 |
+| `downloadsDir()`（`data_dir.go`） | Windows 为 exe 同级 `downloads/`；macOS 为 `~/Downloads/BirdNet`，建不出来就返回空串；空串表示用数据目录下的 `downloads/` |
 | `acquireInstanceLock()`（`instance.go`） | 启动时的 PID 锁：同一数据目录只允许一个进程，陈旧锁自动清理；被占用或库打开失败时在界面上显示错误面板而非白屏 |
 
 ## actions.go —— 用户动作
@@ -69,7 +70,8 @@ internal/app 承担**全部界面职责**：状态容器、用户动作、视图
 | `sendFile` / `sendFolder` | 文件多选 / 目录选择；文件夹走 `Hub.SendFolder`（按原结构发送） |
 | `sendDropped(paths)` | 拖放文件的发送入口（含防重） |
 | `sendPaths(fp, paths)` | 统一的批量发送：文件夹按原结构、文件直发 |
-| `revealPath(path)` | Windows `explorer /select,` 定位文件；文件消失退回打开原目录 |
+| `revealPath(path)` | Windows `explorer /select,`、macOS `open -R` 定位文件；文件消失退回打开原目录 |
+| `saveCopy(path)` / `sendToApp(path)` | 安卓取出收到的文件：系统保存框（`mygo.Dialog.SaveCopy`）/ 系统分享框（`mygo.Shell.OpenPath`） |
 | `copyPath(c, path)` | 文件完整路径写进系统剪贴板（ui.Context 剪贴板通道，与「复制地址」「复制消息」同款）并提示「已复制」 |
 | `saveSettings` / `renameCurrent` | 保存设置（端口、同名策略等）/ 给当前联系人改名；改端口走 `changePort`（占用则弹框协商） |
 | `startListening(hub)` | 后台端口协商：固定端口→占用弹框→成功持久化并启动重连/地址广播 |
