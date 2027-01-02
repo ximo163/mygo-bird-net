@@ -101,7 +101,7 @@ func (a *application) modals(c *ui.Context) {
 			ui.Text(c, "收到同名文件 / 文件夹时").TextColor(p.muted)
 			ui.Row(c).Gap(8).Children(func() {
 				for _, o := range []struct{ label, code string }{
-					{"自动加尾缀（默认）", "suffix"},
+					{"自动加尾缀", "suffix"},
 					{"每次询问", "ask"},
 				} {
 					code := o.code
@@ -120,7 +120,7 @@ func (a *application) modals(c *ui.Context) {
 					}
 				}
 			})
-			ui.Text(c, "自动加尾缀：直接另存，不打扰你；每次询问：可选覆盖复用 / 断点续传 / 新尾缀存放。").
+			ui.Text(c, "自动加尾缀（默认）：直接另存，不打扰你；每次询问：可选覆盖复用 / 断点续传 / 新尾缀存放。").
 				FontSize(11).TextColor(p.faint)
 			if ui.PrimaryButton(c.Key("save"), "保存").Clicked() {
 				a.saveSettings()

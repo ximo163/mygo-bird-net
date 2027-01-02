@@ -39,6 +39,9 @@ type msgView struct {
 	chat.Msg
 	id    int
 	fresh bool // 刚收到/发出：入场时上浮淡入一次
+	// recv 仅收到的分享卡有：下载它产生的文件消息（传输中或已完成）。并进
+	// 分享卡显示，不另占一个气泡。零值表示没有。
+	recv chat.Msg
 }
 
 // application 持有全部应用状态；view 每帧由它构建界面。
@@ -453,6 +456,9 @@ func (a *application) openChat(fp string) {
 	a.msgs = nil
 	a.msgSeq = 0
 	for _, m := range a.hub.Store().History(fp, 200) {
+		if a.mergeShareRecv(m) {
+			continue
+		}
 		a.msgSeq++
 		a.msgs = append(a.msgs, msgView{Msg: m, id: a.msgSeq})
 	}
@@ -489,6 +495,25 @@ func (a *application) sendReceipts(fp string) {
 	a.hub.SendRead(fp, ids)
 }
 
+// mergeShareRecv 把下载分享产生的文件消息并进对应的分享卡，返回是否已并入。
+// 分享卡不在已加载的消息里时不并，照常单独显示。
+func (a *application) mergeShareRecv(m chat.Msg) bool {
+	if m.Dir != "in" || m.ShareID == "" || m.Kind == "share" {
+		return false
+	}
+	for i := range a.msgs {
+		card := &a.msgs[i]
+		if card.Kind == "share" && card.Dir == "in" && card.ShareID == m.ShareID {
+			if m.Failed {
+				m = chat.Msg{} // 中断：卡片按下载状态显示「继续下载」
+			}
+			card.recv = m
+			return true
+		}
+	}
+	return false
+}
+
 // appendMsg 把一条消息加入当前聊天（或刷新联系人列表 + 未读计数）。
 // 带同 ID 的消息（传输中占位 → 完成/失败）在原位替换，不重复添加。
 func (a *application) appendMsg(fp string, m chat.Msg) {
@@ -497,12 +522,18 @@ func (a *application) appendMsg(fp string, m chat.Msg) {
 	// 的一次性查询），发出的分享取消后没有事件，由取消动作自己刷新。
 	if (m.Kind == "share" || m.ShareID != "") && fp == a.current {
 		a.refreshShareCaches()
+		if a.mergeShareRecv(m) {
+			return
+		}
 	}
 	if m.ID != "" {
 		for i := range a.msgs {
 			if a.msgs[i].ID == m.ID {
 				a.msgs[i].Msg = m
 				a.msgs[i].fresh = false
+				if a.msgs[i].recv.Pending {
+					a.msgs[i].recv = chat.Msg{} // 分享被取消或拒绝：这次下载到此为止
+				}
 				return
 			}
 		}

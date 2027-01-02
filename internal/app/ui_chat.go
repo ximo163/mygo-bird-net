@@ -183,12 +183,19 @@ func (a *application) sendDraft() {
 // 从左往右填充（LinearGradient 双色硬停靠点），完成后原位替换成正式气泡。
 func (a *application) msgRow(c *ui.Context, i int, p palette) {
 	m := a.msgs[i].Msg
+	transferID := m.ID
+	// 正在下载的分享卡自己当进度条；下载完后「复制消息」取保存路径。
+	if r := a.msgs[i].recv; r.Pending {
+		m.Pending, transferID = true, r.ID
+	} else if r.Path != "" {
+		m.Path = r.Path
+	}
 	// 与更早一条不在同一天（或这是第一条）时显示日期分隔。
 	showDate := i == 0 || dayKey(a.msgs[i-1].At) != dayKey(m.At)
 	// 传输进度：占位气泡 ID 与当前传输一致时才有比例，否则是排队等待。
 	var ratio float32
 	sending := false
-	if m.Pending && a.progress != nil && a.progress.ID == m.ID && a.progress.Total > 0 {
+	if m.Pending && a.progress != nil && a.progress.ID == transferID && a.progress.Total > 0 {
 		ratio = float32(float64(a.progress.Sent) / float64(a.progress.Total))
 		if ratio < 0 {
 			ratio = 0
@@ -196,6 +203,15 @@ func (a *application) msgRow(c *ui.Context, i int, p palette) {
 			ratio = 1
 		}
 		sending = true
+	}
+	status := "等待发送"
+	switch {
+	case m.Dir == "in" && sending:
+		status = fmt.Sprintf("接收中 %d%%", int(ratio*100))
+	case m.Dir == "in":
+		status = "准备接收"
+	case sending:
+		status = fmt.Sprintf("发送中 %d%%", int(ratio*100))
 	}
 	ui.Column(c).Children(func() {
 		if showDate {
@@ -261,7 +277,7 @@ func (a *application) msgRow(c *ui.Context, i int, p palette) {
 			bubble.Children(func() {
 				switch m.Kind {
 				case "share":
-					a.shareCardRow(c, i, m, muted, p)
+					a.shareCardRow(c, i, m, status, muted, p)
 				case "file", "folder":
 					label := "文件"
 					if m.Kind == "folder" {
@@ -274,14 +290,6 @@ func (a *application) msgRow(c *ui.Context, i int, p palette) {
 							ui.Text(c, "发送失败").FontSize(11).TextColor(p.danger)
 						})
 					case m.Pending:
-						verb, waiting := "发送中", "等待发送"
-						if m.Dir == "in" {
-							verb, waiting = "接收中", "准备接收"
-						}
-						status := waiting
-						if sending {
-							status = fmt.Sprintf("%s %d%%", verb, int(ratio*100))
-						}
 						ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
 							ui.Textf(c, "%s · %s · %s", label, fmtSize(m.Size), status).FontSize(11).TextColor(muted)
 						})
@@ -356,13 +364,13 @@ func (a *application) msgRow(c *ui.Context, i int, p palette) {
 
 // shareCardRow 渲染按需分享的分享卡：标题是分享名，余下按方向分流——
 // 发出卡看本地 manifest（在 = 生效中，不在 = 已取消），收到卡看下载状态机。
-func (a *application) shareCardRow(c *ui.Context, i int, m chat.Msg, muted ui.Color, p palette) {
+func (a *application) shareCardRow(c *ui.Context, i int, m chat.Msg, status string, muted ui.Color, p palette) {
 	ui.Text(c, m.Name).FontWeight(600)
 	if m.Dir == "out" {
 		a.shareCardOut(c, i, m, muted, p)
 		return
 	}
-	a.shareCardIn(c, i, m, muted, p)
+	a.shareCardIn(c, i, m, status, muted, p)
 }
 
 // shareCardOut 渲染发出的分享卡。分享生效与否完全由 manifest 是否在缓存里
@@ -403,7 +411,8 @@ func (a *application) shareCardOut(c *ui.Context, i int, m chat.Msg, muted ui.Co
 // shareCardIn 渲染收到的分享卡：下载状态机驱动按钮——未下载显示「下载」；
 // active（用户启动过但重启/中断后未完成）显示「继续下载」，绝不自动开始；
 // done 显示「已下载」与落盘位置；canceled 显示「已取消」，不再提供入口。
-func (a *application) shareCardIn(c *ui.Context, i int, m chat.Msg, muted ui.Color, p palette) {
+// 传输中（m.Pending）只显示进度 status，整个气泡当进度条。
+func (a *application) shareCardIn(c *ui.Context, i int, m chat.Msg, status string, muted ui.Color, p palette) {
 	dl, tracked := a.inShares[m.ShareID]
 	state := ""
 	if tracked {
@@ -412,11 +421,18 @@ func (a *application) shareCardIn(c *ui.Context, i int, m chat.Msg, muted ui.Col
 	ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
 		ui.Textf(c, "分享 · %s · %s", fmtSize(m.Size), timeLabel(m.At)).FontSize(11).TextColor(muted)
 	})
+	if m.Pending {
+		ui.Text(c, status).FontSize(11).TextColor(muted)
+		return
+	}
 	switch state {
 	case chat.ShareStateDone:
+		if a.isMobile && dl.Path != "" {
+			a.receivedOnPhone(c, i, chat.Msg{Kind: a.msgs[i].recv.Kind, Path: dl.Path}, muted)
+			return
+		}
 		ui.Text(c, "已下载").FontSize(11).TextColor(muted)
-		// 手机上取出文件的按钮在随后的那条文件消息里，这里不重复。
-		if dl.Path != "" && !a.isMobile {
+		if dl.Path != "" {
 			ui.Text(c, "已保存到 "+dl.Path).FontSize(11).TextColor(muted)
 			ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
 				if bubbleTextButton(c.Key(fmt.Sprintf("share-reveal-%d", a.msgs[i].id)), iconFolderOpen, "打开所在文件夹", muted) {
@@ -442,14 +458,14 @@ func (a *application) shareCardIn(c *ui.Context, i int, m chat.Msg, muted ui.Col
 	}
 }
 
-// receivedOnPhone 是手机上收完的文件气泡的下半部分：文件在应用私有目录里，
+// receivedOnPhone 是手机上收完的文件（或分享卡）气泡的下半部分：文件在应用私有目录里，
 // 写路径没有用，给出取出它的按钮。文件夹没法整个交给别的应用。
 func (a *application) receivedOnPhone(c *ui.Context, i int, m chat.Msg, muted ui.Color) {
 	if m.Kind == "folder" {
-		ui.Text(c, "已收到（文件夹暂不支持在手机上打开）").FontSize(11).TextColor(muted)
+		ui.Text(c, "已下载（文件夹暂不支持在手机上打开）").FontSize(11).TextColor(muted)
 		return
 	}
-	ui.Text(c, "已收到，点「另存为」取出").FontSize(11).TextColor(muted)
+	ui.Text(c, "已下载，点「另存为」取出").FontSize(11).TextColor(muted)
 	ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
 		if bubbleTextButton(c.Key(fmt.Sprintf("save-copy-%d", a.msgs[i].id)), iconDownload, "另存为", muted) {
 			a.saveCopy(m.Path)

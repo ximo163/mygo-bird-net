@@ -2050,7 +2050,7 @@ func (s *session) handleFolder(f *proto.Frame) {
 		s.recvMu.Unlock()
 		// 接收也先给一条「传输中」占位气泡（仅 UI，不落盘），folder/end
 		// 的正式消息按同一 ID 原位替换。
-		s.hub.notify(s.fp, Msg{ID: f.ID, Dir: "in", Kind: "folder", Name: filepathBase(root), Path: root, Size: total, At: now, Pending: true})
+		s.hub.notify(s.fp, Msg{ID: f.ID, Dir: "in", Kind: "folder", Name: filepathBase(root), Path: root, Size: total, ShareID: f.ShareID, At: now, Pending: true})
 		if s.hub.OnProgress != nil {
 			s.hub.OnProgress(Progress{FP: s.fp, ID: f.ID, Name: filepathBase(root), Sent: got, Total: total, Dir: "in"})
 		}
@@ -2082,7 +2082,7 @@ func (s *session) handleFolder(f *proto.Frame) {
 			// 有文件没通过验收：绝不把这次的文件夹下载当成功——不记正式
 			// 消息、不置 done、保留任务，用户可稍后「继续下载」重来
 			// （已验收过的文件下次会被直接复用）。
-			s.hub.notify(s.fp, Msg{ID: rd.id, Dir: "in", Kind: "folder", Name: rd.name, Path: rd.root, Size: rd.total, At: time.Now().Format(time.RFC3339), Failed: true})
+			s.hub.notify(s.fp, Msg{ID: rd.id, Dir: "in", Kind: "folder", Name: rd.name, Path: rd.root, Size: rd.total, ShareID: rd.shareID, At: time.Now().Format(time.RFC3339), Failed: true})
 			s.hub.notice(fmt.Sprintf("分享「%s」里有文件未通过校验，未按成功处理；可稍后重新下载", rd.name))
 			if s.hub.OnProgress != nil {
 				s.hub.OnProgress(Progress{FP: s.fp, ID: rd.id, Name: rd.name, Total: rd.total, Dir: "in", Done: true})
@@ -2304,7 +2304,7 @@ func (s *session) beginRecv(f *proto.Frame) {
 		// 登记任务：中断/退出后重连时靠这个 ID 认领半成品继续收。
 		s.hub.store.SaveXfer(Xfer{ID: f.ID, Dir: "in", Kind: "file", Peer: s.fp, Name: name, Path: target, Size: f.FileSize,
 			Route: shareRoute(f.ShareID), ShareID: f.ShareID})
-		s.hub.notify(s.fp, Msg{ID: f.ID, Dir: "in", Kind: "file", Name: name, Path: target, Size: f.FileSize, At: time.Now().Format(time.RFC3339), Pending: true})
+		s.hub.notify(s.fp, Msg{ID: f.ID, Dir: "in", Kind: "file", Name: name, Path: target, Size: f.FileSize, ShareID: f.ShareID, At: time.Now().Format(time.RFC3339), Pending: true})
 		if s.hub.OnProgress != nil {
 			s.hub.OnProgress(Progress{FP: s.fp, ID: f.ID, Name: name, Sent: existingSize, Total: f.FileSize, Dir: "in"})
 		}
@@ -2424,7 +2424,7 @@ func (s *session) failRecv(rf *recvFile) {
 	if rf.folderID != "" {
 		return
 	}
-	m := Msg{ID: rf.event.ID, Dir: "in", Kind: "file", Name: rf.name, Path: rf.path, Size: rf.size, Failed: true}
+	m := Msg{ID: rf.event.ID, Dir: "in", Kind: "file", Name: rf.name, Path: rf.path, Size: rf.size, ShareID: rf.shareID, Failed: true}
 	s.hub.notify(s.fp, m)
 	if s.hub.OnProgress != nil {
 		s.hub.OnProgress(Progress{FP: s.fp, ID: m.ID, Name: m.Name, Total: m.Size, Dir: "in", Done: true})
@@ -2448,7 +2448,7 @@ func (s *session) failShareRecv(rf *recvFile, why string) {
 		}
 		return
 	}
-	s.hub.notify(s.fp, Msg{ID: rf.event.ID, Dir: "in", Kind: "file", Name: rf.name, Path: rf.path, Size: rf.size, Failed: true})
+	s.hub.notify(s.fp, Msg{ID: rf.event.ID, Dir: "in", Kind: "file", Name: rf.name, Path: rf.path, Size: rf.size, ShareID: rf.shareID, Failed: true})
 	if s.hub.OnProgress != nil {
 		s.hub.OnProgress(Progress{FP: s.fp, ID: rf.event.ID, Name: rf.name, Total: rf.size, Dir: "in", Done: true})
 	}
@@ -2549,7 +2549,7 @@ func (s *session) endRecv(f *proto.Frame) {
 			return
 		}
 		if err := os.Rename(rf.writePath(), rf.path); err != nil {
-			s.hub.notify(s.fp, Msg{ID: rf.event.ID, Dir: "in", Kind: "file", Name: rf.name, Path: rf.path, Size: rf.size, Failed: true})
+			s.hub.notify(s.fp, Msg{ID: rf.event.ID, Dir: "in", Kind: "file", Name: rf.name, Path: rf.path, Size: rf.size, ShareID: rf.shareID, Failed: true})
 			s.hub.notice(fmt.Sprintf("保存分享文件「%s」失败：%v（可重新下载）", rf.name, err))
 			return
 		}
@@ -2611,7 +2611,7 @@ func (s *session) verifyShareRecv(rf *recvFile, f *proto.Frame) bool {
 		s.hub.notice(fmt.Sprintf("分享文件夹里的「%s」未通过校验（%s），已丢弃；可重新下载整个分享", rf.name, why))
 		return false
 	}
-	s.hub.notify(s.fp, Msg{ID: rf.event.ID, Dir: "in", Kind: "file", Name: rf.name, Path: rf.path, Size: rf.size, Failed: true})
+	s.hub.notify(s.fp, Msg{ID: rf.event.ID, Dir: "in", Kind: "file", Name: rf.name, Path: rf.path, Size: rf.size, ShareID: rf.shareID, Failed: true})
 	if s.hub.OnProgress != nil {
 		s.hub.OnProgress(Progress{FP: s.fp, ID: rf.event.ID, Name: rf.name, Total: rf.size, Dir: "in", Done: true})
 	}
@@ -2632,12 +2632,12 @@ func (s *session) cleanupRecv() {
 			rf.file = nil
 		}
 		if rf.folderID == "" {
-			failed = append(failed, Msg{ID: rf.event.ID, Dir: "in", Kind: "file", Name: rf.name, Path: rf.path, Size: rf.size, Failed: true})
+			failed = append(failed, Msg{ID: rf.event.ID, Dir: "in", Kind: "file", Name: rf.name, Path: rf.path, Size: rf.size, ShareID: rf.shareID, Failed: true})
 		}
 		delete(s.recvFiles, id)
 	}
 	for id, rd := range s.recvDirs {
-		failed = append(failed, Msg{ID: rd.id, Dir: "in", Kind: "folder", Name: rd.name, Path: rd.root, Size: rd.total, Failed: true})
+		failed = append(failed, Msg{ID: rd.id, Dir: "in", Kind: "folder", Name: rd.name, Path: rd.root, Size: rd.total, ShareID: rd.shareID, Failed: true})
 		delete(s.recvDirs, id)
 	}
 	s.recvMu.Unlock()
