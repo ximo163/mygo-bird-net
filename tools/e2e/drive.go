@@ -351,6 +351,13 @@ func share(from, to *device, p, name, mode string, folder bool, want string) err
 		return err
 	}
 	to.shot("received")
+	ns, err := to.tree()
+	if err != nil {
+		return err
+	}
+	if n := len(all(ns, func(n node) bool { return n.Role == "listItem" && n.has(name+" ") })); n != 1 {
+		return fmt.Errorf("收到一项内容应只有一个气泡，实际 %d 个", n)
+	}
 	got, err := to.host.hash(saved)
 	if err != nil {
 		return err
